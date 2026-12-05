@@ -21,7 +21,7 @@ Measured on Fort Wolcott:
   TextureSet's; 2 = the named texture), colours, scales. Two-layer ground (`*_Multi`, shaders `AC3MP_Tex2_*`) keeps
   its SECOND layer only there: `Layer1_Diffuse` / `Layer1_Normal`.
 """
-import copy
+import re
 import struct
 import sys
 import zlib
@@ -31,6 +31,7 @@ import numpy as np
 from . import mapdata as M  # first: puts forgelib and ac3codec on the path
 from . import duplicate
 from ac3codec import Ref  # noqa: E402
+from ac3codec.codec import clone  # noqa: E402
 from .newmodel import _comp, _renew
 from datafile import compress, decompress  # noqa: E402  (forgelib)
 from forge_write import ArchiveImage, set_payload, write  # noqa: E402  (forgelib)
@@ -195,15 +196,26 @@ def mip_chain(px, fmt, levels):
     return bytes(out)
 
 
+def encoded(rgba, w, h, fmt, mips):
+    """An image's DXT mip chain at w x h (resize + mip_chain): the slow, pure part of a new texture."""
+    return mip_chain(resize(rgba, w, h), fmt, mips)
+
+
+def _encoded_args(donor, rgba):
+    hd = dxt.header(donor)
+    return (np.ascontiguousarray(np.asarray(rgba, np.uint8)), hd["width"], hd["height"], hd["format"],
+            max(hd["mips"], 1))
+
+
 def texture_body(donor, rgba):
     """A stock TextureMap body + an image (H, W, 4) uint8 -> a body of the same size and format with the image
     (resized to the donor's size) in its mip chain. The uid is the donor's; the caller renews it."""
+    from . import buildcache
     hd = dxt.header(donor)
-    w, h, fmt, mips = hd["width"], hd["height"], hd["format"], max(hd["mips"], 1)
-    px = resize(rgba, w, h)
-    if fmt not in (2, 3, 4, 5):
-        raise ValueError(f"texture format {fmt} can't be written")
-    chain = mip_chain(px, fmt, mips)
+    if hd["format"] not in (2, 3, 4, 5):
+        raise ValueError(f"texture format {hd['format']} can't be written")
+    # (kept on disk by the image's bytes and the donor's shape - apply fills it in parallel first)
+    chain = buildcache.cached("dxt", encoded, *_encoded_args(donor, rgba))
     if len(chain) != hd["size"]:
         raise ValueError(f"mip chain {len(chain)} bytes, the donor's is {hd['size']}")
     return donor[:90] + bytes(chain) + donor[90 + hd["size"]:]
@@ -331,6 +343,9 @@ def point_param(mat_obj, name, texture, texture_set=None):
     return True
 
 
+NOT_ENV_DONOR = re.compile(r"LUT|TOD|Sky|Flare|DEBUG|Gradiant|Gradient|Test|Lightmap|Window|Eyes|Horse|Saddle|Puddle|Decal|Blood|"
+                           r"_WC\d|_ID\d|GFX_|Animus|Occluder|Char|Persona|Weapon|Shadow", re.I)
+# (texture / model names that are no environment colour map, or belong to a model that isn't scenery: see smaller_donor)
 LOCAL = ("Material", "TextureSet", "TextureMap")     # stored in every cell record that lists them (stock: 621
                                                      # TextureMap objects for 230 ids); kept in one cell only, the
                                                      # other cells' objects draw magenta and a new block isn't drawn
@@ -450,8 +465,59 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
         if uid not in mats:
             raise ValueError(f"shared maps: {ref!r} is no material of this map (nor a key made before it)")
         return set_maps_.get(mats[uid].obj.fields["TextureSet"].id, [])
+    flat_made = {}                             # donor normal map -> the flat normal map made from it (shared)
+    # (format, width, height) -> a stock colour map of that shape, to lend a smaller picture its header and tail. Only
+    # an environment model's own colour map with a full mip chain qualifies: the first "Diffuse" map of a shape can be
+    # anything - Plantation's 128 x 128 DXT1 is a weapon's, its 256 x 256 a mud-puddle decal's, and LUTs, sky, flares,
+    # debug and test maps come in small shapes; a new map built on one of those crashed the game on loading
+    # (Plantation + Dark Souls' Firelink, 2026-12-05) or drew nothing (a bridge slab).
+    env_maps = set()
+    for mesh_, ms_ in mesh_mats.items():
+        if NOT_ENV_DONOR.search(names.get(mesh_, "")):
+            continue
+        for m_ in ms_:
+            if m_ in mats:
+                maps_ = set_maps_.get(mats[m_].obj.fields["TextureSet"].id, [])
+                if maps_ and maps_[0] in tex:
+                    env_maps.add(maps_[0])
+    diffuse_by_shape = {}
+    for u_ in sorted(env_maps, key=lambda x: names.get(x, "")):
+        nm_ = names.get(u_, "")
+        if "Diffuse" not in nm_ or NOT_ENV_DONOR.search(nm_):
+            continue
+        h_ = dxt.header(tex[u_])
+        if max(h_["mips"], 1) != max(h_["width"], h_["height"]).bit_length():
+            continue                               # (not a full mip chain)
+        if len(tex[u_]) <= 73 or tex[u_][72] != 1:
+            # (header byte 72: 1 on every scenery colour map read; 0 on the two donors that failed - Plantation's weapon
+            # map, which crashed the game, and its mud-puddle decal, which drew nothing)
+            continue
+        diffuse_by_shape.setdefault((h_["format"], h_["width"], h_["height"]), u_)
+
+    def smaller_donor(donor, pixels):
+        """The donor, or a stock colour map of the same format no bigger than the picture (powers of two)."""
+        hd = dxt.header(donor)
+        ph, pw = np.asarray(pixels).shape[:2]
+        fit = lambda n, cap: max(4, min(cap, 1 << (max(int(n), 1).bit_length() - 1)))  # noqa: E731
+        w, h = fit(pw, hd["width"]), fit(ph, hd["height"])
+        if (w, h) == (hd["width"], hd["height"]):
+            return donor
+        u_ = diffuse_by_shape.get((hd["format"], w, h))
+        return tex[u_] if u_ is not None else donor
+
     # specs sharing another's maps come last (the rest keep their order: their ids don't move)
     order = sorted(new.items(), key=lambda kv: (bool(kv[1].get("share1") or kv[1].get("share2")), kv[0]))
+    # the new colour maps' encoding, the slow pure step, done in parallel (and kept on disk) before the serial pass
+    from . import buildcache
+    jobs = []
+    for _key, spec in order:
+        b_ = spec["base"]
+        if spec.get("share1") is not None or b_ not in mats or spec.get("rgba") is None:
+            continue
+        maps_ = set_maps_.get(mats[b_].obj.fields["TextureSet"].id, [])
+        if maps_ and maps_[0] in tex:
+            jobs.append(_encoded_args(smaller_donor(tex[maps_[0]], spec["rgba"]), spec["rgba"]))
+    buildcache.fill("dxt", encoded, jobs, log=log)
     for k, (key, spec) in enumerate(order):
         base = spec["base"]
         if base not in mats:
@@ -460,7 +526,7 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
         bset = mats[base].obj.fields["TextureSet"].id
         if bset not in sets:
             raise ValueError(f"{spec['name']}: its base material's texture set isn't in this map")
-        nset = _renew(copy.deepcopy(sets[bset]), fresh)
+        nset = _renew(clone(sets[bset]), fresh)
         maps = nset.obj.fields["Maps"]
         rec_idx = where[base]
         out = add_objs.setdefault(rec_idx, [])
@@ -476,10 +542,22 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
                     maps[slot].id = src1[slot]
                     new_maps.append(src1[slot])
                 continue
-            donor = tex[maps[slot].id]
-            if pixels is None:
+            donor_id = maps[slot].id
+            donor = tex[donor_id]
+            flat = pixels is None
+            if flat:
+                # a flat normal map is the same picture for every material: one per donor, shared (a copy each made
+                # 100 identical 512 x 512 maps for Masyaf's fortress - half its texture memory)
+                if donor_id in flat_made:
+                    maps[slot].id = flat_made[donor_id]
+                    new_maps.append(flat_made[donor_id])
+                    continue
                 hd = dxt.header(donor)
                 pixels = flat_normal(hd["width"], hd["height"])
+            elif slot == 0:
+                # no bigger than the picture: a 128 x 128 picture on a 512 x 512 donor is 16 times the memory for
+                # nothing - a stock colour map of the picture's size (same format) is the donor instead
+                donor = smaller_donor(donor, pixels)
             tid = fresh.take()
             body = bytearray(texture_body(donor, pixels))
             body[2:6] = tid
@@ -488,7 +566,9 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
             out.append(obj_bytes[tid])
             maps[slot].id = tid
             new_maps.append(tid)
-        mat = _renew(copy.deepcopy(mats[base]), fresh)
+            if flat:
+                flat_made[donor_id] = tid
+        mat = _renew(clone(mats[base]), fresh)
         mat.obj.fields["TextureSet"].id = nset.obj.id
         # the shader's own texture parameters for layer 1 follow the new set (method 0 reads the material's set; a
         # method-1 parameter names a set itself - PavingStone_Mud_Spec's normal names the stock one)
@@ -619,7 +699,7 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
             if len(descs) < 3 or descs[2] is None or M._link(descs[2].fields["Object"]) in (None, bytes(4)):
                 continue
             fresh = duplicate.FreshIds(used, duplicate.seed(src, eid, 7700))
-            nsel = _renew(copy.deepcopy(sels[sid]), fresh)
+            nsel = _renew(clone(sels[sid]), fresh)
             nd = [M._obj(d) for d in nsel.obj.fields["LODDescs"]]
             nd[2].fields["Object"].id = M._link(nd[1].fields["Object"])
             if "IsUltraLow" in nd[2].fields:
@@ -660,7 +740,7 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
             lods = inst.fields["LODInstanceData"]
             if len(lods) >= 3 and M._obj(lods[1]) is not None:
                 fresh = duplicate.FreshIds(used, duplicate.seed(src, ent.id, 7701))
-                lods[2] = _renew(copy.deepcopy(lods[1]), fresh)
+                lods[2] = _renew(clone(lods[1]), fresh)
                 vis.fields["Object"].id = far_sel[ent.id]
                 ls = inst.fields.get("LODSelector")
                 if ls is not None:

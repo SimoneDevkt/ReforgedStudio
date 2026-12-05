@@ -731,6 +731,7 @@ def build(req, log=print, out_root=None):
     places = [pl for pl in places if pl not in own_ground]
     stats = {}
     scene = library.scene_for(places, log=log, stats=stats) if places else None
+    written_at = {}                 # placed models whose origin the build moved (sceneport: written_at)
     extra_specs, added = [], []
     for k, pl in enumerate(own_ground):
         got = library.ground_models(pl["key"], pl["matrix"], f"ED_LibGround{k:02d}", pl.get("solid", True))
@@ -1108,6 +1109,7 @@ def build(req, log=print, out_root=None):
             for p in _pickles(out) - before:      # (navgen reads the build before it's packed: a pickle nothing uses)
                 os.remove(os.path.join(mapdata.CACHE, p))
             report += place_report(rep, warnings)
+            written_at = rep.get("written_at", {})
             if current != src:
                 _drop_cache(current)
         if current != src:
@@ -1134,7 +1136,7 @@ def build(req, log=print, out_root=None):
         report.append(f"{len(own_ground)} ground part(s) on their own map: {len([a for a in added if a.startswith('ED_LibGround')])} model(s)")
     return dict(dest=dest, report=report, warnings=warnings, created=[c.hex() for c in created],
                 outside=[dict(name=sp["name"], building=sp["_building"]) for sp in out_specs],
-                placed=[dict(name=i["name"], matrix=np.asarray(i["matrix"]).reshape(-1).tolist(),
+                placed=[dict(name=i["name"], matrix=written_at.get(i["name"], np.asarray(i["matrix"]).reshape(-1).tolist()),
                              solid=pl.get("solid", True) and scene["parts"][i["part"]].get("collision") != "none")
                         for i, pl in zip(scene["instances"], places)] if scene else [], added=added,
                 _carry=carry, _moved={e.uid for e, _m, _k in moved} | gone, _riders={**rode, **gpr["riders"]},
@@ -1158,6 +1160,12 @@ def place_report(rep, warnings):
         warnings.append(f"{len(rep['crowd_routes_disabled'])} crowd route(s) through the placed models switched off")
     for name, share in rep.get("open_tops", [])[:5]:
         warnings.append(f"{name}: its top is open ({share:.0%} covered) - climbers who reach it fall inside")
+    if b.get("models moved to a neighbouring cell"):
+        lines.append(f"{b['models moved to a neighbouring cell']} model(s) filed in a neighbouring cell (their own was "
+                     f"full: the game doesn't draw a cell of much over 1,000 objects)")
+    if b.get("models in an overfull cell"):
+        warnings.append(f"{b['models in an overfull cell']} model(s) in a cell past its object limit with no room "
+                        f"nearby - the game may not draw that part of the map: place fewer models there")
     return lines
 
 

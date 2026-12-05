@@ -103,6 +103,42 @@ class Root:
     obj: Obj
 
 
+_ATOMIC = (bytes, int, float, str, bool, type(None))
+
+
+def clone(v):
+    """A deep copy of a decoded tree (Root / Obj / Ptr / Ref / Handle, lists, dicts, scalars) - what copy.deepcopy
+    gives for a tree as the codec decodes it (no object reached twice), several times faster: immutable values are
+    shared, a list of scalars is copied in one go (a mesh's buffers), nothing is memoised."""
+    t = type(v)
+    if t in _ATOMIC:
+        return v
+    if t is Obj:
+        return Obj(v.type_hash, v.id, {k: clone(x) for k, x in v.fields.items()}, v.flag,
+                   None if v.dyn is None else clone(v.dyn))
+    if t is list:
+        # the codec's arrays hold one type each: a first and last scalar = a list of scalars (a mesh's buffers)
+        if not v or type(v[0]) in _ATOMIC and type(v[-1]) in _ATOMIC:
+            return v[:]
+        return [clone(x) for x in v]
+    if t is Ref:
+        return Ref(v.tag, v.extra, v.id, None if v.obj is None else clone(v.obj))
+    if t is Ptr:
+        return Ptr(v.status, v.link, None if v.obj is None else clone(v.obj))
+    if t is Handle:
+        return Handle(v.tag, v.id)
+    if t is Root:
+        return Root(v.pre_header, v.status, clone(v.obj))
+    if t is dict:
+        return {k: clone(x) for k, x in v.items()}
+    if t is tuple:
+        return tuple(clone(x) for x in v)
+    if t is bytearray:
+        return bytearray(v)
+    import copy
+    return copy.deepcopy(v)
+
+
 PTR_LINK = (1, 2, 5)
 PTR_INLINE = (0, 4)
 PTR_NULL = 3

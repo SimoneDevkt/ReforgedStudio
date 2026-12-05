@@ -20,6 +20,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -315,6 +316,18 @@ struct App {
     // climbing - the map's climb edges and no-climb collision (engine climbview.py), each library model's own
     ClimbView climbv;
     bool show_climb = false;
+    // the climbing Build will generate (engine climbpreview.py), per object previewed - drawn dashed, moved with it
+    struct GenClimb {
+        int id = -1;                       // the object
+        M4 at;                             // where it stood when computed (the edges' world frame)
+        std::vector<ClimbEdge> edges;
+        std::vector<std::string> notes;
+        std::string shared;                // an outside layer shared by a whole group / building: drawn once
+        bool pending = false, done = false;
+    };
+    std::unordered_map<std::string, GenClimb> gen_climb;   // by tag: p<copy> placed, c<copy> copy, m / o<entity>
+    json gen_climb_want;
+    bool gen_climb_busy = false;
     // box select (a drag from empty space), the self-test
     bool marquee_on = false, marquee_add = false, sa_test = false;
     // library categories (categories.h): the filter shown, the user's filing, a new category's name being typed
@@ -625,6 +638,8 @@ struct App {
         if (show_nav || show_waypoints || show_routes) load_nav();
         blendv = BlendView();
         climbv = ClimbView();
+        gen_climb.clear();
+        gen_climb_want = json();
         if (show_climb) load_climb();
         if (show_blend) load_blend();
         msv = MsView();
@@ -1164,6 +1179,92 @@ struct App {
             c.collision = true;
         });
         return c;
+    }
+    // ---- the climbing Build generates (ledges on the collision, handhold rows, outer-wall layers), previewed
+    // an object's tag when Build generates climbing for it ("" when not): a placed model on "generated" / "outside",
+    // a copy on either, a map object made climbable (m) or climbable outside (o)
+    std::string gen_tag(int id) const {
+        if (!scene || id < 0 || id >= edits.count() || edits.removed(id)) return "";
+        int ne = (int)scene->entities.size();
+        if (edits.is_copy(id)) {
+            const CopyObj& co = edits.cur.copies[id - ne];
+            if (co.asset >= 0) {
+                const std::string& key = edits.assets[co.asset].key;
+                int cm = co.climb >= 0 ? co.climb : default_climb(key);
+                if ((cm != CLIMB_GENERATED && cm != CLIMB_OUTSIDE) || (cm == CLIMB_GENERATED && !co.solid)) return "";
+                return "p" + std::to_string(id - ne);
+            }
+            if (scene->entities[co.src].flags & F_SPAWN) return "";
+            return co.climb == CLIMB_GENERATED || co.climb == CLIMB_OUTSIDE ? "c" + std::to_string(id - ne) : "";
+        }
+        if (id >= (int)edits.cur.climbable.size() || !edits.cur.climbable[id]) return "";
+        return (edits.cur.climbable[id] == 2 ? "o" : "m") + std::to_string(id);
+    }
+    // the engine's target for it (climbpreview.preview): a copy by its index in the request's "places" / "copies"
+    // (Edits::request's order)
+    json gen_target(int id) const {
+        std::string tag = gen_tag(id);
+        if (tag.empty()) return json();
+        int ne = (int)scene->entities.size();
+        if (tag[0] == 'p' || tag[0] == 'c') {
+            int k = id - ne, idx = 0;
+            bool place = tag[0] == 'p';
+            for (int j = 0; j < k; j++) {
+                const CopyObj& o = edits.cur.copies[j];
+                if (o.removed) continue;
+                idx += place ? o.asset >= 0 : (o.asset < 0 && !(scene->entities[o.src].flags & F_SPAWN));
+            }
+            return {{"tag", tag}, {"kind", place ? "place" : "copy"}, {"index", idx}};
+        }
+        return {{"tag", tag}, {"kind", tag[0] == 'o' ? "outside" : "climbable"}, {"uid", uid_hex(scene->entities[id].uid)}};
+    }
+    // the selection's generated climbing, asked of the engine when the selection or the edits change (an unchanged
+    // object comes back from its cache at once); objects previewed before keep theirs, moved with them
+    void gen_climb_tick() {
+        if (!show_climb || !scene || workspace || gen_climb_busy || engine.busy() || dragging || ImGui::IsAnyItemActive())
+            return;
+        json targets = json::array();
+        std::vector<std::pair<std::string, int>> tags;
+        for (int id : selection) {
+            json t = gen_target(id);
+            if (t.is_null()) continue;
+            tags.push_back({t["tag"].get<std::string>(), id});
+            targets.push_back(t);
+        }
+        json req = edits.request(carry_ground);
+        json want = {{"targets", targets}, {"request", req}};
+        if (want == gen_climb_want) return;
+        gen_climb_want = want;
+        if (targets.empty()) return;
+        std::vector<std::pair<std::string, M4>> at;
+        for (auto& [tag, id] : tags) {
+            GenClimb& g = gen_climb[tag];
+            g.id = id;
+            g.pending = true;
+            at.push_back({tag, edits.matrix(id)});
+        }
+        gen_climb_busy = true;
+        std::string archive = scene->archive;
+        engine.request("climb_preview", {{"archive", archive}, {"request", req}, {"targets", targets}},
+                       [this, archive, at](bool ok, const json& r, const std::string& e) {
+            gen_climb_busy = false;
+            if (!scene || scene->archive != archive) return;
+            for (auto& [tag, m] : at) gen_climb[tag].pending = false;
+            if (!ok) { status = "Generated climbing: " + e; return; }
+            for (auto& it : r["items"]) {
+                std::string tag = it["tag"].get<std::string>();
+                GenClimb& g = gen_climb[tag];
+                AssetClimb got;
+                got.read(json{{"edges", it["edges"]}});
+                g.edges = std::move(got.edges);
+                g.notes.clear();
+                for (auto& n : it.value("notes", json::array())) g.notes.push_back(n.get<std::string>());
+                g.shared = it.value("shared", std::string());
+                for (auto& [t2, m] : at)
+                    if (t2 == tag) g.at = m;
+                g.done = true;
+            }
+        });
     }
 
     // ---- the live match view
@@ -4191,7 +4292,8 @@ struct App {
         json j = json::parse(ss.str(), nullptr, false);
         if (j.is_discarded() || !j.contains("archive")) { status = "Not an Reforged Studio project: " + path; return; }
         j["_path"] = path;
-        carry_ground = j.value("carry_ground", true);
+        if (j.contains("carry_ground") && j["carry_ground"].is_boolean()) carry_ground = j["carry_ground"].get<bool>();
+        else carry_ground = true;
         if (scene && scene->archive == j["archive"].get<std::string>()) {
             edits.reset(scene.get());
             std::string p = edits.apply_project(j);
@@ -5058,11 +5160,25 @@ void App::ui_inspector() {
                 if (c.noclimb > 0.5f * c.area)
                     ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "Mostly no-climb (FuzzyZone): no climbing or wall-running on those faces");
             }
-            if (placed) {
-                const CopyObj& co = edits.cur.copies[id - scene->entities.size()];
-                int cm = co.climb >= 0 ? co.climb : default_climb(edits.assets[co.asset].key);
-                if (cm == CLIMB_GENERATED || cm == CLIMB_OUTSIDE)
-                    ImGui::TextDisabled("Generated ledges / handhold rows are made by Build - not shown here.");
+            // what Build generates for it (ledges on its collision, handhold rows, an outer-wall layer)
+            std::string gt = gen_tag(id);
+            if (!gt.empty()) {
+                auto it = gen_climb.find(gt);
+                bool have = it != gen_climb.end() && it->second.done;
+                if (!show_climb)
+                    ImGui::TextDisabled("Build generates ledges / handhold rows for it: show the edges to preview them.");
+                else if (!have)
+                    ImGui::TextDisabled("Build will generate: working it out...");
+                else {
+                    const GenClimb& g = it->second;
+                    int poles = 0;
+                    for (auto& e : g.edges) poles += e.kind != 1;
+                    ImGui::TextColored(ImVec4(1, 0.75f, 0.25f, 1), "Build will generate: %d climb edge(s)%s (dashed)%s",
+                                       (int)g.edges.size(), poles ? (" (" + std::to_string(poles) + " poles / beams)").c_str() : "",
+                                       g.pending ? " - updating..." : "");
+                    if (!g.shared.empty()) ImGui::TextDisabled("One layer for its whole building / group.");
+                    for (auto& n : g.notes) ImGui::TextDisabled("%s", n.c_str());
+                }
             }
             if (!show_climb && ImGui::SmallButton("Show the edges in the viewport")) { show_climb = true; load_climb(); }
             ImGui::PopTextWrapPos();
@@ -6460,6 +6576,41 @@ void App::draw_viewport() {
         }
         for (auto& e : climbv.edges)
             if (e.owner < 0) put(e, 0.85f);
+        // what Build will generate (previewed per selected object, kept for those seen before): dashed, the same
+        // colours, moved with its object since it was computed
+        gen_climb_tick();
+        std::unordered_set<std::string> drawn_shared;
+        for (auto& [tag, g] : gen_climb) {
+            if (!g.done || g.edges.empty() || gen_tag(g.id) != tag) continue;
+            if (!g.shared.empty() && !drawn_shared.insert(g.shared).second) continue;
+            M4 d = inverse(g.at) * edits.matrix(g.id);
+            float a = selected(g.id) ? 1.0f : 0.8f;
+            for (const ClimbEdge& e0 : g.edges) {
+                ClimbEdge e = e0;
+                e.a = d.point(e.a);
+                e.b = d.point(e.b);
+                V3 h = d.dir(V3(e.hx, e.hy, 0));
+                uint32_t c = e.kind == 1 ? rgba(1, 0.72f, 0.1f, a) : e.kind == 4 ? rgba(0.2f, 0.9f, 1, a)
+                           : e.kind == 14 ? rgba(0.75f, 0.45f, 1, a) : rgba(1, 1, 1, a);
+                V3 up(0, 0, 0.04f), dv = e.b - e.a;
+                float len = length(dv);
+                if (len < 1e-4f) continue;
+                V3 side = normalize(cross(dv, V3(0, 0, 1))) * 0.03f;
+                int n = std::max(1, std::min(400, (int)(len / 0.4f)));        // 0.4 m steps: 0.25 drawn, 0.15 gap
+                for (int k = 0; k < n; k++) {
+                    float t0 = (float)k / n, t1 = std::min(1.0f, t0 + 0.625f / n);
+                    for (V3 o : {V3(0, 0, 0), side, side * -1.0f}) {
+                        cl.push_back({e.a + dv * t0 + up + o, c});
+                        cl.push_back({e.a + dv * t1 + up + o, c});
+                    }
+                }
+                if (length(h) > 0.1f) {
+                    V3 m = (e.a + e.b) * 0.5f + up;
+                    cl.push_back({m, c});
+                    cl.push_back({m + normalize(h) * 0.4f, c});
+                }
+            }
+        }
         size_t budget = 0;
         for (int id : selection)
             collision_tris(id, [&](const V3* p, bool no) {

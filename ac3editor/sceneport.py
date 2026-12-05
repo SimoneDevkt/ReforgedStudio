@@ -87,11 +87,19 @@ def _decompose(m4):
 
 
 LEDGE_BUDGET = 500          # ledges per object, room left under stock's biggest climb system (636) for handholds
+LAYER_MIN_LEDGE = 0.5       # metres: on a climb layer, shorter generated ledges are left out (rock and rubble creases)
+LAYER_NAME = 900            # a climb layer's pieces are named <object>_<900 + k> (the verify counts <name>_<digits>)
+# A part over LEDGE_BUDGET used to be cut, model and all, until each piece fit: Firelink became 1,398 pieces (~12
+# objects each: entity, a mesh per material, selector, shape, resource copies), all in Plantation's root cell (it
+# stands off Plantation's 4 x 4 grid) - 16,820 objects, 95 MB decoded - and the game crashed loading that cell (AC3MP
+# 0x43B34F: the cell's data block not created; Fort Wolcott's root with all of Masyaf, 4,237 objects / 73 MB, loads).
+# Now its model stays whole and its collision and climbing go to a climb layer (_climb_layer).
 
 
 def _climb_sized(p, max_verts):
-    """split_part, then again smaller while a piece's generated ledges pass LEDGE_BUDGET (stock's biggest climb
-    system: 636 edges - climb.STOCK_MAX)."""
+    """split_part; a piece whose generated ledges pass LEDGE_BUDGET (stock's biggest climb system: 636 edges -
+    climb.STOCK_MAX) keeps its model whole with no collision of its own, its collision and climbing on a climb layer
+    of invisible pieces ("climb_layer": _climb_layer)."""
     pieces = scenebuild.split_part(p, max_verts)
     if not p.get("climb", True) or isinstance(p.get("collision"), (tuple, str)):
         return pieces
@@ -102,10 +110,100 @@ def _climb_sized(p, max_verts):
         if n <= LEDGE_BUDGET or len(v) < 200:
             out.append((pp, off))
             continue
-        cap = max(200, int(len(v) * LEDGE_BUDGET / n * 0.8))
-        for sub, off2 in _climb_sized(dict(pp, name=pp["name"]), cap) if cap < len(v) else [(pp, np.zeros(3))]:
-            out.append((sub, off + off2))
+        out.append((dict(pp, climb=False, collision="none", climb_layer=_climb_layer(pp)), off))
     return out
+
+
+def _kd(mids, cents, ei, ti, budget):
+    """Ledges (midpoints `mids`, indices `ei`) and triangles (centroids `cents`, indices `ti`) split by the same planes
+    (the ledges' median along their longest extent) until each region holds at most `budget` ledges. -> [(ei, ti)]."""
+    if len(ei) <= budget:
+        return [(ei, ti)]
+    pts = mids[ei]
+    ax = int(np.argmax(np.ptp(pts, 0)))
+    order = np.argsort(pts[:, ax], kind="stable")
+    cut = float(pts[order[len(ei) // 2 - 1], ax])
+    left = pts[:, ax] <= cut
+    if left.all() or not left.any():             # (many on one plane: halve by order)
+        left = np.zeros(len(ei), bool)
+        left[order[:len(ei) // 2]] = True
+    tl = cents[ti, ax] <= cut
+    return _kd(mids, cents, ei[left], ti[tl], budget) + _kd(mids, cents, ei[~left], ti[~tl], budget)
+
+
+def _climb_layer(p, budget=LEDGE_BUDGET, min_len=LAYER_MIN_LEDGE):
+    """A part with too many ledges for one object -> its climb layer: invisible collision-only pieces (part frame)
+    that together hold all its collision (its visible triangles) and its generated ledges of at least `min_len` m
+    (not on no-climb materials), each piece at most `budget` ledges. No handhold rows: climb.rows on cliffs and rock
+    makes tens of thousands of holds (Firelink's m0000B2: 27,000 edges on one piece) - rows are for facades. Ledges
+    and triangles are shared out by the same planes; a ledge whose faces fell in a neighbour's region takes copies of
+    them (an edge needs collision within 5 cm). -> [dict(verts, tris, edges [(a, b, n0, n1)], cmi (a
+    collision-material index per triangle, or None))]."""
+    v, t, keep = scenebuild.weld(p["verts"], p["tris"], keep_mask=True)
+    ok = scenebuild.climbable_mask(p, len(t), keep)
+    E = [e for e in climb.ledges(v, t[ok], min_len=0.2) if np.linalg.norm(np.asarray(e[1]) - e[0]) >= min_len]
+    idx = p.get("collision_material_index")
+    cmi = None
+    if p.get("collision_materials") and idx is not None and np.ndim(idx) > 0:
+        idx = np.asarray(idx, np.int64).reshape(-1)
+        cmi = idx[keep] if keep is not None and len(keep) == len(idx) else idx
+        if len(cmi) != len(t):
+            cmi = None
+    tri = v[t]
+    cents = tri.mean(1)
+    mids = np.array([(np.asarray(a) + np.asarray(b)) / 2 for a, b, *_r in E]) if E else np.zeros((0, 3))
+    regions = _kd(mids, cents, np.arange(len(E)), np.arange(len(t)), budget) if E else [(np.arange(0), np.arange(len(t)))]
+    out = []
+    for ei, ti in regions:
+        ti = list(ti)
+        own = set(ti)
+        T = tri[ti] if ti else np.zeros((0, 3, 3))
+        kept = []
+        for i in ei:
+            m = mids[i]
+            if len(T) and climb.point_tri_distance(m, T).min() <= 0.05:
+                kept.append(i)
+                continue
+            near = np.nonzero(climb.point_tri_distance(m, tri) <= 0.05)[0]
+            if not len(near):
+                # (a merged collinear run whose middle lies off the model - ~1% on Firelink: an edge with no
+                # collision behind it is caught dropping from above, never climbed to)
+                continue
+            kept.append(i)
+            for j in near:
+                if j not in own:
+                    own.add(int(j))
+                    ti.append(int(j))
+        ti = np.array(ti, np.int64)
+        if not len(ti):
+            continue
+        used = np.unique(t[ti])
+        remap = np.full(len(v), -1, np.int64)
+        remap[used] = np.arange(len(used))
+        pv, pt = v[used], remap[t[ti]]
+        edges = [tuple(np.asarray(x, np.float64) for x in E[i][:4]) for i in kept]
+        out.append(dict(verts=pv, tris=pt, edges=edges, cmi=cmi[ti] if cmi is not None else None))
+    return out
+
+
+def climb_layer_specs(parts, instances):
+    """The climb layers of prepared parts (_climb_sized) as newmodel specs, per instance: invisible, collision only,
+    their edges given (no generated ledges), named <instance>_<LAYER_NAME + k>. -> [spec]."""
+    specs = []
+    for inst in instances:
+        p = parts[inst["part"]]
+        names = list(p.get("collision_materials") or [])
+        fill = next((n for n in names if n), None)
+        for k, ch in enumerate(p.get("climb_layer") or ()):
+            sp = dict(name=f"{inst['name']}_{LAYER_NAME + k}", matrix=np.asarray(inst["matrix"], np.float64).reshape(4, 4),
+                      verts=ch["verts"], tris=ch["tris"], uv=None, material=None, climb=False, edges=ch["edges"],
+                      visible=False)
+            if ch["cmi"] is not None and fill is not None:
+                # (a name the map couldn't resolve - None - takes a resolved one: newmodel needs the map's names)
+                sp["collision_materials"] = [n or fill for n in names]
+                sp["collision_material_index"] = ch["cmi"]
+            specs.append(sp)
+    return specs
 
 
 def prepare(parts, instances, max_verts=60000, log=print):
@@ -305,7 +403,7 @@ def plan_materials(src, scene_mats, base=None, cutout_base=None, table=None):
         h = _geo_hash(rgba) + b.hex() + str((see_through, two)) + (_geo_hash(nrm) if nrm is not None else "")
         if h not in by_pixels:
             nk = f"scene_{len(by_pixels):04d}"
-            name = "ED_" + "".join(c if c.isalnum() else "_" for c in str(spec.get("name", key)))[:40]
+            name = "ED_" + "".join(c if c.isascii() and c.isalnum() else "_" for c in str(spec.get("name", key)))[:40]
             # cut-outs: the Material's alpha test switched on (stock: AlphaTestEnabled 1, value 0x80) whatever the
             # base does; two-sided as the scene says (leaves, cloth: both faces)
             new[nk] = dict(name=name, base=b, rgba=rgba, alpha_test=see_through, two_sided=two, normal=nrm)
@@ -319,6 +417,25 @@ def plan_materials(src, scene_mats, base=None, cutout_base=None, table=None):
 
 
 # ------------------------------------------------------------------------------------------------ the build --
+
+def add_handholds(parts, handholds="rows"):
+    """build_scene's handholds on every climbable part without its own `holds`: "rows" - the MP climbing rows
+    (climb.rows, invisible); "beams" - visible beams down walls out of reach (climb.handholds). -> how many."""
+    n = 0
+    for p in parts.values():
+        if not p.get("holds") and p.get("climb", True) and p.get("collision") != "none":
+            v, t, keep = scenebuild.weld(*(p["collision"] if isinstance(p.get("collision"), tuple)
+                                           else (p["verts"], p["tris"])), keep_mask=True)
+            t = t[scenebuild.climbable_mask(p, len(t), keep)]     # no rows / beams on FuzzyZone walls
+            if handholds == "beams":
+                p["holds"] = climb.handholds(v, t, climb.ledges(v, t, min_len=0.2))
+                p["holds_visible"] = True
+            else:
+                p["holds"] = climb.rows(v, t)
+                p["holds_visible"] = False
+            n += len(p["holds"])
+    return n
+
 
 def build_scene(src, dest, scene, placement="single", base=None, cutout_base=None, pack=True, dry_run=False,
                 max_mb=600, id_avoid=None, handholds="rows", navmesh="generate", flows="auto", nav_keep=None,
@@ -354,8 +471,12 @@ def build_scene(src, dest, scene, placement="single", base=None, cutout_base=Non
     table = material_table(src)
     stock, new, alias, mrep = plan_materials(src, scene.get("materials", {}), base, cutout_base, table)
     log(f"materials: {dict(mrep)}")
+    asked = {i["name"]: np.asarray(i["matrix"], np.float64).reshape(-1) for i in instances}
     parts, instances = prepare(parts, instances, log=log)
     tops = open_tops(parts, instances)
+    # where an object went when its origin moved (scenebuild.recentred / split_part): its first piece's matrix
+    written_at = {i["name"]: np.asarray(i["matrix"], np.float64).reshape(-1).tolist() for i in instances
+                  if i["name"] in asked and not np.allclose(asked[i["name"]], np.asarray(i["matrix"]).reshape(-1))}
     for name, share in tops[:10]:
         log(f"WARNING: {name}: its top is open ({share:.0%} covered by anything walkable) - players who climb it fall "
             f"inside; bring its roof in too (a separate object in many games), or set climb=False")
@@ -379,7 +500,8 @@ def build_scene(src, dest, scene, placement="single", base=None, cutout_base=Non
         p["materials"], p["base_materials"] = mats_of(p)
     est = scenebuild.estimate(src, parts, instances, placement, log=log)
     # (new materials' maps are their base's size: the estimate, counting the base's, is right for them too)
-    report = dict(estimate=est, materials=dict(mrep), parts=len(parts), objects=len(instances), open_tops=tops)
+    report = dict(estimate=est, materials=dict(mrep), parts=len(parts), objects=len(instances), open_tops=tops,
+                  written_at=written_at)
     if est["total"] / 2**20 > max_mb:
         raise ValueError(f"the build would add about {est['total'] / 2**20:.0f} MB (over max_mb={max_mb}): try "
                          f"placement='single' or fewer / smaller textures")
@@ -395,20 +517,24 @@ def build_scene(src, dest, scene, placement="single", base=None, cutout_base=Non
         # the parts again, now naming the new materials
         for p in parts.values():
             p["materials"], p["base_materials"] = mats_of(dict(p, materials=p["_scene_materials"]), made)
+    # climb layers (parts with too many ledges for one object): their invisible collision pieces, written first
+    layers = climb_layer_specs(parts, instances)
+    if layers:
+        from . import newmodel
+        _made, same = newmodel.add_models(step, dest + ".climb", layers, id_avoid=id_avoid, log=log)
+        if not same:
+            raise RuntimeError("the climb layers changed more than their own records (see the log)")
+        if step != src:
+            os.remove(step)
+        step = dest + ".climb"
+        n_obj = sum(1 for i in instances if parts[i["part"]].get("climb_layer"))
+        log(f"climb layers: {len(layers)} invisible collision piece(s) carrying the collision and climbing of "
+            f"{n_obj} object(s) with over {LEDGE_BUDGET} ledges")
+        report["climb_layers"] = dict(pieces=len(layers), objects=n_obj,
+                                      edges=sum(len(sp["edges"]) for sp in layers),
+                                      most=max(len(sp["edges"]) for sp in layers))
     if handholds:
-        n_rows = 0
-        for p in parts.values():
-            if not p.get("holds") and p.get("climb", True) and p.get("collision") != "none":
-                v, t, keep = scenebuild.weld(*(p["collision"] if isinstance(p.get("collision"), tuple)
-                                               else (p["verts"], p["tris"])), keep_mask=True)
-                t = t[scenebuild.climbable_mask(p, len(t), keep)]     # no rows / beams on FuzzyZone walls
-                if handholds == "beams":
-                    p["holds"] = climb.handholds(v, t, climb.ledges(v, t, min_len=0.2))
-                    p["holds_visible"] = True
-                else:
-                    p["holds"] = climb.rows(v, t)
-                    p["holds_visible"] = False
-                n_rows += len(p["holds"])
+        n_rows = add_handholds(parts, handholds)
         log(f"handholds ({'beams' if handholds == 'beams' else 'rows'}): {n_rows} on "
             f"{sum(1 for p in parts.values() if p.get('holds'))} part(s)")
     ok, brep = scenebuild.build(step, dest, parts, instances, id_avoid=id_avoid, log=log, placement=placement)

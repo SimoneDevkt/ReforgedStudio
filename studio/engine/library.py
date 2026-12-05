@@ -150,6 +150,10 @@ def build_index(archive, log=print):
     if splib.is_sp(archive):                    # a singleplayer archive (splib.py)
         os.makedirs(LIB, exist_ok=True)
         return splib.build_index(archive, index_path(archive), log=log)
+    import acrlib
+    acr = acrlib.is_acr(archive)                # a Revelations singleplayer world (acrlib.py): its own schema
+    if acr:
+        acrlib.use_schema()
     from maps import title
     md = mapdata.load(archive, log=log)
     reps, uses, blend = {}, {}, set()
@@ -163,6 +167,8 @@ def build_index(archive, log=print):
     for mid, e in reps.items():
         name, v, t = md.meshes[mid]
         if not len(t) or not len(v):
+            continue
+        if acr and splib.LEAVE.search(name):     # (fog, markers, far mattes, skies: no model to place)
             continue
         uv, prim, mats = md.mesh_extra.get(mid, (None, np.zeros(len(t), np.int32), []))
         lo, hi = v.min(0).astype(np.float64), v.max(0).astype(np.float64)
@@ -178,17 +184,18 @@ def build_index(archive, log=print):
             size=[round(float(x), 2) for x in hi - lo], lo=[round(float(x), 3) for x in lo],
             uses=uses[mid], materials=names[:6], n_materials=len(names), textured=textured,
             rep=e.uid.hex(), rep_name=e.name, group=e.group or "",
-            copyable=e.components != ["(not decoded)"],
+            copyable=not acr and e.components != ["(not decoded)"],
             collision="own" if col is not None else ("other" if e.shapes else "none"),
             ground="Ground" in name or "Terrain" in name))
     entries.sort(key=lambda x: x["name"].lower())
-    out = dict(version=INDEX_VERSION, archive=os.path.abspath(archive), title=title(archive), entries=entries)
+    out = dict(version=INDEX_VERSION, archive=os.path.abspath(archive),
+               title=acrlib.title(archive) if acr else title(archive), entries=entries)
     os.makedirs(LIB, exist_ok=True)
     tmp = index_path(archive) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f)
     os.replace(tmp, index_path(archive))
-    log(f"library: {title(archive)}: {len(entries)} models ({len(blend - set(reps))} blend-group marker model(s) left out)")
+    log(f"library: {out['title']}: {len(entries)} models ({len(blend - set(reps))} blend-group marker model(s) left out)")
     return out
 
 
@@ -489,11 +496,57 @@ def load_edges(folder):
     return [(z["a"][i], z["b"][i], z["n0"][i], z["n1"][i], int(z["sub"][i])) for i in range(len(z["sub"]))]
 
 
+def crop_of(mesh_hex):
+    """A cut model's box: "<mesh uid>#<entity uid>@x0_y0_x1_y1" -> (x0, y0, x1, y1), the source map's world x, y (the
+    triangles of that object whose middle lies in it: a piece of a big terrain model - Masyaf's are ~600 m a side);
+    None for a whole model."""
+    _h, sep, box = mesh_hex.partition("@")
+    if not sep:
+        return None
+    x0, y0, x1, y1 = (float(s) for s in box.split("_"))
+    return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+
+def _in_crop(xy, crop):
+    xy = np.asarray(xy, np.float64)
+    return (xy[:, 0] >= crop[0]) & (xy[:, 0] <= crop[2]) & (xy[:, 1] >= crop[1]) & (xy[:, 1] <= crop[3])
+
+
+def _cut(name, v, t, uv, prim, e, crop):
+    """A model cut to `crop` (its object e's world): the triangles whose middle lies in it, vertices renumbered."""
+    M4 = np.array(e.matrix, np.float64).reshape(4, 4)
+    t = np.asarray(t, np.int64)
+    W = v.astype(np.float64) @ M4[:3, :3] + M4[3, :3]
+    keep = _in_crop(W[t].mean(1)[:, :2], crop)
+    t, prim = t[keep], np.asarray(prim)[keep]
+    used = np.unique(t)
+    remap = np.full(len(v), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    return (f"{name} (cut)", v[used], remap[t], None if uv is None else uv[used], prim)
+
+
+def _cut_shape(col, e, crop):
+    """Collision (verts, tris) in e's frame cut as _cut cuts the model; None when nothing is left."""
+    v, t = col
+    M4 = np.array(e.matrix, np.float64).reshape(4, 4)
+    W = v @ M4[:3, :3] + M4[3, :3]
+    t = t[_in_crop(W[t].mean(1)[:, :2], crop)]
+    if not len(t):
+        return None
+    used = np.unique(t)
+    remap = np.full(len(v), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    return v[used], remap[t]
+
+
 def extract(archive, mesh_hexes, log=print):
     """Models of one map -> asset folders (see the module docstring). -> [folder]."""
     import splib
     if splib.is_sp(archive):                    # SP models (splib.py)
         return splib.extract(archive, mesh_hexes, lambda h: asset_dir(archive, h), ASSET_VERSION, log=log)
+    import acrlib
+    if acrlib.is_acr(archive):                  # a Revelations singleplayer world (acrlib.py): its own schema
+        acrlib.use_schema()
     from ac3editor import sceneport
     md = mapdata.load(archive, log=log)
     reps = {}
@@ -502,7 +555,7 @@ def extract(archive, mesh_hexes, log=print):
     by_uid = {e.uid: e for e in md.entities}
 
     def rep_for(h):
-        m, _sep, ent = h.partition("#")
+        m, _sep, ent = h.partition("@")[0].partition("#")
         e = by_uid.get(bytes.fromhex(ent)) if ent else None
         return e if e is not None and e.mesh == bytes.fromhex(m) else reps.get(bytes.fromhex(m))
     todo = [h for h in mesh_hexes if not os.path.exists(os.path.join(asset_dir(archive, h), "asset.json"))]
@@ -510,7 +563,7 @@ def extract(archive, mesh_hexes, log=print):
                           archive, log=log)
     out = []
     for h in mesh_hexes:
-        mid = bytes.fromhex(h.partition("#")[0])
+        mid = bytes.fromhex(h.partition("@")[0].partition("#")[0])
         folder = asset_dir(archive, h)
         if os.path.exists(os.path.join(folder, "asset.json")):
             out.append(folder)
@@ -520,8 +573,17 @@ def extract(archive, mesh_hexes, log=print):
         name, v, t = md.meshes[mid]
         uv, prim, mats = md.mesh_extra.get(mid, (None, np.zeros(len(t), np.int32), []))
         e = rep_for(h)
+        crop = crop_of(h)
+        if crop is not None:
+            if e is None or "#" not in h:
+                raise ValueError(f"a cut model needs its object: {h}")
+            name, v, t, uv, prim = _cut(name, v, t, uv, prim, e, crop)
+            if not len(t):
+                raise ValueError(f"{name}: no triangle of it in {crop}")
         lo, hi = v.min(0).astype(np.float64), v.max(0).astype(np.float64)
         col = _solid_shapes(md, e, None if "#" in h else (lo, hi)) if e is not None else None
+        if col is not None and crop is not None:
+            col = _cut_shape(col, e, crop)
         merged = False
         walk = map_walk(archive)
         col_names = shape_tri_materials(md, e.shapes, walk) if col is not None else None
@@ -532,7 +594,7 @@ def extract(archive, mesh_hexes, log=print):
         # a building part read as ITS object, with no collision of its own: none, as in its own map - its collision
         # is elsewhere, e.g. the barracks' wall pieces are covered by piece /14's FuzzyZone shell (their visible
         # triangles as collision, on the template's climbable material, would make the whole interior climbable)
-        nocol = col is None and "#" in h
+        nocol = col is None and "#" in h and crop is None      # (a cut piece of ground: its visible triangles)
         tmp = folder + ".tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
@@ -565,6 +627,10 @@ def extract(archive, mesh_hexes, log=print):
         if col is not None and col_names is not None and len(col_names) == len(col[1]):
             save_colmats(tmp, col_names, walk)
         edges = native.get(h, [])
+        if crop is not None:
+            M4 = np.array(e.matrix, np.float64).reshape(4, 4)
+            edges = [ed for ed in edges if _in_crop((((np.asarray(ed[0]) + np.asarray(ed[1])) / 2) @ M4[:3, :3] +
+                                                     M4[3, :3])[None, :2], crop)[0]]
         save_edges(tmp, edges)
         meta = dict(version=ASSET_VERSION, archive=os.path.abspath(archive), mesh=h.partition("#")[0], name=name, native_edges=len(edges),
                     nv=int(len(v)), nt=int(len(t)), lo=lo.tolist(), hi=hi.tolist(),

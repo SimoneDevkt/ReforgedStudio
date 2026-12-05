@@ -80,8 +80,11 @@ def _shape_arrays(fields):
 def _set_shape(fields, v, t, mats):
     if len(v) > 65535:
         raise ValueError("a MeshShape holds at most 65535 vertices")
-    v = np.asarray(v, dtype=np.float32)
-    code, (ox, oy, oz, sc) = mopp.build(v, t)
+    from . import buildcache
+    v = np.ascontiguousarray(np.asarray(v, dtype=np.float32))
+    # (the tree is a pure function of the shape: kept on disk by its bytes - scenebuild fills it in parallel first)
+    code, (ox, oy, oz, sc) = buildcache.cached("mopp", mopp.build, v,
+                                               np.ascontiguousarray(np.asarray(t, np.int64).reshape(-1, 3)))
     fields["Vertices"] = [v[i].tobytes() for i in range(len(v))]
     fields["IndicesTriangles"] = [struct.pack("<H", int(x)) for x in np.asarray(t).reshape(-1)]
     fields["IndicesMaterial"] = [bytes([b]) for b in mats]

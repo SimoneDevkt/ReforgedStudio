@@ -8,7 +8,7 @@ Commands: hello, maps, open {archive}, select_building {archive, uids, current, 
 plan.py}, install {dest}, restore {archive}, status {archive}, library {prefer: map title} (the asset library's index
 state: indexes missing maps in the background), assets {keys} (the asset scene the app draws library models from),
 nav {archive} (the crowds' navmesh), blend {archive} (blend groups and the stock ones to place), climb {archive}
-(climbable edges), mapsettings {archive} / mapsettings_preview {archive, settings} (the Map panel: lighting, kill
+(climbable edges), climb_preview {archive, request, targets} (the climbing Build will generate), mapsettings {archive} / mapsettings_preview {archive, settings} (the Map panel: lighting, kill
 height, view distance), boundaries {archive} / gameplay {archive} / map_check {archive, request} (spawn points per
 mode, boundaries, gameplay objects), plus the character and SP-area commands below, quit. Everything the engine prints goes to the app as
 log lines (stdout carries only the protocol).
@@ -85,6 +85,14 @@ def cmd_maps(_a):
 
 def cmd_open(a):
     path = os.path.abspath(a["archive"])
+    # the game's own file with a test build installed over it (e.g. a project naming the game folder's map): the kept
+    # original is opened instead - edits and builds start from the original, never from an installed build
+    name = os.path.basename(path)
+    if os.path.normcase(os.path.dirname(path)) == os.path.normcase(os.path.abspath(install.LIVE)):
+        kept = install.original_of(name)
+        if os.path.exists(kept) and not install.is_original(name):
+            log(f"{name}: the game has a test build installed - opening the kept original ({kept})")
+            path = os.path.abspath(kept)
     md = mapdata.load(path, log=log)
     cache = scene_cache.write(path, md, log=log)
     return dict(archive=path, title=maps.title(path), cache=cache, skipped=md.skipped)
@@ -99,8 +107,9 @@ def cmd_library(a):
     global _indexer
     if _indexer is None:
         _indexer = library.Indexer(log=log)
+    import acrlib
     import splib
-    ms = [m for m in maps.known_maps() if m["kind"] != "AC3"] + splib.sp_maps()      # (the install's SP maps)
+    ms = [m for m in maps.known_maps() if m["kind"] != "AC3"] + splib.sp_maps() + acrlib.sp_maps()   # (installs' SP)
     return _indexer.state(ms, prefer=a.get("prefer"), wanted=set(a.get("sp_wanted", [])))
 
 
@@ -358,6 +367,12 @@ def cmd_climb(a):
     return climbview.climb_data(os.path.abspath(a["archive"]))
 
 
+def cmd_climb_preview(a):
+    """The climbing Build will generate for some objects of the request (climbpreview.py): world edges per target."""
+    import climbpreview
+    return climbpreview.preview(a["archive"], a["request"], a["targets"])
+
+
 def cmd_blend(a):
     """The map's blend groups (their NPC slots) and the stock maps' blend groups to place."""
     import blendview
@@ -445,9 +460,18 @@ def cmd_status(a):
     name = os.path.basename(a["archive"])
     live = os.path.join(install.LIVE, name)
     release = install.original_of(name)
-    return dict(live=live, exists=os.path.exists(live), original=install.is_original(name), release=release,
+    original = install.is_original(name)
+    if not os.path.exists(release):
+        release = live                 # nothing kept yet: the game's own file is the release's (as maps.known_maps lists it)
+
+    def same(p, q):
+        return os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(q))
+    # the game's file opened while it is still the original (the Maps entry before the first install, or the same
+    # map after put-back) is as good as the kept copy
+    from_release = same(release, a["archive"]) or (same(live, a["archive"]) and original)
+    return dict(live=live, exists=os.path.exists(live), original=original, release=release,
                 game=os.path.dirname(install.LIVE), exe=os.path.join(os.path.dirname(install.LIVE), games.target().exe_name),
-                from_release=os.path.normcase(os.path.abspath(release)) == os.path.normcase(os.path.abspath(a["archive"])))
+                from_release=from_release)
 
 
 COMMANDS = {k[4:]: v for k, v in globals().items() if k.startswith("cmd_")}

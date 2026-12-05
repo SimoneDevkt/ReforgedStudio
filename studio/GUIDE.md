@@ -66,6 +66,10 @@ market stalls, crates, trees ...). Right-click a model to file it under another 
 2. Look at the spot in the viewport, then **double-click** the model: it stands where the camera looks.
 3. Move and turn it like any object. Its **Solid** box gives it collision and climb edges; **Climbing** chooses
    *as in its own map*, *climbable everywhere*, *climbable outside* (handholds on outer walls only) or *not climbable*.
+   With **Show > climb edges** on, select it to see the ledges and handhold rows Build will generate for it, drawn
+   **dashed** (its own edges are solid); the Inspector counts them. The same works for copies and map objects made
+   climbable or climbable outside. A model with more than 500 ledges (a cliff, a whole ruin) stays one model: its
+   collision and its ledges of 0.5 m or more go on invisible pieces of up to 500 each, with no handhold rows.
 
 **+ Wall / + Box / + Slab** (Add menu) adds a simple shape in any material from the Library (pick it with **Use**
 under a model's preview). Set its size in the Inspector.
@@ -123,6 +127,10 @@ With the singleplayer folder set:
 
 * **Singleplayer models**: the Library's map list has a *Singleplayer* part (Boston, New York, the Frontier,
   Homestead ...). Choose one and its models are listed like any map's (the first read takes a few minutes).
+* **Revelations' singleplayer models**: with Revelations' install set, its singleplayer worlds (Masyaf, Constantinople,
+  Cappadocia, the Animus island, the memory sequences ...) are listed in the same part as *Revelations: ...*. Choose
+  one and its models come in with their textures, their own collision and their own climb edges (Masyaf: 560 models,
+  read in seconds). Models only Revelations' shared DataPC.forge holds are not listed.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like
@@ -181,6 +189,8 @@ Install refuses.
 * Workspace (your builds, caches, the kept originals): chosen at setup, `Documents\Reforged Studio` by default.
 * Window layout: `studio\build\studio_layout.ini` (delete it for the default layout).
 * Your assets: `<workspace>\assets`.
+* Build cache: `<workspace>\cache\build` - placed models' collision trees and encoded textures, kept by their content so
+  the next build reuses them (the build's result is the same with or without it; delete it any time).
 
 ## Troubleshooting
 
