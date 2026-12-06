@@ -495,7 +495,10 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
         diffuse_by_shape.setdefault((h_["format"], h_["width"], h_["height"]), u_)
 
     def smaller_donor(donor, pixels):
-        """The donor, or a stock colour map of the same format no bigger than the picture (powers of two)."""
+        """The donor, or a stock colour map of the same format no bigger than the picture (powers of two): that
+        shape, else the one with the most pixels up to the picture's (closest in shape on a tie - the picture is
+        stretched to it, its UVs being 0..1). (Without the fallback a 64 x 128 picture on Boston Mill, which has no
+        64 x 128 map of the format, took its 512 x 1024 donor: 64 times the memory, 85 MB of the Mirage palace's.)"""
         hd = dxt.header(donor)
         ph, pw = np.asarray(pixels).shape[:2]
         fit = lambda n, cap: max(4, min(cap, 1 << (max(int(n), 1).bit_length() - 1)))  # noqa: E731
@@ -503,6 +506,11 @@ def apply(src, dest, swaps=None, new=None, id_avoid=(), log=print, far=True):
         if (w, h) == (hd["width"], hd["height"]):
             return donor
         u_ = diffuse_by_shape.get((hd["format"], w, h))
+        if u_ is None:
+            fits = [(sw * sh, -abs(np.log2(sw / sh) - np.log2(w / h)), k) for (f, sw, sh), k in diffuse_by_shape.items()
+                    if f == hd["format"] and sw * sh <= w * h]
+            if fits and max(fits)[0] < hd["width"] * hd["height"]:
+                u_ = max(fits, key=lambda x: x[:2])[2]
         return tex[u_] if u_ is not None else donor
 
     # specs sharing another's maps come last (the rest keep their order: their ids don't move)

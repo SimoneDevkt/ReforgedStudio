@@ -74,6 +74,9 @@ def ledges(verts, tris, min_len=0.3, crease_cos=0.9):
             continue
         n0, n1 = fn[ground], fn[wall]
         d = np.cross(n0, n1)
+        if np.linalg.norm(d) < 0.05 * np.linalg.norm(n0) * np.linalg.norm(n1):
+            continue                                   # a near fold-back (a thin wedge, a sheet's two sides): no
+            #                                            wall to climb, and oriented() refuses parallel normals
         pa, pb = v[a], v[b]
         if np.dot(pb - pa, d) < 0:
             pa, pb = pb, pa
