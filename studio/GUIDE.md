@@ -1,31 +1,39 @@
 # Reforged Studio - user guide
 
-Reforged Studio edits Assassin's Creed III multiplayer: its maps and its characters. It reads the game you own,
-shows everything in 3D, builds your changes into test files, installs them into the game and puts the originals back.
-It also turns singleplayer areas into new multiplayer maps, and imports multiplayer maps from Assassin's Creed
-Revelations and Brotherhood.
+Reforged Studio edits maps for **Assassin's Creed III multiplayer**, **Assassin's Creed II (SP)**, and **Assassin's
+Creed Brotherhood (SP)**, as well as characters for AC3 multiplayer. It reads the games you own, shows everything in
+3D, builds your changes into test files, installs them into the game and puts the originals back. For AC3 multiplayer,
+it also turns singleplayer areas into new multiplayer maps and imports multiplayer maps from Assassin's Creed
+Revelations, Brotherhood and IV Black Flag.
 
 **F1** (Help > Keyboard shortcuts) lists every key.
 
 ## Setting up
 
-The first start asks for:
+The first start opens **File > Settings...** and lists all game profiles from `studio/games/*.json`:
 
-* **the game's multiplayer folder** - the one holding `DataPC.forge` (`...\Assassin's Creed III\multi`);
-* **the singleplayer folder** (optional) - the install's main folder, holding `DataPC_DX11.forge`; needed for
-  singleplayer models and areas;
-* **a workspace** - where builds, caches and the game's original files are kept (it grows to tens of GB: a character
+* **installed games** - detected Assassin's Creed folders are filled in automatically (clear any field to leave that
+  game out). Games marked **`[Edit]`** (AC3 MP, AC2 SP, Brotherhood SP) can be opened, edited, built and installed;
+  games marked **`[Import source]`** (Revelations MP, Brotherhood MP, Black Flag MP) are read-only sources for AC3 MP
+  map imports. At least one valid game install is enough (AC3 MP is optional if you only edit AC2 or Brotherhood).
+* **AC3 singleplayer folder** (optional, under AC3) - holding `DataPC_DX11.forge`; needed for AC3 singleplayer models
+  and areas;
+* **a workspace** - where builds, caches and the games' original backups are kept (it grows to tens of GB: a character
   build is a full copy of the 6 GB DataPC);
-* **Blender** (optional) - for editing character meshes;
-* **other games** (optional) - Assassin's Creed Revelations, Brotherhood and IV Black Flag installs found in the usual
-  places are filled in; change or clear any of them. The Studio only reads them (map imports) and never writes there.
+* **Blender** (optional) - for editing character meshes.
 
-The Studio then reads the game once (its maps, its characters and the ids in use - a few minutes). **File >
-Settings...** changes any of this later.
+The Studio then reads your configured games once (maps, and for AC3 MP its personas and IDs - a few minutes the first
+time). **File > Settings...** changes any of this later.
 
-**Your game files are safe.** Nothing in the game folder changes until you press **Install** or **Test in game**.
-Before a file is first replaced, the game's own copy is kept in `<workspace>\originals`, and **Put back** copies it
-in again. Builds always start from those originals, never from an installed build.
+**Your game files are safe.** Nothing in a game folder changes until you press **Install** or **Test in game**. Before
+a file is first replaced, the game's own copy is kept in `<workspace>\originals` (or `<workspace>\originals\<GAME>` for
+AC2 and Brotherhood), and **Put back** / **Restore the original** copies it back. Builds always start from those
+originals, never from an installed build.
+
+> **Note for AC2 & Brotherhood (SP):** multiplayer-only tools (navmesh, blend groups, time-of-day lighting, MP spawns
+> and boundaries) are automatically hidden on singleplayer maps. Moving or removing objects automatically un-merges them
+> from open-world `MultiInertComponent` clusters, and large solid placements automatically merge static physics per cell
+> to stay under the engine's rigid-body limit.
 
 The menu bar switches between the two workspaces: **Maps** and **Characters**.
 
@@ -66,6 +74,10 @@ market stalls, crates, trees ...). Right-click a model to file it under another 
 2. Look at the spot in the viewport, then **double-click** the model: it stands where the camera looks.
 3. Move and turn it like any object. Its **Solid** box gives it collision and climb edges; **Climbing** chooses
    *as in its own map*, *climbable everywhere*, *climbable outside* (handholds on outer walls only) or *not climbable*.
+   With **Show > climb edges** on, select it to see the ledges and handhold rows Build will generate for it, drawn
+   **dashed** (its own edges are solid); the Inspector counts them. The same works for copies and map objects made
+   climbable or climbable outside. A model with more than 500 ledges (a cliff, a whole ruin) stays one model: its
+   collision and its ledges of 0.5 m or more go on invisible pieces of up to 500 each, with no handhold rows.
 
 **+ Wall / + Box / + Slab** (Add menu) adds a simple shape in any material from the Library (pick it with **Use**
 under a model's preview). Set its size in the Inspector.
@@ -123,6 +135,10 @@ With the singleplayer folder set:
 
 * **Singleplayer models**: the Library's map list has a *Singleplayer* part (Boston, New York, the Frontier,
   Homestead ...). Choose one and its models are listed like any map's (the first read takes a few minutes).
+* **Revelations' singleplayer models**: with Revelations' install set, its singleplayer worlds (Masyaf, Constantinople,
+  Cappadocia, the Animus island, the memory sequences ...) are listed in the same part as *Revelations: ...*. Choose
+  one and its models come in with their textures, their own collision and their own climb edges (Masyaf: 560 models,
+  read in seconds). Models only Revelations' shared DataPC.forge holds are not listed.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like
@@ -181,6 +197,8 @@ Install refuses.
 * Workspace (your builds, caches, the kept originals): chosen at setup, `Documents\Reforged Studio` by default.
 * Window layout: `studio\build\studio_layout.ini` (delete it for the default layout).
 * Your assets: `<workspace>\assets`.
+* Build cache: `<workspace>\cache\build` - placed models' collision trees and encoded textures, kept by their content so
+  the next build reuses them (the build's result is the same with or without it; delete it any time).
 
 ## Troubleshooting
 

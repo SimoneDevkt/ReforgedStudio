@@ -88,6 +88,7 @@ class MapData:
 
 
 _SCHEMA = None
+_TEX_TAG = ""                       # appended to the texture cache folder's name under another game's schema
 SCHEMA_VERSION = 1
 
 
@@ -103,37 +104,49 @@ def schema():
     asks for resolves); unnamed fields read "0x%08X". Cached per exe (size + time) in <workspace>/cache/schema."""
     global _SCHEMA
     if _SCHEMA is None:
-        exe = schema_exe()
-        st = os.stat(exe)
         from . import games
-        stem = os.path.splitext(games.target().exe_name)[0]
-        cpath = os.path.join(CACHE, "schema", f"{stem}_{st.st_size}_{int(st.st_mtime)}_v{SCHEMA_VERSION}.json")
-        if os.path.exists(cpath):
-            _SCHEMA = _schema_model.load_json(cpath)
-        else:
-            roots = [os.path.join(REPO, *d) for d in (("ac3editor",), ("studio", "engine"), ("studio", "src"))]
-            mods = os.path.join(REPO, "release", "forge_modules.json")      # (the forge modules the Studio uses)
-            if os.path.exists(os.path.join(REPO, "forgelib")):
-                roots.append(os.path.join(REPO, "forgelib"))
-            elif os.path.exists(mods):
-                import json
-                with open(mods, encoding="utf-8") as fh:
-                    roots += [os.path.join(FORGE_REPO, m) for m in json.load(fh)["modules"]]
-            roots = [r for r in roots if os.path.exists(r)]
-            model = exe_schema.read_exe(exe, extra_names=exe_schema.source_names(*roots, exts=(".py", ".cpp", ".h", ".inc")))
-            os.makedirs(os.path.dirname(cpath), exist_ok=True)
-            # engine processes can read the schema at the same time on a new workspace: each writes its own temporary
-            # file, and one that finds the cache already written (or held open by another process) keeps that one
-            part = f"{cpath}.{os.getpid()}.part"
-            _schema_model.save_json(model, part)
-            try:
-                os.replace(part, cpath)
-            except OSError:
-                if not os.path.exists(cpath):
-                    raise
-                os.remove(part)
-            _SCHEMA = Schema(model)
+        _SCHEMA = schema_of(schema_exe(), os.path.splitext(games.target().exe_name)[0])
     return _SCHEMA
+
+
+def use_schema_of(exe):
+    """From now on this process decodes with the object schema of another game's exe (schema() returns it): a child
+    process reading that game's archive - Revelations' singleplayer worlds (studio/engine/acrlib.py)."""
+    global _SCHEMA, _TEX_TAG
+    stem = os.path.splitext(os.path.basename(exe))[0]
+    _SCHEMA = schema_of(exe, stem)
+    _TEX_TAG = "_" + stem           # (its textures apart: Revelations' SP and MP both have DataPC_ACFE_Constantinople)
+    return _SCHEMA
+
+
+def schema_of(exe, stem):
+    """The object schema read from `exe` (schema()'s way), cached as <stem>_<size>_<time>."""
+    st = os.stat(exe)
+    cpath = os.path.join(CACHE, "schema", f"{stem}_{st.st_size}_{int(st.st_mtime)}_v{SCHEMA_VERSION}.json")
+    if os.path.exists(cpath):
+        return _schema_model.load_json(cpath)
+    roots = [os.path.join(REPO, *d) for d in (("ac3editor",), ("studio", "engine"), ("studio", "src"))]
+    mods = os.path.join(REPO, "release", "forge_modules.json")      # (the forge modules the Studio uses)
+    if os.path.exists(os.path.join(REPO, "forgelib")):
+        roots.append(os.path.join(REPO, "forgelib"))
+    elif os.path.exists(mods):
+        import json
+        with open(mods, encoding="utf-8") as fh:
+            roots += [os.path.join(FORGE_REPO, m) for m in json.load(fh)["modules"]]
+    roots = [r for r in roots if os.path.exists(r)]
+    model = exe_schema.read_exe(exe, extra_names=exe_schema.source_names(*roots, exts=(".py", ".cpp", ".h", ".inc")))
+    os.makedirs(os.path.dirname(cpath), exist_ok=True)
+    # engine processes can read the schema at the same time on a new workspace: each writes its own temporary
+    # file, and one that finds the cache already written (or held open by another process) keeps that one
+    part = f"{cpath}.{os.getpid()}.part"
+    _schema_model.save_json(model, part)
+    try:
+        os.replace(part, cpath)
+    except OSError:
+        if not os.path.exists(cpath):
+            raise
+        os.remove(part)
+    return Schema(model)
 
 
 def iter_objects(archive, records=None):
@@ -287,7 +300,7 @@ def load(archive, use_cache=True, log=print):
     md = MapData(os.path.abspath(archive))
     lods, raw_meshes, skipped, kinds = {}, {}, {}, {}
     mesh_mats, material_set, tex_sets, textures = {}, {}, {}, {}
-    tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0])
+    tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0] + _TEX_TAG)
     os.makedirs(tex_dir, exist_ok=True)
 
     def skip(reason):

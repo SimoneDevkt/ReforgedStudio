@@ -38,7 +38,7 @@ void App::ms_set(const MsControl& c, float v, bool all) {
 }
 
 void App::load_mapsettings() {
-    if (!scene || workspace || msv.loaded || msv.loading) return;
+    if (!map_has_settings() || msv.loaded || msv.loading) return;
     msv.loading = true;
     std::string archive = scene->archive;
     engine.request("mapsettings", {{"archive", archive}}, [this, archive](bool ok, const json& r, const std::string& e) {
@@ -151,6 +151,13 @@ void App::ui_map_panel() {
     ImGui::Begin("Map");
     if (!scene || workspace) {
         ImGui::TextDisabled(workspace ? "The asset editor is open (no map)." : "No map open.");
+        ImGui::End();
+        return;
+    }
+    if (!map_has_settings()) {
+        ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1), "%s  (%s)", scene->title.c_str(), scene_caps.game_short.c_str());
+        ImGui::TextWrapped("Time-of-day, multiplayer spawns, boundaries and MP gameplay panels are not supported for %s maps.",
+                           scene_caps.game_title.c_str());
         ImGui::End();
         return;
     }
@@ -336,7 +343,7 @@ std::string App::ms_mode_rec() const {
 }
 
 void App::load_boundaries() {
-    if (!scene || workspace || msg.areas_loaded || msg.areas_loading) return;
+    if (!map_has_spawns() || msg.areas_loaded || msg.areas_loading) return;
     msg.areas_loading = true;
     std::string archive = scene->archive;
     engine.request("boundaries", {{"archive", archive}}, [this, archive](bool ok, const json& r, const std::string& e) {
@@ -367,7 +374,7 @@ void App::load_boundaries() {
 }
 
 void App::load_gameplay() {
-    if (!scene || workspace || msg.things_loaded || msg.things_loading) return;
+    if (!map_has_gameplay() || msg.things_loaded || msg.things_loading) return;
     msg.things_loading = true;
     std::string archive = scene->archive;
     engine.request("gameplay", {{"archive", archive}}, [this, archive](bool ok, const json& r, const std::string& e) {

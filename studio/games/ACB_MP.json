@@ -16,5 +16,7 @@
  },
  "maps": {"prefixes": ["AC2MP_", "ACR_"]},
  "capabilities": {"open": false, "source": true, "build": false, "install": false, "characters": false,
-                  "import_source": true}
+                  "navmesh": false, "blend": false, "gameplay": false, "map_settings": false,
+                  "ground": false, "spawns": false, "live": false, "climb": false,
+                  "fake_cell_min": 0, "import_source": true}
 }

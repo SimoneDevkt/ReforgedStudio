@@ -18,7 +18,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 GAMES_DIR = os.path.join(REPO, "studio", "games")
-ORDER = ("AC3", "ACR", "ACB", "AC4")
+ORDER = ("AC3", "AC2", "AC1", "ACR", "ACB", "AC4")
 TARGET = ("AC3", "MP")
 
 _PROFILES = {}
@@ -86,12 +86,13 @@ class Profile:
         return bool(mp_dir) and all(os.path.exists(os.path.join(mp_dir, m)) for m in self.data["install"]["markers"])
 
     def mp_dir_of(self, folder):
-        """A folder the user picked (the game folder or its multiplayer folder) -> the multiplayer folder, or None."""
+        """A folder the user picked (the game folder or its multiplayer folder) -> the archives folder, or None."""
         folder = os.path.normpath(folder) if folder else ""
         if not folder:
             return None
-        # (the multiplayer subfolder first: a game folder holds singleplayer archives under the same names)
-        for p in (os.path.join(folder, self.mp_subdir), folder):
+        # (the multiplayer subfolder first when one exists: a game folder may hold SP archives under the same names)
+        candidates = (os.path.join(folder, self.mp_subdir), folder) if self.mp_subdir else (folder,)
+        for p in candidates:
             if self.is_install(p):
                 return p
         return None
@@ -109,15 +110,32 @@ class Profile:
         AC3's multiplayer folder is forgelib's paths.AC3 (the folder Install writes to)."""
         cfg = load_config() if cfg is None else cfg
         conf = config_installs(cfg).get(self.game, {})
-        mp = conf.get("mp_dir") or (self.mp_dir_of(conf["root"]) if conf.get("root") else None)
-        if self.game == TARGET[0]:
+        if conf.get("disabled"):
+            return dict(root="", mp_dir="", exe="", found=False, configured=False)
+        mp = None
+        if self.mp_subdir:
+            if conf.get("mp_dir") and self.is_install(conf["mp_dir"]):
+                mp = conf["mp_dir"]
+            elif conf.get("root"):
+                mp = self.mp_dir_of(conf["root"])
+        else:
+            if conf.get("root") and self.is_install(conf["root"]):
+                mp = conf["root"]
+            elif conf.get("mp_dir") and self.is_install(conf["mp_dir"]):
+                mp = conf["mp_dir"]
+        if (self.game, self.edition) == TARGET:
             from . import mapdata  # noqa: F401  (puts forgelib on the path)
             import paths  # noqa: E402  (forgelib's, or a development setup's)
             mp = paths.AC3
         configured = bool(mp)
         if not mp:
             mp = self.detect()
-        root = conf.get("root") or (os.path.dirname(os.path.normpath(mp)) if mp else "")
+        if conf.get("root"):
+            root = conf["root"]
+        elif mp:
+            root = os.path.normpath(mp) if not self.mp_subdir else os.path.dirname(os.path.normpath(mp))
+        else:
+            root = ""
         return dict(root=root, mp_dir=mp or "", exe=os.path.join(root, self.exe_name) if root else "",
                     found=self.is_install(mp), configured=configured)
 
@@ -211,8 +229,8 @@ def sources(cfg=None):
 
 
 def read_only_dirs(cfg=None):
-    """Every source install's folder: never written to."""
-    return [i["root"] for _p, i in sources(cfg) if i["root"]]
+    """Every read-only source install's folder: never written to."""
+    return [i["root"] for p, i in sources(cfg) if not p.can("install") and i["root"]]
 
 
 def assert_source_untouched(path, cfg=None):

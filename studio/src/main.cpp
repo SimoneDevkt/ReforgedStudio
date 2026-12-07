@@ -20,6 +20,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -125,7 +126,11 @@ static uint32_t rgba(float r, float g, float b, float a = 1) {
 
 // ------------------------------------------------------------------------------------------------ the app --
 
-struct MapEntry { std::string path, title, source, kind; };
+struct MapEntry { std::string path, title, source, kind, section, tag, game; };
+static MapEntry map_entry_from(const json& m) {
+    return {m["path"], m["title"], m["source"], m.value("kind", std::string()),
+            m.value("section", std::string()), m.value("tag", std::string()), m.value("game", std::string())};
+}
 
 struct Camera {
     V3 pos{0, -40, 30};
@@ -315,6 +320,18 @@ struct App {
     // climbing - the map's climb edges and no-climb collision (engine climbview.py), each library model's own
     ClimbView climbv;
     bool show_climb = false;
+    // the climbing Build will generate (engine climbpreview.py), per object previewed - drawn dashed, moved with it
+    struct GenClimb {
+        int id = -1;                       // the object
+        M4 at;                             // where it stood when computed (the edges' world frame)
+        std::vector<ClimbEdge> edges;
+        std::vector<std::string> notes;
+        std::string shared;                // an outside layer shared by a whole group / building: drawn once
+        bool pending = false, done = false;
+    };
+    std::unordered_map<std::string, GenClimb> gen_climb;   // by tag: p<copy> placed, c<copy> copy, m / o<entity>
+    json gen_climb_want;
+    bool gen_climb_busy = false;
     // box select (a drag from empty space), the self-test
     bool marquee_on = false, marquee_add = false, sa_test = false;
     // library categories (categories.h): the filter shown, the user's filing, a new category's name being typed
@@ -458,6 +475,22 @@ struct App {
     bool tg_restore = true, tg_dry = false, tg_test = false;
     bool tg_chr = false;                              // (the test is a character build: its DataPC goes in and back)
     std::string game_exe;
+    struct SceneCaps {
+        std::string game = "AC3", edition = "MP", game_title = "Assassin's Creed III multiplayer";
+        std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
+        bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
+        bool map_settings = true, ground = true, spawns = true, live = true, climb = true;
+        int fake_cell_min = 0;
+    } scene_caps, pending_caps;
+    bool scene_readonly = false, pending_readonly = false;
+    bool map_readonly() const { return scene != nullptr && !workspace && (scene_readonly || !scene_caps.build); }
+    bool map_has_nav() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.navmesh; }
+    bool map_has_blend() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.blend; }
+    bool map_has_ground() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.ground; }
+    bool map_has_settings() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.map_settings; }
+    bool map_has_spawns() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.spawns; }
+    bool map_has_live() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.live; }
+    bool map_has_gameplay() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.gameplay; }
     std::wstring tg_proc = L"AC3MP.exe";
     double tg_t = 0, tg_poll = 0, tg_gone = 0;
     bool tg_restored = false;
@@ -567,7 +600,7 @@ struct App {
         engine.request("maps", json::object(), [this](bool ok, const json& r, const std::string& e) {
             if (!ok) { add_log("map list: " + e); return; }
             maps.clear();
-            for (auto& m : r["maps"]) maps.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+            for (auto& m : r["maps"]) maps.push_back(map_entry_from(m));
         });
     }
 
@@ -583,6 +616,28 @@ struct App {
         engine.request("open", {{"archive", path}}, [this](bool ok, const json& r, const std::string& e) {
             if (!ok) { load_state = 4; load_error = e; status = "Couldn't open the map: " + e; return; }
             std::string cache = r["cache"], archive = r["archive"], title = r["title"];
+            pending_caps = SceneCaps();
+            pending_caps.game = r.value("game", std::string("AC3"));
+            pending_caps.edition = r.value("edition", std::string("MP"));
+            pending_caps.game_title = r.value("game_title", pending_caps.game);
+            pending_caps.game_short = r.value("game_short", pending_caps.game);
+            pending_caps.exe_name = r.value("game_exe_name", std::string("AC3MP.exe"));
+            if (r.contains("capabilities") && r["capabilities"].is_object()) {
+                const json& cp = r["capabilities"];
+                pending_caps.build = cp.value("build", true);
+                pending_caps.install = cp.value("install", true);
+                pending_caps.navmesh = cp.value("navmesh", false);
+                pending_caps.blend = cp.value("blend", false);
+                pending_caps.gameplay = cp.value("gameplay", false);
+                pending_caps.map_settings = cp.value("map_settings", false);
+                pending_caps.ground = cp.value("ground", false);
+                pending_caps.spawns = cp.value("spawns", false);
+                pending_caps.live = cp.value("live", false);
+                pending_caps.climb = cp.value("climb", true);
+                pending_caps.fake_cell_min = cp.value("fake_cell_min", 0);
+                pending_caps.test_hint = cp.value("test_hint", std::string("{title}"));
+            }
+            pending_readonly = r.value("readonly", false);
             // the old scene goes first (its GPU resources too), then a thread reads and uploads the new one
             selection.clear();
             hovered = -1;
@@ -615,6 +670,8 @@ struct App {
         if (load_state != 3) return;
         if (loader.joinable()) loader.join();
         scene = std::move(loaded);
+        scene_caps = pending_caps;
+        scene_readonly = pending_readonly;
         edits.reset(scene.get());
         sel_region = -1;
         drawing_region = scattering = false;
@@ -622,15 +679,28 @@ struct App {
         draft.clear();
         navv = NavView();
         sel_route = -1;
-        if (show_nav || show_waypoints || show_routes) load_nav();
+        if (map_has_nav() && (show_nav || show_waypoints || show_routes)) load_nav();
         blendv = BlendView();
         climbv = ClimbView();
-        if (show_climb) load_climb();
-        if (show_blend) load_blend();
+        gen_climb.clear();
+        gen_climb_want = json();
+        if (show_climb && scene_caps.climb) load_climb();
+        if (map_has_blend() && show_blend) load_blend();
         msv = MsView();
         msg = MsGame();
         ms_area = ms_corner = gp_sel = -1;
         record_hidden.assign(scene->records.size(), 0);
+        if (scene_caps.fake_cell_min > 0) {
+            // Open-world archives store far low-LOD FakeCell stand-in tiles in high quadtree cells
+            // (e.g. Cell01024..Cell01364); hide them by default to avoid z-fighting with detailed cells (toggleable in Outliner).
+            for (size_t i = 0; i < scene->records.size(); i++) {
+                const std::string& rn = scene->records[i].name;
+                if (rn.size() > 14 && rn.rfind("Cell", 0) == 0 && rn.compare(rn.size() - 10, 10, "_DataBlock") == 0) {
+                    int cn = std::atoi(rn.c_str() + 4);
+                    if (cn >= scene_caps.fake_cell_min) record_hidden[i] = 1;
+                }
+            }
+        }
         mode_record = -1;
         for (size_t i = 0; i < scene->records.size(); i++)
             if (!scene->records[i].label.empty() && scene->records[i].label.find("Manhunt") != std::string::npos) {
@@ -667,7 +737,8 @@ struct App {
             from_release = r.value("from_release", true);
             game_exe = r.value("exe", std::string());
             release_file = r.value("release", std::string());
-            live_state = !r.value("exists", false) ? "the game has no such file"
+            live_state = r.value("readonly", false) ? "Assassin's Creed II (read-only viewport mode)"
+                         : !r.value("exists", false) ? "the game has no such file"
                          : r.value("original", false) ? "the game has the release's map (original)"
                                                        : "the game has a changed map (a test build is installed)";
         });
@@ -818,7 +889,7 @@ struct App {
         return scene && k >= 0 && k < (int)edits.cur.regions.size() && !edits.cur.regions[k].removed;
     }
     void load_nav() {
-        if (!scene || navv.loaded || navv.loading) return;
+        if (!map_has_nav() || navv.loaded || navv.loading) return;
         navv.loading = true;
         std::string archive = scene->archive;
         engine.request("nav", {{"archive", archive}}, [this, archive](bool ok, const json& r, const std::string& e) {
@@ -1165,6 +1236,92 @@ struct App {
         });
         return c;
     }
+    // ---- the climbing Build generates (ledges on the collision, handhold rows, outer-wall layers), previewed
+    // an object's tag when Build generates climbing for it ("" when not): a placed model on "generated" / "outside",
+    // a copy on either, a map object made climbable (m) or climbable outside (o)
+    std::string gen_tag(int id) const {
+        if (!scene || id < 0 || id >= edits.count() || edits.removed(id)) return "";
+        int ne = (int)scene->entities.size();
+        if (edits.is_copy(id)) {
+            const CopyObj& co = edits.cur.copies[id - ne];
+            if (co.asset >= 0) {
+                const std::string& key = edits.assets[co.asset].key;
+                int cm = co.climb >= 0 ? co.climb : default_climb(key);
+                if ((cm != CLIMB_GENERATED && cm != CLIMB_OUTSIDE) || (cm == CLIMB_GENERATED && !co.solid)) return "";
+                return "p" + std::to_string(id - ne);
+            }
+            if (scene->entities[co.src].flags & F_SPAWN) return "";
+            return co.climb == CLIMB_GENERATED || co.climb == CLIMB_OUTSIDE ? "c" + std::to_string(id - ne) : "";
+        }
+        if (id >= (int)edits.cur.climbable.size() || !edits.cur.climbable[id]) return "";
+        return (edits.cur.climbable[id] == 2 ? "o" : "m") + std::to_string(id);
+    }
+    // the engine's target for it (climbpreview.preview): a copy by its index in the request's "places" / "copies"
+    // (Edits::request's order)
+    json gen_target(int id) const {
+        std::string tag = gen_tag(id);
+        if (tag.empty()) return json();
+        int ne = (int)scene->entities.size();
+        if (tag[0] == 'p' || tag[0] == 'c') {
+            int k = id - ne, idx = 0;
+            bool place = tag[0] == 'p';
+            for (int j = 0; j < k; j++) {
+                const CopyObj& o = edits.cur.copies[j];
+                if (o.removed) continue;
+                idx += place ? o.asset >= 0 : (o.asset < 0 && !(scene->entities[o.src].flags & F_SPAWN));
+            }
+            return {{"tag", tag}, {"kind", place ? "place" : "copy"}, {"index", idx}};
+        }
+        return {{"tag", tag}, {"kind", tag[0] == 'o' ? "outside" : "climbable"}, {"uid", uid_hex(scene->entities[id].uid)}};
+    }
+    // the selection's generated climbing, asked of the engine when the selection or the edits change (an unchanged
+    // object comes back from its cache at once); objects previewed before keep theirs, moved with them
+    void gen_climb_tick() {
+        if (!show_climb || !scene || workspace || gen_climb_busy || engine.busy() || dragging || ImGui::IsAnyItemActive())
+            return;
+        json targets = json::array();
+        std::vector<std::pair<std::string, int>> tags;
+        for (int id : selection) {
+            json t = gen_target(id);
+            if (t.is_null()) continue;
+            tags.push_back({t["tag"].get<std::string>(), id});
+            targets.push_back(t);
+        }
+        json req = edits.request(carry_ground);
+        json want = {{"targets", targets}, {"request", req}};
+        if (want == gen_climb_want) return;
+        gen_climb_want = want;
+        if (targets.empty()) return;
+        std::vector<std::pair<std::string, M4>> at;
+        for (auto& [tag, id] : tags) {
+            GenClimb& g = gen_climb[tag];
+            g.id = id;
+            g.pending = true;
+            at.push_back({tag, edits.matrix(id)});
+        }
+        gen_climb_busy = true;
+        std::string archive = scene->archive;
+        engine.request("climb_preview", {{"archive", archive}, {"request", req}, {"targets", targets}},
+                       [this, archive, at](bool ok, const json& r, const std::string& e) {
+            gen_climb_busy = false;
+            if (!scene || scene->archive != archive) return;
+            for (auto& [tag, m] : at) gen_climb[tag].pending = false;
+            if (!ok) { status = "Generated climbing: " + e; return; }
+            for (auto& it : r["items"]) {
+                std::string tag = it["tag"].get<std::string>();
+                GenClimb& g = gen_climb[tag];
+                AssetClimb got;
+                got.read(json{{"edges", it["edges"]}});
+                g.edges = std::move(got.edges);
+                g.notes.clear();
+                for (auto& n : it.value("notes", json::array())) g.notes.push_back(n.get<std::string>());
+                g.shared = it.value("shared", std::string());
+                for (auto& [t2, m] : at)
+                    if (t2 == tag) g.at = m;
+                g.done = true;
+            }
+        });
+    }
 
     // ---- the live match view
     void live_toggle() {
@@ -1192,7 +1349,7 @@ struct App {
 
     // ---- blend groups
     void load_blend() {
-        if (!scene || workspace || blendv.loaded || blendv.loading) return;
+        if (!map_has_blend() || blendv.loaded || blendv.loading) return;
         blendv.loading = true;
         std::string archive = scene->archive;
         auto read = [](const json& r) {
@@ -2084,7 +2241,7 @@ struct App {
             engine.request("maps", json::object(), [this](bool ok2, const json& r2, const std::string&) {
                 if (!ok2) return;
                 maps.clear();
-                for (auto& m : r2["maps"]) maps.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+                for (auto& m : r2["maps"]) maps.push_back(map_entry_from(m));
             });
         });
     }
@@ -2293,7 +2450,7 @@ struct App {
             engine.request("maps", json::object(), [this](bool ok2, const json& r2, const std::string&) {
                 if (!ok2) return;
                 maps.clear();
-                for (auto& m : r2["maps"]) maps.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+                for (auto& m : r2["maps"]) maps.push_back(map_entry_from(m));
             });
         });
     }
@@ -2950,11 +3107,14 @@ struct App {
     // been gone 20 s (its Uplay check exits and is relaunched twice at every start), the original goes back
     void test_in_game() {
         if (!scene || workspace) { status = "Open a map first"; return; }
-        if (tg_state) { status = "Already testing - quit AC3 (the original comes back) or Build > Stop testing"; return; }
-        if (!tg_dry && process_running(L"AC3MP.exe")) {
-            status = "AC3 is running - close it first (a map can't be swapped under a running game)";
+        std::wstring proc = widen(scene_caps.exe_name.empty() ? "AC3MP.exe" : scene_caps.exe_name);
+        std::string gname = scene_caps.game_short.empty() ? scene_caps.game : scene_caps.game_short;
+        if (tg_state) { status = "Already testing - quit " + gname + " (the original comes back) or Build > Stop testing"; return; }
+        if (!tg_dry && process_running(proc)) {
+            status = gname + " is running - close it first (a map can't be swapped under a running game)";
             return;
         }
+        tg_proc = proc;
         bool fresh = !last_dest.empty() && build_ok && edits.at == built_at;
         tg_restored = false;
         tg_chr = false;
@@ -2970,7 +3130,8 @@ struct App {
         if (tg_dry) { tg_launch(); return; }
         if (!from_release) {
             tg_state = 0;
-            status = "Test in game: this map isn't the release's (AC3's original) - use Build > Install to put it in on purpose";
+            std::string gname = scene_caps.game_short.empty() ? scene_caps.game : scene_caps.game_short;
+            status = "Test in game: this map isn't the active original (" + gname + ") - use Build > Install to put it in on purpose";
             return;
         }
         engine.request("install", {{"dest", last_dest}}, [this](bool ok, const json& r, const std::string& e) {
@@ -2990,16 +3151,24 @@ struct App {
             return;
         }
         if (game_exe.empty() || !file_exists(game_exe)) {
-            status = "Test in game: installed, but AC3MP.exe wasn't found - start the game yourself";
+            status = "Test in game: installed, but the game exe wasn't found - start the game yourself";
             add_log(status);
             return;
         }
         std::wstring exe = widen(game_exe), dir = exe.substr(0, exe.find_last_of(L"\\/"));
         HINSTANCE h = ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
-        std::string where = tg_chr ? "the customisation menu > " + persona_name(chr.loaded_id) : "Training > " + (scene ? scene->title : std::string());
-        status = (INT_PTR)h > 32 ? "Test in game: AC3 is starting - in the game: " + where +
-                                       (tg_restore ? (tg_chr ? ". The original DataPC comes back when you quit AC3." : ". The original comes back when you quit AC3.") : ".")
-                                 : "Test in game: AC3 didn't start (" + std::to_string((INT_PTR)h) + ") - start it yourself";
+        std::string gname = scene_caps.game_short.empty() ? scene_caps.game : scene_caps.game_short;
+        std::string where;
+        if (tg_chr) {
+            where = "the customisation menu > " + persona_name(chr.loaded_id);
+        } else {
+            where = scene_caps.test_hint;
+            size_t ph = where.find("{title}");
+            if (ph != std::string::npos) where.replace(ph, 7, scene ? scene->title : std::string());
+        }
+        status = (INT_PTR)h > 32 ? "Test in game: " + gname + " is starting - in the game: " + where +
+                                       (tg_restore ? (tg_chr ? ". The original DataPC comes back when you quit." : ". The original comes back when you quit " + gname + ".") : ".")
+                                 : "Test in game: " + gname + " didn't start (" + std::to_string((INT_PTR)h) + ") - start it yourself";
         add_log(status);
     }
     void tg_tick() {
@@ -3054,7 +3223,7 @@ struct App {
         engine.request("maps", json::object(), [this](bool ok, const json& r, const std::string&) {
             if (!ok) return;
             std::vector<MapEntry> now;
-            for (auto& m : r["maps"]) now.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+            for (auto& m : r["maps"]) now.push_back(map_entry_from(m));
             auto same = [](const MapEntry& a, const MapEntry& b) { return a.path == b.path && a.title == b.title && a.source == b.source; };
             if (now.size() == maps.size() && std::equal(now.begin(), now.end(), maps.begin(), same)) return;
             int added = 0;
@@ -4191,7 +4360,8 @@ struct App {
         json j = json::parse(ss.str(), nullptr, false);
         if (j.is_discarded() || !j.contains("archive")) { status = "Not an Reforged Studio project: " + path; return; }
         j["_path"] = path;
-        carry_ground = j.value("carry_ground", true);
+        if (j.contains("carry_ground") && j["carry_ground"].is_boolean()) carry_ground = j["carry_ground"].get<bool>();
+        else carry_ground = true;
         if (scene && scene->archive == j["archive"].get<std::string>()) {
             edits.reset(scene.get());
             std::string p = edits.apply_project(j);
@@ -4212,8 +4382,15 @@ struct App {
         bool open = false, ingesting = false;
         char game[512] = "", sp[512] = "", work[512] = "", blender[512] = "";
         std::string error, ingest_msg;
-        // the other games' installs (read only: map imports), from their profiles (studio\games\<GAME>_MP.json)
-        struct Source { std::string game, title, exe, subdir; std::vector<std::string> guesses; char dir[512] = ""; };
+        // every game in studio\games\*.json, merged per game when both SP and MP profiles exist
+        struct Source {
+            std::string game, title, short_name, exe, subdir, sp_exe;
+            std::vector<std::string> markers, sp_markers, guesses;
+            bool has_sp = false, has_mp = false;
+            bool can_open_sp = false, can_build_sp = false;
+            bool can_open_mp = false, can_build_mp = false, can_sp_areas = false, can_import_source = false;
+            char dir[512] = "";
+        };
         std::vector<Source> sources;
         std::string target_title = "Assassin's Creed III multiplayer";
     } setup;
@@ -4463,7 +4640,7 @@ void App::ui() {
 
 void App::ui_menu() {
     if (!ImGui::BeginMainMenuBar()) return;
-    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.2f, 1), "AC3");
+    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.2f, 1), "REFORGED");
     ImGui::SameLine(0, 4);
     ImGui::TextUnformatted("STUDIO");
     ImGui::SameLine();
@@ -4543,11 +4720,11 @@ void App::ui_menu() {
         if (ImGui::MenuItem("Add a wall", nullptr, false, scene != nullptr)) add_primitive("wall");
         if (ImGui::MenuItem("Add a box", nullptr, false, scene != nullptr)) add_primitive("box");
         if (ImGui::MenuItem("Add a floor slab", nullptr, false, scene != nullptr)) add_primitive("slab");
-        if (ImGui::MenuItem("Raise / lower ground...", nullptr, false, scene && !workspace)) start_region();
-        if (ImGui::MenuItem("Remake the navmesh in an area...", nullptr, false, scene && !workspace)) start_region(AREA_NAV_REMAKE);
-        if (ImGui::MenuItem("Keep crowds out of an area...", nullptr, false, scene && !workspace)) start_region(AREA_NAV_BLOCK);
-        if (ImGui::MenuItem("Clear the map (start from bare)...", nullptr, false, scene && !workspace)) bare_ask = true;
-        if (ImGui::MenuItem("Clear an area...", nullptr, false, scene && !workspace)) { load_gameplay(); start_region(AREA_CLEAR); }
+        if (ImGui::MenuItem("Raise / lower ground...", nullptr, false, map_has_ground())) start_region();
+        if (ImGui::MenuItem("Remake the navmesh in an area...", nullptr, false, map_has_nav())) start_region(AREA_NAV_REMAKE);
+        if (ImGui::MenuItem("Keep crowds out of an area...", nullptr, false, map_has_nav())) start_region(AREA_NAV_BLOCK);
+        if (ImGui::MenuItem("Clear the map (start from bare)...", nullptr, false, map_has_ground())) bare_ask = true;
+        if (ImGui::MenuItem("Clear an area...", nullptr, false, map_has_gameplay())) { load_gameplay(); start_region(AREA_CLEAR); }
         if (ImGui::MenuItem("Save selection as an asset...", nullptr, false, sel)) { ask_name_for = 0; ask_name = true; name_buf[0] = 0; }
         if (ImGui::MenuItem("Make asset from building...", nullptr, false, sel && !workspace)) { ask_name_for = 2; ask_name = true; name_buf[0] = 0; }
         ImGui::Separator();
@@ -4571,28 +4748,33 @@ void App::ui_menu() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Build")) {
-        if (ImGui::MenuItem("Test in game", "F5", false, scene && !workspace && !engine.busy() && !tg_state)) test_in_game();
+        bool can_build = scene && !workspace && !map_readonly();
+        if (ImGui::MenuItem("Test in game", "F5", false, can_build && !engine.busy() && !tg_state)) test_in_game();
         if (ImGui::MenuItem("Stop testing", nullptr, false, tg_state != 0)) { tg_state = 0; status = "Stopped watching the game"; }
         ImGui::MenuItem("Put the original back when the game closes", nullptr, &tg_restore);
         ImGui::Separator();
-        if (ImGui::MenuItem("Build test map", "Ctrl+B", false, scene && !engine.busy())) build();
-        if (ImGui::MenuItem("Install into the game", nullptr, false, !last_dest.empty() && !engine.busy())) install_build();
-        if (ImGui::MenuItem("Restore the original", nullptr, false, scene && !engine.busy())) restore_original();
-        ImGui::Separator();
-        ImGui::MenuItem("Buildings carry their ground", nullptr, &carry_ground);
+        if (ImGui::MenuItem("Build test map", "Ctrl+B", false, can_build && !engine.busy())) build();
+        if (ImGui::MenuItem("Install into the game", nullptr, false, can_build && !last_dest.empty() && !engine.busy())) install_build();
+        if (ImGui::MenuItem("Restore the original", nullptr, false, can_build && !engine.busy())) restore_original();
+        if (map_has_ground()) {
+            ImGui::Separator();
+            ImGui::MenuItem("Buildings carry their ground", nullptr, &carry_ground);
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
         if (ImGui::MenuItem("Keyboard shortcuts", "F1")) show_help = true;
         ImGui::Separator();
         ImGui::Text("Engine: %s", python.c_str());
-        ImGui::Text("ac3-editor: %s", repo.c_str());
+        ImGui::Text("Studio: %s", repo.c_str());
         ImGui::TextDisabled("Settings: %s", settings_path().c_str());
         ImGui::EndMenu();
     }
     if (scene) {
         ImGui::Separator();
-        ImGui::TextDisabled("%s%s", scene->title.c_str(), edits.dirty() ? "  (changed)" : "");
+        ImVec4 col = scene_caps.game == "AC3" ? ImVec4(0.8f, 0.8f, 0.82f, 1) : ImVec4(0.55f, 0.85f, 1.0f, 1);
+        ImGui::TextColored(col, "%s  (%s)%s", scene->title.c_str(), scene_caps.game_short.c_str(),
+                           edits.dirty() ? "  (changed)" : "");
     }
     ImGui::EndMainMenuBar();
 }
@@ -4621,7 +4803,9 @@ void App::ui_maps() {
     std::string last_kind;
     for (auto& m : maps) {
         if (!contains_ci(m.title + " " + m.source, map_filter)) continue;
-        std::string section = m.kind == "AC3" ? "AC3 originals (untouched - a reference)"
+        std::string section = !m.section.empty() ? m.section
+                              : m.kind == "AC3" ? "AC3 originals (untouched - a reference)"
+                              : m.kind == "ac2" ? "Assassin's Creed II"
                               : m.kind == "sparea" ? "From singleplayer areas"
                               : m.kind == "import" ? "Imported from other games" : "Release (what the game runs)";
         if (section != last_kind) {
@@ -4638,8 +4822,11 @@ void App::ui_maps() {
             }
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s\nDouble-click to open", m.source.c_str(), m.path.c_str());
-        std::string tag = m.kind == "AC3" ? "original" : m.kind == "sparea" ? "SP area" : m.kind == "import" ? "imported"
-                                                                                                         : m.source.substr(m.source.find('(') + 1);
+        std::string tag = !m.tag.empty() ? m.tag
+                          : m.kind == "AC3" ? "original"
+                          : m.kind == "ac2" ? (m.source.find("original") != std::string::npos ? "AC2 orig" : "AC2")
+                          : m.kind == "sparea" ? "SP area" : m.kind == "import" ? "imported"
+                                                                                 : m.source.substr(m.source.find('(') + 1);
         if (!tag.empty() && tag.back() == ')') tag.pop_back();
         ImGui::SameLine(std::max(120.0f, ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(tag.c_str()).x));
         ImGui::TextDisabled("%s", tag.c_str());
@@ -5058,11 +5245,25 @@ void App::ui_inspector() {
                 if (c.noclimb > 0.5f * c.area)
                     ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "Mostly no-climb (FuzzyZone): no climbing or wall-running on those faces");
             }
-            if (placed) {
-                const CopyObj& co = edits.cur.copies[id - scene->entities.size()];
-                int cm = co.climb >= 0 ? co.climb : default_climb(edits.assets[co.asset].key);
-                if (cm == CLIMB_GENERATED || cm == CLIMB_OUTSIDE)
-                    ImGui::TextDisabled("Generated ledges / handhold rows are made by Build - not shown here.");
+            // what Build generates for it (ledges on its collision, handhold rows, an outer-wall layer)
+            std::string gt = gen_tag(id);
+            if (!gt.empty()) {
+                auto it = gen_climb.find(gt);
+                bool have = it != gen_climb.end() && it->second.done;
+                if (!show_climb)
+                    ImGui::TextDisabled("Build generates ledges / handhold rows for it: show the edges to preview them.");
+                else if (!have)
+                    ImGui::TextDisabled("Build will generate: working it out...");
+                else {
+                    const GenClimb& g = it->second;
+                    int poles = 0;
+                    for (auto& e : g.edges) poles += e.kind != 1;
+                    ImGui::TextColored(ImVec4(1, 0.75f, 0.25f, 1), "Build will generate: %d climb edge(s)%s (dashed)%s",
+                                       (int)g.edges.size(), poles ? (" (" + std::to_string(poles) + " poles / beams)").c_str() : "",
+                                       g.pending ? " - updating..." : "");
+                    if (!g.shared.empty()) ImGui::TextDisabled("One layer for its whole building / group.");
+                    for (auto& n : g.notes) ImGui::TextDisabled("%s", n.c_str());
+                }
             }
             if (!show_climb && ImGui::SmallButton("Show the edges in the viewport")) { show_climb = true; load_climb(); }
             ImGui::PopTextWrapPos();
@@ -5195,10 +5396,19 @@ void App::ui_project() {
         }
         if (ImGui::BeginTabItem("Build", nullptr, focus_build ? ImGuiTabItemFlags_SetSelected : 0)) {
             focus_build = false;
+            if (map_readonly()) {
+                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1), "%s - read-only viewport mode", scene_caps.game_title.c_str());
+                ImGui::TextWrapped("Build and Install are not enabled for %s maps yet. You can inspect geometry, "
+                                   "textures, collision wireframes (C), climbing edges and Walk mode (V).",
+                                   scene_caps.game_short.c_str());
+                ImGui::EndTabItem();
+            } else {
             ImGui::BeginDisabled(engine.busy());
             if (ImGui::Button("Build test map  (Ctrl+B)")) build();
-            ImGui::SameLine();
-            ImGui::Checkbox("Buildings carry their ground", &carry_ground);
+            if (map_has_ground()) {
+                ImGui::SameLine();
+                ImGui::Checkbox("Buildings carry their ground", &carry_ground);
+            }
             ImGui::EndDisabled();
             if (!holes_vis.empty() || !holes_col.empty() || !plug_tris.empty()) {
                 ImGui::SameLine();
@@ -5210,7 +5420,7 @@ void App::ui_project() {
                                       "ground's material; light blue: in the collision only (the ground still shows); yellow: drawn only\n"
                                       "(you saw through, but the ground's collision ran on under it).");
             }
-            ImGui::TextDisabled("Builds from the map's original archive into ac3-editor\\out\\edits\\ - the game isn't touched.");
+            ImGui::TextDisabled("Builds from the map's original archive into your workspace's edits\\ folder - the game isn't touched.");
             if (last_build.contains("error")) {
                 ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "Failed: %s", last_build["error"].get<std::string>().c_str());
             } else if (!last_build.is_null()) {
@@ -5225,8 +5435,9 @@ void App::ui_project() {
             ImGui::SeparatorText("The game");
             ImGui::TextUnformatted(live_state.c_str());
             if (!from_release)
-                ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "This map isn't the release's file (an untouched AC3 original?) -\n"
-                                                             "installing a build of it drops the release's changes to it.");
+                ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "This map isn't the active original (%s) -\n"
+                                                             "open the original copy or use Restore first, or Install on purpose.",
+                                                             scene_caps.game_short.c_str());
             ImGui::BeginDisabled(last_dest.empty() || engine.busy());
             if (ImGui::Button("Install into the game")) install_build();
             ImGui::EndDisabled();
@@ -5236,6 +5447,7 @@ void App::ui_project() {
             ImGui::EndDisabled();
             ImGui::TextDisabled("Install copies the last build over the game's map; Restore puts the release's file back.");
             ImGui::EndTabItem();
+            }
         }
         ImGui::EndTabBar();
     }
@@ -5640,13 +5852,13 @@ void App::ui_help() {
     table("Walk (V)", {{"W A S D", "move (Shift runs, Ctrl walks)"}, {"Space", "jump, or climb a ledge in reach (again: onto it)"},
                        {"Right mouse", "look"}, {"R", "back to where you started"}, {"V / Esc", "leave"}});
     table("Project and build", {{"Ctrl+S / Ctrl+O", "save / open a project"}, {"Ctrl+B", "build a test map"},
-                                {"F5", "test in game: build, install, start AC3; the original back when you quit"},
+                                {"F5", "test in game: build, install, start the game; the original back when you quit"},
                                 {"F1", "this sheet"}});
     table("Characters (the menu bar's Characters)", {{"Click a part", "pick it: the Inspector edits it (Parts lists them too)"},
                                 {"Left drag / wheel", "turn / zoom"}, {"Esc", "the whole look"}, {"F", "frame the character"},
                                 {"Space", "play / pause the clip"}, {"Ctrl+Z / Ctrl+Y", "undo / redo (every change is in Changes)"},
                                 {"Ctrl+B", "build the changes into a test DataPC"},
-                                {"F5", "test in game: build, install, start AC3; the original DataPC back when you quit"}});
+                                {"F5", "test in game: build, install, start the game; the original DataPC back when you quit"}});
     ImGui::End();
 }
 
@@ -5837,17 +6049,21 @@ void App::ui_viewport() {
         if (ImGui::MenuItem("Make an asset from the building...", nullptr, false, sel && !workspace)) { ask_name_for = 2; ask_name = true; name_buf[0] = 0; }
         ImGui::EndPopup();
     }
-    if (scene && !workspace) {
+    if (map_has_ground() || map_has_nav()) {
         const char* gl = sculpting ? "Ground (sculpting)" : drawing_region ? "Ground (drawing)" : "Ground";
         if (tool(gl, sculpting || drawing_region, "The ground: sculpt hills and hollows, raise / lower an area; the crowds'\n"
                                                   "navmesh: remake it in an area, keep crowds out of an area")) ImGui::OpenPopup("groundmenu");
         if (ImGui::BeginPopup("groundmenu")) {
-            if (ImGui::MenuItem("Sculpt (a soft brush: click raises, Shift+click lowers)", nullptr, sculpting)) start_sculpt();
-            if (ImGui::MenuItem("Raise / lower an area (its corners, Enter)...", nullptr, drawing_region && draw_kind == AREA_GROUND))
-                { if (drawing_region) finish_region(); else start_region(); }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Remake the navmesh in an area...")) start_region(AREA_NAV_REMAKE);
-            if (ImGui::MenuItem("Keep crowds out of an area...")) start_region(AREA_NAV_BLOCK);
+            if (map_has_ground()) {
+                if (ImGui::MenuItem("Sculpt (a soft brush: click raises, Shift+click lowers)", nullptr, sculpting)) start_sculpt();
+                if (ImGui::MenuItem("Raise / lower an area (its corners, Enter)...", nullptr, drawing_region && draw_kind == AREA_GROUND))
+                    { if (drawing_region) finish_region(); else start_region(); }
+            }
+            if (map_has_ground() && map_has_nav()) ImGui::Separator();
+            if (map_has_nav()) {
+                if (ImGui::MenuItem("Remake the navmesh in an area...")) start_region(AREA_NAV_REMAKE);
+                if (ImGui::MenuItem("Keep crowds out of an area...")) start_region(AREA_NAV_BLOCK);
+            }
             if (drawing_region) {
                 ImGui::Separator();
                 if (ImGui::MenuItem("Finish the area", "Enter")) finish_region();
@@ -5860,9 +6076,11 @@ void App::ui_viewport() {
     if (tool("Show", shown, "What the viewport draws: collision, climbing, blend groups' slots, the navmesh, markers...")) ImGui::OpenPopup("showmenu");
     if (ImGui::BeginPopup("showmenu")) {
         ImGui::MenuItem("Collision (wireframe)", "C", &show_collision);
-        if (ImGui::MenuItem("Climbing (edges; the selection green / red)", nullptr, &show_climb) && show_climb) load_climb();
-        if (scene && !workspace) {
+        if (scene_caps.climb && ImGui::MenuItem("Climbing (edges; the selection green / red)", nullptr, &show_climb) && show_climb) load_climb();
+        if (map_has_blend()) {
             if (ImGui::MenuItem("Blend groups' NPC slots", nullptr, &show_blend) && show_blend) load_blend();
+        }
+        if (map_has_nav()) {
             if (ImGui::MenuItem("The crowds' navmesh", nullptr, &show_nav) && show_nav) load_nav();
             if (ImGui::MenuItem("Navmesh waypoints and links", nullptr, &show_waypoints) && show_waypoints) load_nav();
             if (ImGui::MenuItem("Crowd routes (click one to edit it)", nullptr, &show_routes) && show_routes) load_nav();
@@ -5883,11 +6101,16 @@ void App::ui_viewport() {
                                                                   "ledge in reach, right mouse looks, R back to where you started")) {
             if (walking) walking = false; else walk_enter(placement_point());
         }
+        if (!map_readonly()) {
         // Test in game
-        const char* tl = tg_state == 1 ? "Testing: building..." : tg_state == 2 ? "Testing: installing..." : tg_state == 3 ? "Testing: starting AC3..."
-                       : tg_state == 4 ? "Testing (AC3 running)" : "Test in game";
-        if (tool(tl, tg_state != 0, "Build (if anything changed), install into the game, start AC3 (F5); when you quit it the\n"
-                                    "original map goes back (Build menu: on / off)")) { if (!tg_state) test_in_game(); }
+        const char* gnm = scene_caps.game_short.c_str();
+        std::string tl_s = tg_state == 1 ? "Testing: building..." : tg_state == 2 ? "Testing: installing..."
+                         : tg_state == 3 ? std::string("Testing: starting ") + gnm + "..."
+                         : tg_state == 4 ? std::string("Testing (") + gnm + " running)" : "Test in game";
+        std::string tip_s = std::string("Build (if anything changed), install into the game, start ") + gnm +
+                            " (F5); when you quit it the\noriginal map goes back (Build menu: on / off)";
+        if (tool(tl_s.c_str(), tg_state != 0, tip_s.c_str())) { if (!tg_state) test_in_game(); }
+        if (map_has_live()) {
         // the live match view
         bool fresh = live_fresh();
         if (tool(!live.running() ? "Live" : fresh ? "Live (on)" : "Live (waiting)", live.running(),
@@ -5940,8 +6163,10 @@ void App::ui_viewport() {
             }
             ImGui::EndPopup();
         }
+        }
+        }
     }
-    if (scene) {
+    if (map_has_spawns()) {
         ImGui::SetNextItemWidth(220);
         const char* cur = mode_record >= 0 ? scene->records[mode_record].label.c_str() : "No game mode";
         if (ImGui::BeginCombo("##mode", cur)) {
@@ -6460,6 +6685,41 @@ void App::draw_viewport() {
         }
         for (auto& e : climbv.edges)
             if (e.owner < 0) put(e, 0.85f);
+        // what Build will generate (previewed per selected object, kept for those seen before): dashed, the same
+        // colours, moved with its object since it was computed
+        gen_climb_tick();
+        std::unordered_set<std::string> drawn_shared;
+        for (auto& [tag, g] : gen_climb) {
+            if (!g.done || g.edges.empty() || gen_tag(g.id) != tag) continue;
+            if (!g.shared.empty() && !drawn_shared.insert(g.shared).second) continue;
+            M4 d = inverse(g.at) * edits.matrix(g.id);
+            float a = selected(g.id) ? 1.0f : 0.8f;
+            for (const ClimbEdge& e0 : g.edges) {
+                ClimbEdge e = e0;
+                e.a = d.point(e.a);
+                e.b = d.point(e.b);
+                V3 h = d.dir(V3(e.hx, e.hy, 0));
+                uint32_t c = e.kind == 1 ? rgba(1, 0.72f, 0.1f, a) : e.kind == 4 ? rgba(0.2f, 0.9f, 1, a)
+                           : e.kind == 14 ? rgba(0.75f, 0.45f, 1, a) : rgba(1, 1, 1, a);
+                V3 up(0, 0, 0.04f), dv = e.b - e.a;
+                float len = length(dv);
+                if (len < 1e-4f) continue;
+                V3 side = normalize(cross(dv, V3(0, 0, 1))) * 0.03f;
+                int n = std::max(1, std::min(400, (int)(len / 0.4f)));        // 0.4 m steps: 0.25 drawn, 0.15 gap
+                for (int k = 0; k < n; k++) {
+                    float t0 = (float)k / n, t1 = std::min(1.0f, t0 + 0.625f / n);
+                    for (V3 o : {V3(0, 0, 0), side, side * -1.0f}) {
+                        cl.push_back({e.a + dv * t0 + up + o, c});
+                        cl.push_back({e.a + dv * t1 + up + o, c});
+                    }
+                }
+                if (length(h) > 0.1f) {
+                    V3 m = (e.a + e.b) * 0.5f + up;
+                    cl.push_back({m, c});
+                    cl.push_back({m + normalize(h) * 0.4f, c});
+                }
+            }
+        }
         size_t budget = 0;
         for (int id : selection)
             collision_tris(id, [&](const V3* p, bool no) {
@@ -6717,6 +6977,8 @@ void App::test_tick() {
         return;
     case 3001:
         strncpy_s(setup.game, test_archive.c_str(), sizeof setup.game - 1);
+        for (auto& s : setup.sources)
+            if (s.game == "AC3") strncpy_s(s.dir, test_archive.c_str(), sizeof s.dir - 1);
         strncpy_s(setup.work, (test_dir + "\\work").c_str(), sizeof setup.work - 1);
         setup_save();
         if (setup.open) { tlog("FAIL: the setup didn't save: " + setup.error); test_exit = 1; test_step = 99; return; }

@@ -37,8 +37,12 @@ VOLUME_COMPONENTS = {"OutOfBoundsComponent", "GameplayZoneComponent"}
 F_VOLUME, F_SPAWN, F_START, F_FIXED, F_MODE, F_GROUP_HEAD = 1, 2, 4, 8, 16, 32
 
 
-def cache_path(archive):
+def cache_path(archive, is_ac2=False, tag=None):
     st = os.stat(archive)
+    if is_ac2 or tag:
+        from ac2editor.ac2data import AC2_CACHE_VERSION
+        t = tag or "ac2"
+        return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_{t}v{AC2_CACHE_VERSION}_s{VERSION}.ac3s")
     return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_s{VERSION}.ac3s")
 
 
@@ -64,18 +68,22 @@ class _W:
         self.f.write(np.ascontiguousarray(a, dtype=dtype).tobytes())
 
 
-def write(archive, md=None, log=print):
+def write(archive, md=None, log=print, is_ac2=False, tag=None):
     """-> path of the archive's scene cache, made if missing."""
-    out = cache_path(archive)
+    out = cache_path(archive, is_ac2=is_ac2, tag=tag)
     if os.path.exists(out):
         return out
     md = md or mapdata.load(archive, log=log)
-    try:
-        sinfo = spawns.read(archive)
-    except Exception as e:  # noqa: BLE001 - a map whose spawns don't read still opens
-        log(f"spawn points not read: {type(e).__name__}: {e}")
+    if is_ac2 or tag:
         sinfo = dict(spawns={}, modes={})
-    used_in = spawns.active(sinfo)
+        used_in = {}
+    else:
+        try:
+            sinfo = spawns.read(archive)
+        except Exception as e:  # noqa: BLE001 - a map whose spawns don't read still opens
+            log(f"spawn points not read: {type(e).__name__}: {e}")
+            sinfo = dict(spawns={}, modes={})
+        used_in = spawns.active(sinfo)
 
     textures, tex_index = [], {}
     materials, mat_index = [], {}

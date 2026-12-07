@@ -12,3 +12,4 @@ out/
 *.ac3anim
 forgelib/native/obj/
 forgelib/native/*.dll
+.local/

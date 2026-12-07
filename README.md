@@ -1,13 +1,19 @@
 # Reforged Studio
 
-A desktop editor for **Assassin's Creed III multiplayer**: its maps (move, copy and remove buildings and props, place
-models from any map, raise and sculpt ground, the crowds' navmesh, blend groups, spawn points, boundaries, lighting,
-gameplay objects) and its characters (colour schemes, material values, weapons, part meshes through Blender, new
-looks and weapons) - previewed in 3D, built into test files and installed into the game in one click, and put back.
+A desktop map & character editor for classic Scimitar-engine **Assassin's Creed** games:
 
-**It ships no game files.** It reads the Assassin's Creed III installation you own and writes its builds to your own
-workspace. Made for an **acmpreforged** install (every persona and ported map it knows); a plain AC3 install works for
-AC3's own maps and personas.
+* **Assassin's Creed III multiplayer** — full map editing (move, copy and remove buildings and props, place models from
+  any map, raise and sculpt ground, crowds' navmesh, blend groups, spawn points, boundaries, lighting, gameplay objects,
+  importing maps from Brotherhood / Revelations / Black Flag MP) and character editing (colour schemes, material values,
+  weapons, part meshes through Blender, new looks and weapons).
+* **Assassin's Creed II (SP)** & **Assassin's Creed Brotherhood (SP)** — native 3D viewport, collision wireframes,
+  climbing overlay, Walk mode, moving / copying / removing vanilla objects (with automatic `MultiInertComponent`
+  un-merging and cross-cell dependency copying), placing models from the asset library with collision, climbing edges
+  and automatic per-cell static physics merging, read-back verification, one-click Install / Restore and *Test in game*.
+
+**It ships no game files.** It reads the Assassin's Creed installations you own and writes its builds to your own
+workspace. For AC3 multiplayer, an **acmpreforged** install exposes every persona and ported map it knows; plain
+installs of AC3, AC2, or Brotherhood work directly with their own maps.
 
 ## Install
 
@@ -18,14 +24,17 @@ Needs Python 3.10+ and MSVC (x64). Then:
 studio\start_studio.cmd
 ```
 
-The first start asks for the game's multiplayer folder (the one with `DataPC.forge`), a workspace (builds and kept
-originals; tens of GB), and optionally the singleplayer install and Blender. **File > Settings...** changes them later.
+The first start opens **File > Settings...**, auto-detects any installed Assassin's Creed games configured under
+`studio/games/*.json` (AC2, Brotherhood, Revelations, AC3, Black Flag), and asks for a workspace (builds and kept
+originals; tens of GB) and optionally Blender. At least one valid game install is enough — AC3 multiplayer is not
+required if you only edit AC2 or Brotherhood.
 
 ## Safety
 
 The Studio never changes a game file until you press **Install** (or *Test in game*). Before it first writes over a
-file it keeps the game's own copy in `<workspace>\originals`; **Put back** / *Restore the original* copies that back.
-Builds start from those originals, never from a Studio build that is installed.
+file it keeps the game's own copy in `<workspace>\originals` (and `<workspace>\originals\<GAME>` for AC2 / Brotherhood);
+**Put back** / *Restore the original* copies that back. Builds start from those originals, never from a Studio build
+that is installed.
 
 ## Using it
 

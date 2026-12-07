@@ -86,11 +86,12 @@ class ArchiveImage:
             if not pos:
                 raise WriteError(f'{path}: index chunk {k} is not stored between two files')
             prev_end = end_of(order[pos - 1])
-            block_end = third_at + THIRD_SIZE
-            if not (prev_end <= at and block_end <= offsets[order[pos]]):
+            nxt_off = offsets[order[pos]]
+            if not (prev_end <= at and third_at + THIRD_TAIL <= nxt_off):
                 raise WriteError(f'{path}: index chunk {k} overlaps a file')
+            block_end = min(third_at + THIRD_SIZE, nxt_off)
             blocks.append(ChunkBlock(order[pos], flag, raw[third_at:block_end], raw[prev_end:at]))
-            gaps[pos - 1] = raw[block_end:offsets[order[pos]]]
+            gaps[pos - 1] = raw[block_end:nxt_off]
             gap_starts[pos - 1] = block_end
         tail = gaps.pop() if gaps else b''
         gap_starts = gap_starts[:len(gaps)]
@@ -262,12 +263,13 @@ def _build(image):
                 if i not in image.dirty:
                     out += block.lead
                     offset += len(block.lead)
-                if len(block.third) != THIRD_SIZE:
-                    raise WriteError(f"index chunk {k}'s third table is {len(block.third)} bytes, not {THIRD_SIZE}")
+                if len(block.third) < THIRD_TAIL:
+                    raise WriteError(f"index chunk {k}'s third table is {len(block.third)} bytes, expected at least {THIRD_TAIL}")
+                head_sz = DESCRIPTOR_SIZE + CHUNK_FILES * (ENTRY_SIZE + META_SIZE)
                 tables[k] = (offset, offset + DESCRIPTOR_SIZE, offset + DESCRIPTOR_SIZE + CHUNK_FILES * ENTRY_SIZE)
-                out += bytes(CHUNK_BLOCK - THIRD_SIZE)
+                out += bytes(head_sz)
                 out += block.third
-                offset += CHUNK_BLOCK
+                offset += head_sz + len(block.third)
             if i in image.dirty:
                 padded = _align(offset, PAYLOAD_ALIGN)
                 out += bytes(padded - offset)

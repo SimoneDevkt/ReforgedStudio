@@ -19,7 +19,6 @@ generator (climb):
   (and the material, if the cell doesn't list it yet) after it, with the cell's resources.
 """
 import contextlib
-import copy
 import os
 import struct
 import sys
@@ -28,6 +27,7 @@ import types
 import numpy as np
 
 from ac3codec import Ref, Root
+from ac3codec.codec import clone
 
 from . import climb, collision, duplicate, meshenc
 from . import mapdata as M
@@ -240,8 +240,8 @@ def add_models(src, dest, models, id_avoid=(), log=print, workers=None):
       LOD1, LOD2, ... in the object's frame, drawn with the model's material (collision and climb data stay LOD0's).
       The new LODSelector's levels that show a mesh (the template prop's: 3 on stock props) show LOD0, LOD1, ... in
       turn; a level past the last given LOD repeats it. Without `lods` every level shows the one mesh.
-    * record: a cell record's name (e.g. the root cell's) to file the model in, instead of the leaf holding its
-      position (FakeCellIndex 0xFFFF off the leaves).
+    * record: a cell record's name (e.g. the root cell's) to file the model in (FakeCellIndex 0xFFFF off the leaves).
+      Default: scenebuild.home_cell's - the leaf under its position (not a top-row leaf), the root cell far off the grid.
     * lod_distances: [d0, d1, ...] metres - level k shows up to d_k (LODDescs[k].SwitchDistance); the last given
       distance is where the model stops drawing. Levels past the given distances take the last one ([35] alone =
       drawn to 35 m). Default: the template's (stock props: 20 / 40 / 80 m, then nothing - so pass e.g.
@@ -288,7 +288,15 @@ def add_models(src, dest, models, id_avoid=(), log=print, workers=None):
         return n_ids[id(root)]
 
     jobs = []
+    from . import scenebuild                     # (it imports this module)
+    rec_name = {r.index: r.name for r in recs}
     for k, mdl in enumerate(models):
+        if not mdl.get("record"):
+            # its cell as scenebuild files new objects: the leaf under it (not a grid's top row - Fort Wolcott never
+            # loads its own), the root cell when it stands far off the grid; before, a model off the leaves went into
+            # the template prop's cell, loaded only near that prop
+            r_, _fake = scenebuild.home_cell(sv, np.asarray(mdl["matrix"], np.float64).reshape(4, 4), "position")
+            mdl = dict(mdl, record=rec_name[r_])
         hidden = not mdl.get("visible", True)
         if hidden:
             # a collision-only object is an ordinary prop (non-merged, Visual + GuidanceSystem + InertComponent)
@@ -390,6 +398,35 @@ class _Taken:
 
     def take(self):
         return next(self.ids)
+
+
+def _model_edges(mdl, verts, tris, perched):
+    """A model's climb edges (its frame) from its triangles (handhold beams added) and its perches: generated ledges,
+    the caller's edges and the perches' replacing generated ones along the same line (a sill's ledge where a perch
+    is). -> (edges [(a, b, n0, n1[, subtype])], the caller's and perches' edges)."""
+    edges = climb.ledges(verts, tris, min_len=0.2) if mdl.get("climb", True) else []
+    placed = climb.oriented(list(mdl.get("edges") or []) + [e for _v, _t, pe, _m in perched for e in pe])
+    if placed:
+        edges = [e for e in edges if not _along(e, placed)] + placed
+    return edges, placed
+
+
+def model_edges(mdl):
+    """The climb edges add_models writes for a model spec, in its frame (the editor's preview): handhold beams,
+    generated ledges, the caller's edges and its perches' - as the build makes them."""
+    verts = np.asarray(mdl["verts"], np.float64)
+    tris = np.asarray(mdl["tris"], np.int64)
+    if mdl.get("handholds") and mdl.get("climb", True):
+        holds = _handholds(mdl, verts, tris)
+        if holds:
+            bv, bt = climb.beams(holds)
+            verts, tris = np.vstack([verts, bv]), np.vstack([tris, bt + len(verts)])
+    perched = []
+    for p in mdl.get("perches") or ():
+        p = dict(p) if isinstance(p, dict) else dict(zip(("a", "b", "kind"), p))
+        pe = climb.perch(p["a"], p["b"], p.get("kind", "beam"), p.get("width"), p.get("depth"), p.get("subtypes"))[2]
+        perched.append((None, None, pe, None))
+    return _model_edges(mdl, verts, tris, perched)[0]
 
 
 def _handholds(mdl, verts=None, tris=None):
@@ -505,7 +542,7 @@ def _one_model(ctx, job):
     f = meshenc.quantise(mv, uv, vn, vt, hand, fmt, color=col, blend=bl)
     vb = meshenc.pack_vertices(f, fmt)
     ib, prims, wide = meshenc.primitives([(0, len(mv), mt)])
-    mesh = _renew(copy.deepcopy(m_root), fresh)
+    mesh = _renew(clone(m_root), fresh)
     meshenc.set_mesh(mesh.obj, vb, ib, wide, fmt, prims, prims, [mat])
     mesh.obj.fields["Bones"] = []
     mid = mesh.obj.id
@@ -525,14 +562,14 @@ def _one_model(ctx, job):
         lbl = per_vertex(_blend_of(lod, ln0, two), ln0, lv0, lt0, lod.get("uv") is None, len(lv), 0.0, np.float64)
         lf = meshenc.quantise(lv, luv, lvn, lvt, lhand, fmt, color=lcol, blend=lbl)
         lib, lprims, lwide = meshenc.primitives([(0, len(lv), lt)])
-        lmesh = _renew(copy.deepcopy(m_root), fresh)
+        lmesh = _renew(clone(m_root), fresh)
         meshenc.set_mesh(lmesh.obj, meshenc.pack_vertices(lf, fmt), lib, lwide, fmt, lprims, lprims, [mat])
         lmesh.obj.fields["Bones"] = []
         lod_ids.append(lmesh.obj.id)
         lod_meshes.append(lmesh)
 
     # -- collision
-    shape = _renew(copy.deepcopy(ctx.t_shape), fresh)
+    shape = _renew(clone(ctx.t_shape), fresh)
     # collision: the model's own triangles, or a separate set (`collision`: (verts, tris) in its frame - the
     # carried ground's real collision differs from its visible mesh)
     cv_, ct_ = mdl.get("collision") or (verts, tris)
@@ -555,7 +592,7 @@ def _one_model(ctx, job):
     sid = shape.obj.id
 
     # -- the LOD selector: every level the template uses shows the new mesh
-    sel = _renew(copy.deepcopy(ctx.t_sel), fresh)
+    sel = _renew(clone(ctx.t_sel), fresh)
     levels = []
     dists = list(mdl.get("lod_distances") or ())
     for d in sel.obj.fields["LODDescs"]:
@@ -601,11 +638,8 @@ def _one_model(ctx, job):
     inert = _comp(S, ent, "InertComponent")
     inert.fields["RigidBody"].fields["Shape"].id = sid
     gs = _comp(S, ent, "GuidanceSystem")
-    edges = climb.ledges(verts, tris, min_len=0.2) if mdl.get("climb", True) else []
-    placed = climb.oriented(list(mdl.get("edges") or []) + [e for _v, _t, pe, _m in perched for e in pe])
+    edges, placed = _model_edges(mdl, verts, tris, perched)
     if placed:
-        # the caller's edges replace generated ones along the same line (a sill's ledge where a perch is)
-        edges = [e for e in edges if not _along(e, placed)] + placed
         T = cv_[ct_]
         for a, b, _n0, _n1, sub in placed:
             if climb.point_tri_distance((a + b) / 2, T).min() > 0.05:
@@ -759,9 +793,28 @@ def _template_collision(S, roots, cells):
 
 
 def _template(S, roots, cells):
-    """The first ordinary prop in a cell: Visual -> LODSelector + LODSelectorInstance, GuidanceSystem, a MeshShape."""
+    """The first ordinary prop in a cell: Visual -> LODSelector + LODSelectorInstance, GuidanceSystem, a MeshShape -
+    and nothing else, when the map has one. Every new object is a copy of it, components included: Plantation's first
+    match is an elevator (Elevator/Anim/Skeleton/FX components, a second Visual and InertComponent naming the
+    elevator's own cell's shape), whose copies crash the game on session start (the second body's shape doesn't
+    resolve outside that cell: AC3MP 0xC7EE23, InertComponent activation, null rigid body)."""
+    plain = {"Visual", "GuidanceSystem", "InertComponent"}
+    first = None
+    for uid in _templates(S, roots, cells):
+        comps = [M._obj(c) for c in roots[uid][3].obj.fields.get("Components", [])]
+        names = [S.name_of(c.type_hash) for c in comps if c is not None]
+        if len(names) == len(plain) and set(names) == plain:
+            return uid
+        if first is None:
+            first = uid
+    return first
+
+
+def _templates(S, roots, cells):
+    """Every prop _template() could use, in archive order: stock ones only - a pass after another reads the Studio's
+    own objects too (ED_*: an invisible climb-layer piece was taken as the template of the visible models after it)."""
     for uid, (ridx, cname, name, root) in roots.items():
-        if cname != "Entity" or ridx not in cells:
+        if cname != "Entity" or ridx not in cells or name.startswith("ED_"):
             continue
         e = root.obj
         vis, gs, inert = _comp(S, e, "Visual"), _comp(S, e, "GuidanceSystem"), _comp(S, e, "InertComponent")
@@ -772,5 +825,4 @@ def _template(S, roots, cells):
         shp = roots.get(M._link(inert.fields["RigidBody"].fields.get("Shape")))
         if (sel and sel[1] == "LODSelector" and inst is not None and S.name_of(inst.type_hash) == "LODSelectorInstance"
                 and shp and shp[1] == "MeshShape" and gs.fields.get("GuidanceObjects")):
-            return uid
-    return None
+            yield uid

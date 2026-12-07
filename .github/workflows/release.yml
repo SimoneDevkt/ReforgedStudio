@@ -1,0 +1,188 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v1.2.0; defaults to v0.0-<short-sha>)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark release as pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      PYTHON_EMBED_VERSION: "3.13.3"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: "x64"
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}".Trim() -ne "") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $short = $env:GITHUB_SHA.Substring(0, 7)
+            $tag = "v0.0-$short"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Build native LZO codec (ac3lzo.dll)
+        shell: pwsh
+        run: |
+          python forgelib/native/build.py
+          if (-not (Test-Path "forgelib/native/ac3lzo.dll")) {
+            throw "forgelib/native/ac3lzo.dll was not produced"
+          }
+
+      - name: Build ReforgedStudio.exe
+        shell: pwsh
+        run: |
+          python studio/build.py
+          if (-not (Test-Path "studio/build/ReforgedStudio.exe")) {
+            throw "studio/build/ReforgedStudio.exe was not produced"
+          }
+
+      - name: Stage portable release bundle
+        shell: pwsh
+        run: |
+          $stage = "dist/ReforgedStudio"
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Force -Path "$stage/studio/build" | Out-Null
+
+          # Executables and launcher
+          Copy-Item "studio/build/ReforgedStudio.exe" "$stage/studio/build/ReforgedStudio.exe"
+          Copy-Item "studio/start_studio.cmd" "$stage/studio/start_studio.cmd"
+          Copy-Item "studio/GUIDE.md" "$stage/studio/GUIDE.md"
+          "@echo off`r`nstart `"`" `"%~dp0studio\build\ReforgedStudio.exe`"" | Set-Content -Path "$stage/ReforgedStudio.cmd" -Encoding ascii
+
+          # Runtime Python packages, game profiles, and docs
+          $dirs = @(
+            "ac2editor",
+            "ac3codec",
+            "ac3editor",
+            "forgelib",
+            "studio/engine",
+            "studio/games"
+          )
+          foreach ($d in $dirs) {
+            if (Test-Path $d) {
+              Copy-Item -Recurse -Force $d "$stage/$d"
+            }
+          }
+          if (Test-Path "assets") {
+            Copy-Item -Recurse -Force "assets" "$stage/assets"
+          }
+          foreach ($f in @("LICENSE", "NOTICE.md", "README.md", "requirements.txt")) {
+            if (Test-Path $f) {
+              Copy-Item $f "$stage/$f"
+            }
+          }
+
+          # Strip caches and build intermediates from staged tree
+          Get-ChildItem -Path $stage -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+          if (Test-Path "$stage/forgelib/native/obj") {
+            Remove-Item -Recurse -Force "$stage/forgelib/native/obj"
+          }
+
+          # Bundle official embeddable Python 3.13 + numpy & Pillow wheels (zero-install portable bundle)
+          $ver = $env:PYTHON_EMBED_VERSION
+          $embedZip = "dist/python-embed.zip"
+          $embedUrl = "https://www.python.org/ftp/python/$ver/python-$ver-embed-amd64.zip"
+          Write-Host "Downloading $embedUrl..."
+          Invoke-WebRequest -Uri $embedUrl -OutFile $embedZip
+          Expand-Archive -Path $embedZip -DestinationPath "$stage/python" -Force
+          Remove-Item $embedZip
+
+          # Enable site-packages in python313._pth so bundled wheels are imported cleanly
+          $pth = Get-ChildItem "$stage/python/python*._pth" | Select-Object -First 1
+          if (-not $pth) { throw "Embeddable Python ._pth file not found" }
+          $base = Get-Content $pth.FullName | Where-Object { $_ -notmatch "^\s*#?\s*import\s+site\s*$" }
+          $lines = @($base) + @("Lib\site-packages", "..", "import site")
+          $lines | Set-Content -Path $pth.FullName -Encoding ascii
+
+          New-Item -ItemType Directory -Force -Path "$stage/python/Lib/site-packages" | Out-Null
+          python -m pip install `
+            --target "$stage/python/Lib/site-packages" `
+            --platform win_amd64 `
+            --python-version 3.13 `
+            --only-binary=:all: `
+            --no-compile `
+            -r requirements.txt
+
+      - name: Smoke-test bundled Python and native DLL
+        shell: pwsh
+        run: |
+          $py = "dist/ReforgedStudio/python/python.exe"
+          $code = @(
+            "import ctypes, os, sys",
+            "root = os.path.abspath('dist/ReforgedStudio')",
+            "sys.path[:0] = [root, os.path.join(root, 'forgelib'), os.path.join(root, 'studio', 'engine')]",
+            "import numpy, PIL",
+            "from ac3editor import games",
+            "from ac2editor import ac2data, scenebuild, templates",
+            "import backends, maps, worker",
+            "ctypes.CDLL(os.path.join(root, 'forgelib', 'native', 'ac3lzo.dll'))",
+            "print('Smoke test OK:', [p.key for p in games.profiles()], 'numpy', numpy.__version__, 'Pillow', PIL.__version__)"
+          ) -join "`n"
+          & $py -c $code
+
+      - name: Package release archive and checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zip = "dist/ReforgedStudio-$tag-win64.zip"
+          Compress-Archive -Path "dist/ReforgedStudio/*" -DestinationPath $zip -CompressionLevel Optimal
+          Copy-Item "studio/build/ReforgedStudio.exe" "dist/ReforgedStudio.exe"
+
+          $files = @($zip, "dist/ReforgedStudio.exe")
+          $sums = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $sums | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReforgedStudio-${{ steps.meta.outputs.tag }}-win64
+          path: |
+            dist/ReforgedStudio-${{ steps.meta.outputs.tag }}-win64.zip
+            dist/ReforgedStudio.exe
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Reforged Studio ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ inputs.prerelease == true }}
+          generate_release_notes: true
+          files: |
+            dist/ReforgedStudio-${{ steps.meta.outputs.tag }}-win64.zip
+            dist/ReforgedStudio.exe
+            dist/SHA256SUMS.txt

@@ -16,13 +16,13 @@ Fresh ids avoid every id the map archive and the game's DataPC / DataPC_extra us
 ids) and the range the game's handle manager never maps (0xF0000000 and up); they are
 drawn from a generator seeded by the archive and the copy, so the same scene builds the same ids.
 """
-import copy
 import hashlib
 import os
 import random
 import struct
 
 from ac3codec import Handle, Obj, Ptr, Ref, Root
+from ac3codec.codec import clone
 
 from . import games, mapdata as M
 
@@ -133,7 +133,7 @@ def make_copy(src, matrix, bv, fresh):
     """-> (new Obj, its id): a deep copy of decoded Entity `src` with fresh ids, `matrix` (16 floats / 4x4, AC3
     order) and BoundingVolume `bv` (lo, hi)."""
     import numpy as np
-    new = copy.deepcopy(src)
+    new = clone(src)
     mapping = {i: fresh.take() for i in dict.fromkeys(object_ids(new))}
 
     def renew(x):

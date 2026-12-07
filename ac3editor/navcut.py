@@ -357,15 +357,19 @@ def apply(src, dest, blockers, log=print):
 
 
 def world_triangles(parts, instances):
-    """Blockers from a scene (scenebuild parts + instances): each instance's collision in world space."""
+    """Blockers from a scene (scenebuild parts + instances): each instance's collision in world space (a part with a
+    climb layer - sceneport._climb_layer - has its collision there)."""
     out = []
     for inst in instances:
         p = parts[inst["part"]]
         col = p.get("collision")
+        m = np.asarray(inst["matrix"], np.float64).reshape(4, 4)
+        for ch in p.get("climb_layer") or ():
+            w = np.asarray(ch["verts"], np.float64) @ m[:3, :3] + m[3, :3]
+            out.append(w[np.asarray(ch["tris"], np.int64)])
         if isinstance(col, str):
             continue
         v, t = (col if col is not None else (p["verts"], p["tris"]))
-        m = np.asarray(inst["matrix"], np.float64).reshape(4, 4)
         w = np.asarray(v, np.float64) @ m[:3, :3] + m[3, :3]
         out.append(w[np.asarray(t, np.int64)])
     return np.concatenate(out) if out else np.zeros((0, 3, 3))

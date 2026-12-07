@@ -18,22 +18,30 @@ for _p in (REPO, HERE):
 
 def ingest(log=print):
     t0 = time.time()
-    from ac3editor import mapdata  # noqa: F401  (puts the forge code on the path)
+    from ac3editor import games, mapdata  # noqa: F401  (puts the forge code on the path)
     import paths
-    problems = list(paths.check()) if hasattr(paths, "check") else []
-    out = dict(game=paths.AC3, workspace=getattr(paths, "WORKSPACE", ""), problems=problems)
-    if problems:
-        return out
     import maps
+    has_ac3 = bool(getattr(paths, "AC3", "")) and os.path.exists(os.path.join(paths.AC3, "DataPC.forge"))
+    found_games = [p.title for p in games.profiles() if p.install().get("found")]
+    problems = list(paths.check()) if (has_ac3 and hasattr(paths, "check")) else []
+    out = dict(
+        game=", ".join(found_games) if found_games else getattr(paths, "AC3", ""),
+        workspace=getattr(paths, "WORKSPACE", ""),
+        problems=problems,
+    )
     ms = maps.known_maps()
     out["maps"] = len(ms)
-    log(f"ingest: {len(ms)} maps in {paths.AC3}")
-    import charview
-    ps = charview.personas(log=log)
-    out["personas"] = len(ps)
-    import charnew
-    ids = charnew.census(log=log)
-    out["ids"] = int(len(ids))
+    log(f"ingest: {len(ms)} maps across {len(found_games)} game(s)")
+    if has_ac3 and not problems:
+        import charview
+        ps = charview.personas(log=log)
+        out["personas"] = len(ps)
+        import charnew
+        ids = charnew.census(log=log)
+        out["ids"] = int(len(ids))
+    else:
+        out["personas"] = 0
+        out["ids"] = 0
     out["seconds"] = round(time.time() - t0, 1)
     log(f"ingest: done in {out['seconds']} s")
     return out

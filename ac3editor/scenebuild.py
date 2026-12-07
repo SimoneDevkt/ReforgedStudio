@@ -20,12 +20,12 @@ split_part). Collision per part: the visible triangles (default), its own (verts
 50 m down, as the carried ground's chunks).
 """
 import collections
-import copy
 import struct
 
 import numpy as np
 
 from ac3codec import Ref, Root
+from ac3codec.codec import clone
 
 from . import climb, collision, duplicate, meshenc, mopp, newmodel
 from . import mapdata as M
@@ -105,13 +105,43 @@ def climbable_mask(part, n_tris, keep=None):
     return ok
 
 
+RECENTRE = 16.0     # metres: a part whose middle lies further from its origin gets its origin moved there
+
+
+def recentred(part):
+    """-> (part, offset (3,)): a part whose vertices lie far (> RECENTRE m across the ground) from its own origin -
+    e.g. a piece cut out of a 600 m terrain, which keeps the whole terrain's origin - with its origin moved to the
+    middle of its box (x, y; z kept), its geometry (collision, climb edges, handholds) shifted to match; instances
+    add `offset` to their translation. The game files an object in the cell under its origin and draws it by the
+    origin's distance: an origin 200 m off puts the model in a cell loaded only far from it (never drawn where it
+    stands). Otherwise (part, 0)."""
+    v = np.asarray(part["verts"], np.float64)
+    if not len(v):
+        return part, np.zeros(3)
+    off = (v.min(0) + v.max(0)) / 2
+    off[2] = 0.0
+    if np.linalg.norm(off[:2]) <= RECENTRE:
+        return part, np.zeros(3)
+    p = dict(part, verts=v - off)
+    if isinstance(part.get("collision"), (tuple, list)):
+        cv, ct = part["collision"]
+        p["collision"] = (np.asarray(cv, np.float64) - off, ct)
+    if part.get("edges"):
+        p["edges"] = [(np.asarray(e[0], np.float64) - off, np.asarray(e[1], np.float64) - off) + tuple(e[2:])
+                      for e in part["edges"]]
+    if part.get("holds"):
+        p["holds"] = [(np.asarray(h[0], np.float64) - off, np.asarray(h[1], np.float64) - off) + tuple(h[2:])
+                      for h in part["holds"]]
+    return p, off
+
+
 def split_part(part, max_verts=60000):
     """A part too big for one MeshShape (65535 vertices) or one 16-bit mesh -> parts cut on a grid in its own frame
     (triangles go by their centre), each under `max_verts` welded vertices. -> [(part, offset (3,))]: the piece's
     vertices are relative to `offset`, which its instances add to their translation."""
     v, t = np.asarray(part["verts"], np.float64), np.asarray(part["tris"], np.int64)
     if len(weld(v, t)[0]) <= max_verts and len(v) <= 65535:
-        return [(part, np.zeros(3))]
+        return [recentred(part)]
     c = v[t].mean(1)
     lo, hi = c.min(0), c.max(0)
     n = 2
@@ -171,6 +201,41 @@ def _formats(sv, part):
     return out
 
 
+def usable_row(row, dim):
+    """Can new objects be filed in leaf cells of grid row `row`? Not the northernmost (dim - 1): Fort Wolcott never
+    loads its top row (y 96 - 128) - a tower filed there was never drawn, not even with the player standing in it,
+    while the same tower one row south was, from anywhere near (2026-12-05, in game). Objects standing there go in the
+    row below, which is loaded whenever the player is near them. Other maps' top rows aren't known to fail (Boston
+    Mill's holds 170 stock objects); they're avoided all the same, at no cost but a cell further from the object."""
+    return row < dim - 1
+
+
+FAR = 64.0          # metres past the nearest usable leaf cell: further out, an object goes in the root cell
+
+
+def root_of(sv, x, y):
+    """(record index, FakeCellIndex 0xFFFF) of the grid's root cell for an object at (x, y) further than FAR m from
+    every usable leaf cell, else None. A leaf loads only with the player near IT (~95 m), so an object far past the
+    grid, filed in an edge leaf, is never drawn where it stands; the root cell is loaded wherever the player is - stock
+    keeps its ground and far scenery there (Fort Wolcott's: 117 objects out to 700 m, FakeCellIndex 0xFFFF). It costs
+    memory all game long, so only what can't go in a leaf goes there."""
+    x0, y0, size, dim = sv.grid
+    root = sv.rec_by_name.get(f"Cell{(4 * dim * dim - 1) // 3 - 1:05d}_DataBlock")
+    if root not in sv.cells:
+        return None
+    best = None
+    for r, name in sv.cells.items():
+        k = int(name[4:9]) if name.startswith("Cell") and name[4:9].isdigit() else -1
+        if not (0 <= k < dim * dim) or not usable_row(k // dim, dim):
+            continue
+        cx, cy = x0 + (k % dim) * size, y0 + (k // dim) * size
+        d = float(np.hypot(max(cx - x, 0, x - cx - size), max(cy - y, 0, y - cy - size)))
+        best = d if best is None else min(best, d)
+    if best is None or best <= FAR:
+        return None
+    return root, b"\xff\xff"
+
+
 def home_cell(sv, m4, placement="position", centre=None):
     """-> (record index, FakeCellIndex bytes) for an object at `m4`. placement: "position" - the 32 m cell under it
     (stock; resources are copied into every cell using them); "single" - one cell for the whole scene (the cell under
@@ -178,17 +243,100 @@ def home_cell(sv, m4, placement="position", centre=None):
     - k x k blocks of cells, each block's objects in the block's middle cell (fewer copies, still local)."""
     x0, y0, size, dim = sv.grid
     x, y = (centre if placement == "single" and centre is not None else m4[3, :2])
+    if placement == "position":
+        far = root_of(sv, x, y)
+        if far is not None:
+            return far
     col, row = int(np.floor((x - x0) / size)), int(np.floor((y - y0) / size))
     if isinstance(placement, int) and placement > 1:
         col = min(dim - 1, max(0, (col // placement) * placement + placement // 2))
         row = min(dim - 1, max(0, (row // placement) * placement + placement // 2))
     cands = sorted(((abs(c - col) + abs(r - row), c, r) for c in range(max(0, col - 2), min(dim, col + 3))
-                    for r in range(max(0, row - 2), min(dim, row + 3))))
+                    for r in range(max(0, row - 2), min(dim, row + 3)) if usable_row(r, dim)))
     for _d, c, r in cands:                       # the nearest cell that exists (stock maps leave some out)
         target = sv.rec_by_name.get(f"Cell{r * dim + c:05d}_DataBlock")
         if target in sv.cells:
             return target, struct.pack("<H", newmodel.morton(c, r))
     return sv.t_rec, sv.roots[sv.template][3].obj.fields["FakeCellIndex"]
+
+
+CELL_CAP = 950      # objects in a cell record, all classes (stock's fullest cell, of every map read: 998)
+SPILL = 64.0        # metres: a model that doesn't fit its cell goes to a cell whose middle is at most this far
+
+
+def assign_cells(sv, instances, made, placement="position", centre=None, cap=CELL_CAP, log=print):
+    """-> [(record index, FakeCellIndex bytes)] per instance: home_cell's, unless that cell would pass `cap` objects
+    (its stock objects + what the models filed there add: their entities, each piece's mesh / selector / shape once per
+    cell, the material closure the cell doesn't hold yet). A precaution, not a measured limit: stock's fullest cell
+    holds 998, and what a fuller one does in game isn't known (the fortress pieces once thought lost to a full cell
+    were lost to Fort Wolcott's top row - usable_row). A model that doesn't fit goes to the nearest usable leaf cell
+    with room whose middle lies within SPILL m of it (loaded as the player comes near: the game loads cells ~95 m
+    round); none with room -> its home all the same, reported."""
+    x0, y0, size, dim = sv.grid
+    count = {r: len(sv.walked[r][0]) for r in sv.cells}
+    have = {r: set(sv.stored.get(r, ())) for r in sv.cells}
+    leaves = []
+    for r, name in sv.cells.items():
+        k = int(name[4:9]) if name.startswith("Cell") and name[4:9].isdigit() else -1
+        if 0 <= k < dim * dim and usable_row(k // dim, dim):
+            c, w = k % dim, k // dim
+            leaves.append((r, c, w, np.array([x0 + (c + 0.5) * size, y0 + (w + 0.5) * size])))
+
+    def closure(mat):
+        ts, tp = sv.mat_parts.get(mat, (None, None))
+        return [u for u in [mat, ts] + sv.set_maps.get(ts, []) + [tp] + sv.mat_deps.get(mat, []) if u in sv.obj_bytes]
+
+    def new_uids(r, inst_pieces):
+        out = set()
+        for pc in inst_pieces:
+            out |= {pc["mesh"], pc["sel"], pc["shape"]}
+            for mat in pc["mats"]:
+                out.update(closure(mat))
+        return out - have[r]
+
+    # the most remote models first (furthest from a second cell): they keep their own cell, and the models with a
+    # neighbour in reach are the ones that move when it fills
+    def remoteness(inst):
+        p = np.asarray(inst["matrix"], np.float64).reshape(4, 4)[3, :2]
+        d = sorted(float(np.linalg.norm(m - p)) for _r, _c, _w, m in leaves)
+        return d[1] if len(d) > 1 else 0.0
+    order = sorted(range(len(instances)), key=lambda i: -remoteness(instances[i]))
+    out, spilled, over = [None] * len(instances), 0, collections.Counter()
+    for i in order:
+        inst = instances[i]
+        m4 = np.asarray(inst["matrix"], np.float64).reshape(4, 4)
+        home, fake = home_cell(sv, m4, placement, centre)
+        pcs = made[inst["part"]]
+        target = None
+        if home in count:
+            add = new_uids(home, pcs)
+            if fake == b"\xff\xff" or count[home] + len(pcs) + len(add) <= cap:     # (the root: no cap, no neighbours)
+                target = (home, fake, add)
+            else:
+                p = m4[3, :2]
+                for _d, r, c, w, _m in sorted((float(np.linalg.norm(m - p)), r, c, w, m) for r, c, w, m in leaves
+                                              if float(np.linalg.norm(m - p)) <= SPILL and r != home):
+                    a2 = new_uids(r, pcs)
+                    if count[r] + len(pcs) + len(a2) <= cap:
+                        target = (r, struct.pack("<H", newmodel.morton(c, w)), a2)
+                        spilled += 1
+                        break
+                if target is None:
+                    over[sv.cells[home]] += 1
+                    target = (home, fake, add)
+        else:
+            target = (home, fake, set())
+        r, f, add = target
+        if r in count:
+            count[r] += len(pcs) + len(add)
+            have[r] |= add
+        out[i] = (r, f)
+    if spilled:
+        log(f"cells: {spilled} model(s) filed in a neighbouring cell (their own would pass {cap} objects)")
+    for name, n in over.items():
+        log(f"WARNING: {name}: {n} model(s) past {cap} objects with no cell within {SPILL:.0f} m to take them - "
+            f"the game may not draw that cell: place fewer models there")
+    return out, dict(spilled=spilled, over=dict(over), counts={sv.cells[r]: n for r, n in count.items()})
 
 
 def estimate(src, parts, instances, placement="position", sv=None, log=print):
@@ -229,6 +377,72 @@ def estimate(src, parts, instances, placement="position", sv=None, log=print):
     return out
 
 
+def _geometry(part):
+    """A part's drawn geometry as build writes it: generated UVs (none given), UVs fitted to int16, visible
+    handhold beams added. -> dict(verts, tris, tri_mat, uv, bad (UV-clamped triangles), holds, bv, bt)."""
+    verts = np.asarray(part["verts"], np.float64)
+    tris = np.asarray(part["tris"], np.int64)
+    tri_mat = np.zeros(len(tris), np.int64) if part.get("tri_mat") is None else np.asarray(part["tri_mat"])
+    uv = part.get("uv")
+    if uv is None:
+        verts, tris, uv = newmodel.box_uv(verts, tris)
+        tri_mat = np.zeros(len(tris), np.int64) if part.get("tri_mat") is None else tri_mat
+    verts, tris, uv, bad = fit_uvs(verts, tris, uv)
+    # handholds (climb.beams of `holds` [(a, b, up, wall)]): solid always, drawn if holds_visible (in the part's
+    # most used material, generated UVs) - climb.rows' climbing rows are invisible
+    holds = part.get("holds") or []
+    bv = bt = None
+    if holds:
+        bv, bt = climb.beams(holds)
+        if part.get("holds_visible"):
+            hv, ht, huv = newmodel.box_uv(bv, bt)
+            common = int(np.bincount(tri_mat).argmax()) if len(tri_mat) else 0
+            tris = np.vstack([tris, ht + len(verts)])
+            tri_mat = np.concatenate([tri_mat, np.full(len(ht), common, np.int64)])
+            verts, uv = np.vstack([verts, hv]), np.vstack([uv, huv])
+    return dict(verts=verts, tris=tris, tri_mat=tri_mat, uv=uv, bad=bad, holds=holds, bv=bv, bt=bt)
+
+
+def _collision(part, g):
+    """A part's collision mesh (welded; hidden handhold beams added) from its _geometry `g`.
+    -> (verts, tris, keep mask (the welded triangles kept) or None, own triangle count)."""
+    col = part.get("collision")
+    keep = None
+    if isinstance(col, str) and col == "none":
+        cv, ct = TOKEN
+    elif col is not None:
+        cv, ct, keep = weld(*col, keep_mask=True)
+    else:
+        cv, ct, keep = weld(g["verts"], g["tris"], keep_mask=True)
+    n_own = len(ct)
+    if g["holds"] and not (isinstance(col, str) and col == "none") and not part.get("holds_visible"):
+        cv, ct = np.vstack([cv, g["bv"]]), np.vstack([ct, g["bt"] + len(cv)])
+    return cv, ct, keep, n_own
+
+
+def _edges(part, cv, ct, keep):
+    """A part's climb edges from its _collision: the caller's own (part["edges"], e.g. a model's own climb data: no
+    generated ledges), else ledges generated on the collision - not on FuzzyZone (stock's no-climb building walls) or
+    camera-only collision. -> [(a, b, n0, n1[, subtype])] in the part's frame."""
+    col = part.get("collision")
+    if part.get("edges") is not None:
+        return [tuple(e) for e in part["edges"]]
+    ok_t = climbable_mask(part, len(ct), keep) if not isinstance(col, str) else np.ones(len(ct), bool)
+    return climb.ledges(cv, ct[ok_t], min_len=0.2) if part.get("climb", True) and col != "none" and ok_t.any() else []
+
+
+def part_edges(part):
+    """The climb edges build writes for a part (its frame), handhold beams included (the editor's preview)."""
+    cv, ct, keep, _n = _collision(part, _geometry(part))
+    return _edges(part, cv, ct, keep)
+
+
+def _mopp_args(v, t):
+    """mopp.build's arguments as collision._set_shape passes them (the cache key is their bytes)."""
+    return (np.ascontiguousarray(np.asarray(v, np.float32)),
+            np.ascontiguousarray(np.asarray(t, np.int64).reshape(-1, 3)))
+
+
 def build(src, dest, parts, instances, id_avoid=(), log=print, placement="position"):
     """parts: {key: dict(name, verts (n, 3), tris (m, 3), uv (n, 2) or None, tri_mat (m,) index into `materials`,
     materials [uid], base_materials {new material uid: the stock one it copies}, collision: None (the visible
@@ -239,33 +453,22 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
     S, C, cls = sv.S, sv.C, sv.cls
     centre = np.mean([np.asarray(i["matrix"]).reshape(4, 4)[3, :2] for i in instances], axis=0) if instances else None
     t_ent, t_sel, t_shape = sv.t_ent, sv.t_sel, sv.t_shape
-    used = sv.used
+    used = set(sv.used)                         # (one copy: the generators below take from it in turn)
     report = collections.Counter()
 
     # 1. each part: its mesh(es) - one per vertex format -, selector, shape, ledges
     made = {}                                   # part key -> [dict(mesh, sel, shape, mats, edges, box, objs)]
+    # the parts' collision trees, the slow pure step, computed in parallel (and kept on disk) before the serial pass
+    from . import buildcache, mopp
+    buildcache.fill("mopp", mopp.build, [_mopp_args(*_collision(p, _geometry(p))[:2]) for p in parts.values()
+                                         if not (isinstance(p.get("collision"), str) and p["collision"] == "none")],
+                    log=log)
     for pk, part in parts.items():
-        verts = np.asarray(part["verts"], np.float64)
-        tris = np.asarray(part["tris"], np.int64)
-        tri_mat = np.zeros(len(tris), np.int64) if part.get("tri_mat") is None else np.asarray(part["tri_mat"])
-        uv = part.get("uv")
-        if uv is None:
-            verts, tris, uv = newmodel.box_uv(verts, tris)
-            tri_mat = np.zeros(len(tris), np.int64) if part.get("tri_mat") is None else tri_mat
-        verts, tris, uv, bad = fit_uvs(verts, tris, uv)
-        report["uv clamped triangles"] += bad
-        # handholds (climb.beams of `holds` [(a, b, up, wall)]): solid always, drawn if holds_visible (in the part's
-        # most used material, generated UVs) - climb.rows' climbing rows are invisible
-        holds = part.get("holds") or []
-        if holds:
-            bv, bt = climb.beams(holds)
-            report["handhold beams"] += len(holds)
-            if part.get("holds_visible"):
-                hv, ht, huv = newmodel.box_uv(bv, bt)
-                common = int(np.bincount(tri_mat).argmax()) if len(tri_mat) else 0
-                tris = np.vstack([tris, ht + len(verts)])
-                tri_mat = np.concatenate([tri_mat, np.full(len(ht), common, np.int64)])
-                verts, uv = np.vstack([verts, hv]), np.vstack([uv, huv])
+        g = _geometry(part)
+        verts, tris, tri_mat, uv = g["verts"], g["tris"], g["tri_mat"], g["uv"]
+        report["uv clamped triangles"] += g["bad"]
+        holds = g["holds"]
+        report["handhold beams"] += len(holds)
         fmts = _formats(sv, part)
         # one model per material, one triangle list each (lists of the same material merged): models with several
         # lists draw see-through in game, the single-list model (newmodel's form) doesn't. MULTI_LIST keeps the
@@ -277,31 +480,18 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
                 by_fmt.setdefault(key, []).append(k)
         # collision once per part (welded), ledges from it
         col = part.get("collision")
-        keep = None
-        if isinstance(col, str) and col == "none":
-            cv, ct = TOKEN
-        elif col is not None:
-            cv, ct, keep = weld(*col, keep_mask=True)
-        else:
-            cv, ct, keep = weld(verts, tris, keep_mask=True)
-        n_own_col = len(ct)
-        if holds and not (isinstance(col, str) and col == "none") and not part.get("holds_visible"):
-            cv, ct = np.vstack([cv, bv]), np.vstack([ct, bt + len(cv)])
+        cv, ct, keep, n_own_col = _collision(part, g)
         if len(cv) > 65535:
             raise ValueError(f"{part['name']}: {len(cv)} collision vertices (a MeshShape holds 65535) - split it")
         cmat = collision_material_shape(sv, part, len(ct), keep) if not isinstance(col, str) else None
         if cmat is not None:
             report["collision triangles with their own material"] += n_own_col
-        if part.get("edges") is not None:            # the caller's (e.g. a model's own climb data): no generated ledges
-            edges = [tuple(e) for e in part["edges"]]
-        else:
-            # generated ledges: not on FuzzyZone (stock's no-climb building walls) or camera-only collision
-            ok_t = climbable_mask(part, len(ct), keep) if not isinstance(col, str) else np.ones(len(ct), bool)
-            edges = climb.ledges(cv, ct[ok_t], min_len=0.2) if part.get("climb", True) and col != "none" and ok_t.any() else []
+        edges = _edges(part, cv, ct, keep)
         pieces = []
         for gi, (key, mats_k) in enumerate(by_fmt.items()):
             fmt = key if MULTI_LIST else key[0]
-            fresh = duplicate.FreshIds(used, duplicate.seed(src, pk.encode() if isinstance(pk, str) else bytes(pk), gi))
+            fresh = duplicate.FreshIds(used, duplicate.seed(src, pk.encode() if isinstance(pk, str) else bytes(pk), gi),
+                                     copy=False)
             # vertex ranges per material (each list's vertices contiguous: MinIndex / NumVertices)
             vb_parts, groups, mats, start = [], [], [], 0
             for k in (mats_k if MULTI_LIST else [mats_k]):
@@ -321,14 +511,14 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
             f = meshenc.quantise(mv, muv, vn, vt, hand, fmt)
             vb = meshenc.pack_vertices(f, fmt)
             ib, prims, wide = meshenc.primitives(groups)
-            mesh = newmodel._renew(copy.deepcopy(sv.roots[fmts[mats[0]][1]][3]), fresh)
+            mesh = newmodel._renew(clone(sv.roots[fmts[mats[0]][1]][3]), fresh)
             # the shadow (depth) list: ONE over the whole mesh, as stock multi-material meshes (Wolcott: 1,004 of
             # 1,034); with one per material the model draws see-through
             shadow = [{"MinIndex": 0, "IsUsingDepthOnlyBuffers": 0, "NumVertices": len(mv), "StartIndex": 0,
                        "PrimitiveCount": len(mt), "Type": 1}]
             meshenc.set_mesh(mesh.obj, vb, ib, wide, fmt, prims, shadow, mats)
             mesh.obj.fields["Bones"] = []
-            sel_ = newmodel._renew(copy.deepcopy(t_sel), fresh)
+            sel_ = newmodel._renew(clone(t_sel), fresh)
             for d in sel_.obj.fields["LODDescs"]:
                 r = M._obj(d).fields["Object"]
                 if r.id and r.id != bytes(4):
@@ -336,7 +526,7 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
             # collision: on the first format's piece only (one body per instance)
             shape = None
             if gi == 0:
-                shape = newmodel._renew(copy.deepcopy(t_shape), fresh)
+                shape = newmodel._renew(clone(t_shape), fresh)
                 if cmat is not None:                 # each triangle its own map's collision material (e.g. FuzzyZone)
                     used_names, per = cmat
                     tmpl = shape.obj.fields["Materials"]
@@ -346,7 +536,7 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
                 else:
                     collision._set_shape(shape.obj.fields, cv, ct, bytes(len(ct)))
             else:
-                shape = newmodel._renew(copy.deepcopy(t_shape), fresh)
+                shape = newmodel._renew(clone(t_shape), fresh)
                 collision._set_shape(shape.obj.fields, *TOKEN, bytes(1))
             objs = []
             for cname, nm, root in (("Mesh", f"{part['name']}_{gi}_LOD0", mesh),
@@ -369,13 +559,16 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
     adds, lists, out_cells = {}, {}, collections.Counter()
     cell_res = collections.defaultdict(dict)    # record index -> {uid: object bytes} (part resources, once per cell)
     new_ents = []
+    homes, cell_rep = assign_cells(sv, instances, made, placement, centre, log=log)
+    report["models moved to a neighbouring cell"] = cell_rep["spilled"]
+    report["models in an overfull cell"] = sum(cell_rep["over"].values())
     for k, inst in enumerate(instances):
         m4 = np.asarray(inst["matrix"], np.float64).reshape(4, 4)
         if not np.allclose(np.linalg.norm(m4[:3, :3], axis=1), 1, atol=1e-3):
             raise ValueError(f"{inst['name']}: its matrix scales (bake the scale into its part)")
-        target, fake = home_cell(sv, m4, placement, centre)
+        target, fake = homes[k]
         for pi, pc in enumerate(made[inst["part"]]):
-            fresh = duplicate.FreshIds(used, duplicate.seed(src, pc["mesh"], k * 8 + pi))
+            fresh = duplicate.FreshIds(used, duplicate.seed(src, pc["mesh"], k * 8 + pi), copy=False)
             lo, hi = pc["box"]
             corners = np.array([[a, b, c] for a in (lo[0], hi[0]) for b in (lo[1], hi[1]) for c in (lo[2], hi[2])])
             w = corners @ m4[:3, :3]
@@ -398,7 +591,7 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
                 proto = mi.fields["MaterialInfos"][0]
                 infos = []
                 for mat in pc["mats"]:
-                    info = copy.deepcopy(proto)
+                    info = clone(proto)
                     inf = M._obj(info).fields
                     inf["MeshMaterial"].id = mat
                     inf["InstanceMaterial"].id = mat

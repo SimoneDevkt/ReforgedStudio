@@ -8,7 +8,7 @@ Commands: hello, maps, open {archive}, select_building {archive, uids, current, 
 plan.py}, install {dest}, restore {archive}, status {archive}, library {prefer: map title} (the asset library's index
 state: indexes missing maps in the background), assets {keys} (the asset scene the app draws library models from),
 nav {archive} (the crowds' navmesh), blend {archive} (blend groups and the stock ones to place), climb {archive}
-(climbable edges), mapsettings {archive} / mapsettings_preview {archive, settings} (the Map panel: lighting, kill
+(climbable edges), climb_preview {archive, request, targets} (the climbing Build will generate), mapsettings {archive} / mapsettings_preview {archive, settings} (the Map panel: lighting, kill
 height, view distance), boundaries {archive} / gameplay {archive} / map_check {archive, request} (spawn points per
 mode, boundaries, gameplay objects), plus the character and SP-area commands below, quit. Everything the engine prints goes to the app as
 log lines (stdout carries only the protocol).
@@ -67,6 +67,7 @@ sys.stdout = _LogStream()
 
 import numpy as np  # noqa: E402
 
+import backends  # noqa: E402
 import library  # noqa: E402
 import maps  # noqa: E402
 import plan  # noqa: E402
@@ -85,9 +86,7 @@ def cmd_maps(_a):
 
 def cmd_open(a):
     path = os.path.abspath(a["archive"])
-    md = mapdata.load(path, log=log)
-    cache = scene_cache.write(path, md, log=log)
-    return dict(archive=path, title=maps.title(path), cache=cache, skipped=md.skipped)
+    return backends.for_archive(path).open_map(path, maps.title, log=log)
 
 
 _indexer = None
@@ -99,8 +98,9 @@ def cmd_library(a):
     global _indexer
     if _indexer is None:
         _indexer = library.Indexer(log=log)
+    import acrlib
     import splib
-    ms = [m for m in maps.known_maps() if m["kind"] != "AC3"] + splib.sp_maps()      # (the install's SP maps)
+    ms = [m for m in maps.known_maps() if m.get("library", m["kind"] != "AC3")] + splib.sp_maps() + acrlib.sp_maps()   # (installs' SP)
     return _indexer.state(ms, prefer=a.get("prefer"), wanted=set(a.get("sp_wanted", [])))
 
 
@@ -330,50 +330,60 @@ def cmd_assets(a):
 
 
 def cmd_building_ground(a):
+    b = backends.for_archive(a["archive"])
+    if not b.can("ground"):
+        return dict(ok=False, note=f"Ground carry is not supported for {b.profile().short} maps")
     return plan.building_ground(a["archive"], a["uids"], a.get("current", {}))
 
 
 def cmd_select_building(a):
     path = os.path.abspath(a["archive"])
-    md = plan.ground_of(path)[0]
-    sinfo = plan.spawns_of(path)
-    current = {bytes.fromhex(k): np.array(v, dtype=np.float64).reshape(4, 4) for k, v in a.get("current", {}).items()}
-    sel = [bytes.fromhex(h) for h in a["uids"]]
-    found = plan.building_of(md, sinfo, sel, current, [bytes.fromhex(h) for h in a.get("removed", [])])
-    by_uid = {e.uid: e for e in md.entities}
-    act = by_uid.get(sel[-1]) if sel else None
-    key = (act.group or act.name) if act is not None else None
-    return dict(uids=[u.hex() for u in found], key=key)
+    return backends.for_archive(path).select_building(
+        path, a["uids"], a.get("current", {}), a.get("removed", []), log=log,
+    )
 
 
 def cmd_nav(a):
     """The crowds' navmesh of a map for the viewport: edges by kind, waypoints and links, crowd routes."""
+    path = os.path.abspath(a["archive"])
+    backends.require_cap(path, "navmesh", "Navmesh")
     import navview
-    return navview.nav_data(os.path.abspath(a["archive"]))
+    return navview.nav_data(path)
 
 
 def cmd_climb(a):
     """Where the open map can be climbed: every climb edge (and its owner), the no-climb collision triangles."""
-    import climbview
-    return climbview.climb_data(os.path.abspath(a["archive"]))
+    path = os.path.abspath(a["archive"])
+    return backends.for_archive(path).climb_data(path, log=log)
+
+
+def cmd_climb_preview(a):
+    """The climbing Build will generate for some objects of the request (climbpreview.py): world edges per target."""
+    path = os.path.abspath(a["archive"])
+    return backends.for_archive(path).climb_preview(path, a["request"], a["targets"], log=log)
 
 
 def cmd_blend(a):
     """The map's blend groups (their NPC slots) and the stock maps' blend groups to place."""
+    path = os.path.abspath(a["archive"])
+    backends.require_cap(path, "blend", "Blend groups")
     import blendview
-    return blendview.blend_data(os.path.abspath(a["archive"]))
+    return blendview.blend_data(path)
 
 
 def cmd_mapsettings(a):
     """The Map panel: the map's lighting controls, presets and curves, its kill height and view distance."""
+    path = os.path.abspath(a["archive"])
+    backends.require_cap(path, "map_settings", "Map settings")
     import mapsettings
-    return mapsettings.read(os.path.abspath(a["archive"]))
+    return mapsettings.read(path)
 
 
 def cmd_mapsettings_preview(a):
     """The curves as the panel's settings would leave them, and what they'd warn about."""
-    import mapsettings
     path = os.path.abspath(a["archive"])
+    backends.require_cap(path, "map_settings", "Map settings")
+    import mapsettings
     res = mapsettings.preview(path, a.get("settings") or {})
     res["errors"], res["warnings"] = mapsettings.check(path, a.get("settings") or {})
     return res
@@ -381,22 +391,30 @@ def cmd_mapsettings_preview(a):
 
 def cmd_boundaries(a):
     """Every out-of-bounds area and gameplay zone of a map, with its corners and modes."""
+    path = os.path.abspath(a["archive"])
+    if not backends.for_archive(path).can("spawns"):
+        return dict(areas=[])
     import spawnview
-    return dict(areas=spawnview.boundary_data(os.path.abspath(a["archive"])))
+    return dict(areas=spawnview.boundary_data(path))
 
 
 def cmd_gameplay(a):
     """The map's gameplay objects (each with its members / companions) and the stock ones to place."""
+    path = os.path.abspath(a["archive"])
+    if not backends.for_archive(path).can("gameplay"):
+        return dict(objects=[], templates=[])
     import gameplayview
-    return gameplayview.data(os.path.abspath(a["archive"]))
+    return gameplayview.data(path)
 
 
 def cmd_map_check(a):
     """The spawn and boundary edits of a request checked as the build will (spawns.problems, the new boundaries):
     -> {errors, warnings, counts: {mode record: {kind label: n}}}."""
+    path = os.path.abspath(a["archive"])
+    if not backends.for_archive(path).can("spawns"):
+        return dict(errors=[], warnings=[], counts={})
     import spawnview
     from ac3editor import ground, spawns
-    path = os.path.abspath(a["archive"])
     req = a.get("request") or {}
     sinfo = plan.spawns_of(path)
     _md, gr, _v = plan.ground_of(path)
@@ -416,38 +434,22 @@ def cmd_map_check(a):
 
 def cmd_build(a):
     req = a["request"]
-    res = plan.build(req, log=log)
-    carry, moved = res.pop("_carry"), res.pop("_moved")
-    plugs = res.pop("_plugs", None)
-    # the plugged holes for the viewport - (x, y) cells of 0.5 m, their height, collision only or not
-    res["plugs"] = [dict(z=round(z, 2), kind=kind, cells=[[round(x, 2), round(y, 2)] for x, y in pts[:6000]])
-                    for pts, z, kind in (plugs or [])]
-    ok, lines, found = plan.verify(req, res["dest"], log=log, carry=carry, moved=moved, placed=res.get("placed"),
-                                   added=res.get("added"), riders=res.pop("_riders", None), plugs=plugs,
-                                   dropped=res.pop("_dropped", None))
-    res.update(verified=ok, checks=lines)
-    if found is not None:
-        # the hole points for the viewport (x, y, z), at most 4000 of each kind
-        res["holes"] = {k: [[round(v, 2) for v in p] for p in found[k][:4000]] for k in ("visible", "collision")}
-    return res
+    return backends.for_archive(req["archive"]).build_and_verify(req, log=log)
 
 
 def cmd_install(a):
-    return dict(live=install.install(a["dest"]))
+    dest = os.path.abspath(a["dest"])
+    return backends.for_archive(dest).install(dest, log=log)
 
 
 def cmd_restore(a):
-    src, dest = install.restore(os.path.basename(a["archive"]))
-    return dict(original=src, live=dest)
+    ap = os.path.abspath(a["archive"])
+    return backends.for_archive(ap).restore(ap, log=log)
 
 
 def cmd_status(a):
-    name = os.path.basename(a["archive"])
-    live = os.path.join(install.LIVE, name)
-    release = install.original_of(name)
-    return dict(live=live, exists=os.path.exists(live), original=install.is_original(name), release=release,
-                game=os.path.dirname(install.LIVE), exe=os.path.join(os.path.dirname(install.LIVE), games.target().exe_name),
-                from_release=os.path.normcase(os.path.abspath(release)) == os.path.normcase(os.path.abspath(a["archive"])))
+    ap = os.path.abspath(a["archive"])
+    return backends.for_archive(ap).status(ap)
 
 
 COMMANDS = {k[4:]: v for k, v in globals().items() if k.startswith("cmd_")}
