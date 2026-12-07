@@ -112,8 +112,18 @@ class Profile:
         conf = config_installs(cfg).get(self.game, {})
         if conf.get("disabled"):
             return dict(root="", mp_dir="", exe="", found=False, configured=False)
-        mp = conf.get("mp_dir") or (self.mp_dir_of(conf["root"]) if conf.get("root") else None)
-        if self.game == TARGET[0]:
+        mp = None
+        if self.mp_subdir:
+            if conf.get("mp_dir") and self.is_install(conf["mp_dir"]):
+                mp = conf["mp_dir"]
+            elif conf.get("root"):
+                mp = self.mp_dir_of(conf["root"])
+        else:
+            if conf.get("root") and self.is_install(conf["root"]):
+                mp = conf["root"]
+            elif conf.get("mp_dir") and self.is_install(conf["mp_dir"]):
+                mp = conf["mp_dir"]
+        if (self.game, self.edition) == TARGET:
             from . import mapdata  # noqa: F401  (puts forgelib on the path)
             import paths  # noqa: E402  (forgelib's, or a development setup's)
             mp = paths.AC3

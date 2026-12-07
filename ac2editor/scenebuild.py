@@ -75,30 +75,64 @@ def _uid_u32(hex_uid):
     return struct.unpack("<I", b)[0]
 
 
-def _set_entity_matrix_and_flags(blob, body_off, matrix, clear_merged=True):
+def _clear_is_merged(buf, body_off, layout="ac2"):
+    """Clear InertComponent::IsMerged = 0 in-place (offset differs between AC2 and ACB SP)."""
+    bv = buf.find(ac2data.B_BOUNDING_VOL, body_off)
+    ic = buf.find(ac2data.B_INERT, body_off)
+    if ic < body_off or bv <= ic:
+        return
+    if layout == "acb_sp":
+        if (bv - ic) in (187, 191) and bv >= body_off + 41:
+            buf[bv - 41] = 0
+    else:
+        if bv - ic == 176 and buf[ic + 131] == 0x05:
+            buf[ic + 136] = 0
+
+
+def _is_merged_flag_ok(blob, b0, layout="ac2", want_solid=None):
+    """Return True if InertComponent::IsMerged is 0 (and InertComponent is present when want_solid is True)."""
+    bv = blob.find(ac2data.B_BOUNDING_VOL, b0)
+    ic = blob.find(ac2data.B_INERT, b0)
+    if want_solid is True:
+        if ic < 0 or bv <= ic:
+            return False
+        if layout == "acb_sp":
+            return (bv - ic) in (187, 191) and blob[bv - 41] == 0
+        return bv - ic == 176 and blob[ic + 136] == 0
+    if ic >= 0 and bv > ic:
+        if layout == "acb_sp":
+            if (bv - ic) in (187, 191):
+                return blob[bv - 41] == 0
+        else:
+            if bv - ic == 176 and blob[ic + 131] == 0x05:
+                return blob[ic + 136] == 0
+    return True
+
+
+def _set_entity_matrix_and_flags(blob, body_off, matrix, clear_merged=True, layout="ac2"):
     """Update an Entity's GlobalMatrix, FakeCellIndex = 0xFFFF, and optionally InertComponent::IsMerged = 0."""
     out = bytearray(blob)
+    mat_off = body_off + (1 if layout == "acb_sp" else 0)
     M4 = np.asarray(matrix, dtype=np.float64).reshape(4, 4)
-    m = list(struct.unpack_from("<16f", out, body_off))
+    m = list(struct.unpack_from("<16f", out, mat_off))
     m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
     m[12], m[13], m[14] = float(M4[3, 0]), float(M4[3, 1]), float(M4[3, 2])
     m[3], m[7], m[11], m[15] = 0.0, 0.0, 0.0, 1.0
-    struct.pack_into("<16f", out, body_off, *m)
+    struct.pack_into("<16f", out, mat_off, *m)
     bv = out.find(ac2data.B_BOUNDING_VOL, body_off)
     if bv >= body_off + 10 and abs(struct.unpack_from("<f", out, bv - 8)[0] - 1.0) < 1e-3:
         struct.pack_into("<H", out, bv - 10, 0xFFFF)
     if clear_merged:
-        ic = out.find(ac2data.B_INERT, body_off)
-        if ic >= body_off and bv > ic and bv - ic == 176 and out[ic + 131] == 0x05:
-            out[ic + 136] = 0
+        _clear_is_merged(out, body_off, layout=layout)
     return out
 
 
 # ----------------------------------------------------------------------- MultiInertComponent unmerging --
 
-def _entity_world_aabb(ent_blob, ent_body, shape_blob=None, shape_body=None):
+def _entity_world_aabb(ent_blob, ent_body, shape_blob=None, shape_body=None, layout="ac2"):
     """Compute world-space (lo, hi) AABB of an entity from its MeshShape (preferred) or BoundingVolume."""
-    m = np.asarray(struct.unpack_from("<16f", ent_blob, ent_body), dtype=np.float64).reshape(4, 4)
+    mat_off = ent_body + (1 if layout == "acb_sp" else 0)
+    m = np.asarray(struct.unpack_from("<16f", ent_blob, mat_off), dtype=np.float64).reshape(4, 4)
     lo = hi = None
     if shape_blob is not None and shape_body is not None and len(shape_blob) >= shape_body + 32:
         # MeshShape ends with MinLocalAABBox (4f) + MaxLocalAABBox (4f)
@@ -118,7 +152,7 @@ def _entity_world_aabb(ent_blob, ent_body, shape_blob=None, shape_body=None):
     return w.min(0), w.max(0)
 
 
-def _prune_multi_inert(rows, remove_entity_uids):
+def _prune_multi_inert(rows, remove_entity_uids, layout="ac2"):
     """Remove any entity UIDs in `remove_entity_uids` from every MultiInertComponent carrier in `rows`.
 
     Rebuilds the MultiInertComponent's Havok MOPP over the remaining (Entity, Shape) pairs' world AABBs.
@@ -172,7 +206,7 @@ def _prune_multi_inert(rows, remove_entity_uids):
             eb = by_id.get(eid)
             sb = by_id.get(sid)
             if eb is not None:
-                lo, hi = _entity_world_aabb(eb, _fields_at(eb), sb, _fields_at(sb) if sb else None)
+                lo, hi = _entity_world_aabb(eb, _fields_at(eb), sb, _fields_at(sb) if sb else None, layout=layout)
             else:
                 lo, hi = np.zeros(3), np.ones(3)
             los.append(lo)
@@ -588,8 +622,11 @@ def _add_texture_record(img, plain, tmpl_rec, new_id, new_name, pixels, dims):
     _oid, _n, kind, at, size, body = tobjs[0]
     o = bytes(data[at:at + size])
     f = body - at
-    n = struct.unpack_from("<I", o, f + 72)[0]
-    head, rest = bytearray(o[f:f + 72]), bytearray(o[f + 76 + n:])
+    ctm = o.find(ac2data.B_COMPILED_TEX, f)
+    if ctm < 0:
+        raise RuntimeError(f"TextureMap template missing CompiledTextureMap marker in rec {tmpl_rec}")
+    n = struct.unpack_from("<I", o, ctm + 4)[0]
+    head, rest = bytearray(o[f:ctm + 4]), bytearray(o[ctm + 8 + n:])
     for buf, (ow, oh, om) in ((head, (0, 4, 24)), (rest, (8, 12, 20))):
         struct.pack_into("<I", buf, ow, dims[0])
         struct.pack_into("<I", buf, oh, dims[1])
@@ -799,6 +836,9 @@ def build(req, log=print, out_root=None):
 
     t0 = time.time()
     src = os.path.abspath(req["archive"])
+    layout = ac2data.detect_layout(src) or "ac2"
+    game_key = "ACB" if layout == "acb_sp" else "AC2"
+    mat_shift = 1 if layout == "acb_sp" else 0
     moves = list(req.get("moves") or [])
     removes = list(req.get("removes") or [])
     copies = list(req.get("copies") or [])
@@ -807,7 +847,7 @@ def build(req, log=print, out_root=None):
 
     for k, label in (("regions", "ground/navmesh regions"), ("sculpts", "ground sculpts"), ("routes", "crowd routes")):
         if req.get(k):
-            warnings.append(f"{len(req[k])} {label} skipped (not supported on AC2)")
+            warnings.append(f"{len(req[k])} {label} skipped (not supported on {game_key})")
 
     usable_places = []
     for pl in places:
@@ -818,17 +858,17 @@ def build(req, log=print, out_root=None):
         usable_places.append(pl)
 
     if not moves and not removes and not copies and not usable_places:
-        raise ValueError("Nothing to build for AC2: move, copy, remove, or place at least one object first.")
+        raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
 
     # Resolve library assets when placing
     folders = {}
     if usable_places:
         keys = list(dict.fromkeys(pl["key"] for pl in usable_places))
-        log(f"ac2 build: preparing {len(keys)} library asset(s) for {len(usable_places)} placement(s)...")
+        log(f"{layout} build: preparing {len(keys)} library asset(s) for {len(usable_places)} placement(s)...")
         folders = library.ensure(keys, log=log)
 
-    # Read source AC2 forge image and decompress records
-    log(f"ac2 build: reading {os.path.basename(src)}...")
+    # Read source forge image and decompress records
+    log(f"{layout} build: reading {os.path.basename(src)}...")
     img = forge_write.ArchiveImage.read(src)
     plain = {}
     for i, sf in enumerate(img.files):
@@ -842,8 +882,8 @@ def build(req, log=print, out_root=None):
         except Exception:  # noqa: BLE001
             pass
 
-    taken = templates.shared_ac2_ids(log=log)
-    info = templates.discover_world(img, plain, taken, log=log)
+    taken = templates.shared_ids(game_key, log=log)
+    info = templates.discover_world(img, plain, taken, log=log, layout=layout)
     grid = info["grid"]
     solid_t = info["solid_t"]
     vis_t = info["vis_t"]
@@ -907,16 +947,16 @@ def build(req, log=print, out_root=None):
                     vanilla_loc.setdefault(oid, (ri, cno, False, oid))
                 if kind == ac2data.T_ENTITY_GROUP:
                     eb = d[at:at + sz]
-                    pos = body - at + 64
+                    pos = body - at + mat_shift + 64
                     while True:
                         k = eb.find(ac2data.B_ENTITY, pos)
                         if k < 0:
                             break
-                        if k >= 6 and eb[k - 6:k - 4] == ac2data.UID_MARK and k + 68 <= len(eb):
+                        if k >= 6 and eb[k - 6:k - 4] == ac2data.UID_MARK and k + 68 + mat_shift <= len(eb):
                             c_oid = struct.unpack_from("<I", eb, k - 4)[0]
                             if c_oid in wanted_v:
                                 vanilla_loc.setdefault(c_oid, (ri, cno, True, oid))
-                            pos = k + 68
+                            pos = k + 68 + mat_shift
                             continue
                         pos = k + 4
 
@@ -1003,7 +1043,7 @@ def build(req, log=print, out_root=None):
         te = bytearray(te[:12]) + nm_b + te[12 + struct.unpack_from("<I", te, 8)[0]:]
         struct.pack_into("<I", te, 8, len(nm_b))
         b0 = 12 + len(nm_b) + 10
-        te = _set_entity_matrix_and_flags(te, b0, cp["matrix"], clear_merged=True)
+        te = _set_entity_matrix_and_flags(te, b0, cp["matrix"], clear_merged=True, layout=layout)
         struct.pack_into("<I", te, 4, len(te) - len(nm_b) - 13)
 
         M4 = np.asarray(cp["matrix"], dtype=np.float64).reshape(4, 4)
@@ -1203,11 +1243,11 @@ def build(req, log=print, out_root=None):
             struct.pack_into("<I", te, 8, len(nm_b))
             body = 12 + len(nm_b) + 10
 
-            m = list(struct.unpack_from("<16f", te, body))
+            m = list(struct.unpack_from("<16f", te, body + mat_shift))
             m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
             m[12], m[13], m[14] = float(t_pos[0]), float(t_pos[1]), float(t_pos[2])
             m[3], m[7], m[11], m[15] = 0.0, 0.0, 0.0, 1.0
-            struct.pack_into("<16f", te, body, *m)
+            struct.pack_into("<16f", te, body + mat_shift, *m)
 
             c = te.find(templates.B_COMP_MESH_INST, body)
             ncol = struct.unpack_from("<I", te, c + 10)[0]
@@ -1228,8 +1268,7 @@ def build(req, log=print, out_root=None):
             struct.pack_into("<H", te, bv - 10, 0xFFFF)
 
             if own_physics:
-                ic = te.find(ac2data.B_INERT, body)
-                te[ic + 136] = 0
+                _clear_is_merged(te, body, layout=layout)
                 te = write_guidance(te, body, a["edges"])
 
             struct.pack_into("<I", te, 4, len(te) - len(nm_b) - 13)
@@ -1314,7 +1353,7 @@ def build(req, log=print, out_root=None):
                     struct.pack_into("<I", te, 8, len(nm_b))
                     body = 12 + len(nm_b) + 10
                     mat_id_m = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, cx, cy, cz, 1.0]
-                    struct.pack_into("<16f", te, body, *mat_id_m)
+                    struct.pack_into("<16f", te, body + mat_shift, *mat_id_m)
 
                     # Disable Visual rendering on collision carrier (pure invisible physics + climb!)
                     vp = te.find(ac2data.B_VISUAL, body)
@@ -1335,8 +1374,7 @@ def build(req, log=print, out_root=None):
                     bv = te.find(ac2data.B_BOUNDING_VOL, body)
                     struct.pack_into("<6f", te, bv + 4, *cv.min(0), *cv.max(0))
                     struct.pack_into("<H", te, bv - 10, 0xFFFF)
-                    ic = te.find(ac2data.B_INERT, body)
-                    te[ic + 136] = 0
+                    _clear_is_merged(te, body, layout=layout)
                     te = write_guidance(te, body, local_edges if ck == 0 else [])
                     struct.pack_into("<I", te, 4, len(te) - len(nm_b) - 13)
 
@@ -1423,40 +1461,40 @@ def build(req, log=print, out_root=None):
         for row in rows:
             oid = row[0]
             if oid in ce["moves"]:
-                row[1] = _set_entity_matrix_and_flags(row[1], _fields_at(row[1]), ce["moves"][oid], clear_merged=True)
+                row[1] = _set_entity_matrix_and_flags(row[1], _fields_at(row[1]), ce["moves"][oid], clear_merged=True, layout=layout)
             if oid in ce["inline_moves"] or oid in ce["inline_removes"]:
                 eb = bytearray(row[1])
                 b0 = _fields_at(eb)
-                pos = b0 + 64
+                pos = b0 + mat_shift + 64
                 imoves = ce["inline_moves"].get(oid, {})
                 irems = ce["inline_removes"].get(oid, set())
                 while True:
                     k = eb.find(ac2data.B_ENTITY, pos)
                     if k < 0:
                         break
-                    if k >= 6 and eb[k - 6:k - 4] == ac2data.UID_MARK and k + 68 <= len(eb):
+                    if k >= 6 and eb[k - 6:k - 4] == ac2data.UID_MARK and k + 68 + mat_shift <= len(eb):
                         c_oid = struct.unpack_from("<I", eb, k - 4)[0]
                         if c_oid in imoves:
                             M4 = np.asarray(imoves[c_oid], dtype=np.float64).reshape(4, 4)
-                            m = list(struct.unpack_from("<16f", eb, k + 4))
+                            m = list(struct.unpack_from("<16f", eb, k + 4 + mat_shift))
                             m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
                             m[12], m[13], m[14] = float(M4[3, 0]), float(M4[3, 1]), float(M4[3, 2])
-                            struct.pack_into("<16f", eb, k + 4, *m)
+                            struct.pack_into("<16f", eb, k + 4 + mat_shift, *m)
                             unmerge_uids.add(c_oid)
                         elif c_oid in irems:
                             # Hide inline EntityGroup child cleanly (disable Visual + drop below world)
-                            struct.pack_into("<f", eb, k + 4 + 56, -500.0)
-                            vp = eb.find(ac2data.B_VISUAL, k + 68)
+                            struct.pack_into("<f", eb, k + 4 + mat_shift + 56, -500.0)
+                            vp = eb.find(ac2data.B_VISUAL, k + 68 + mat_shift)
                             if vp >= 0:
                                 eb[vp + 4] = 0
                             unmerge_uids.add(c_oid)
-                        pos = k + 68
+                        pos = k + 68 + mat_shift
                         continue
                     pos = k + 4
                 row[1] = eb
 
         # Prune any moved/removed entities out of this cell's MultiInertComponent (rebuilding its MOPP)
-        empty_carriers, n_pruned = _prune_multi_inert(rows, unmerge_uids)
+        empty_carriers, n_pruned = _prune_multi_inert(rows, unmerge_uids, layout=layout)
         total_unmerged += n_pruned
         drop_roots = set(ce["removes"]) | empty_carriers
 
@@ -1551,10 +1589,10 @@ def build(req, log=print, out_root=None):
     root = out_root or os.path.join(WORK, "edits")
     stem = os.path.splitext(os.path.basename(src))[0]
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    out_dir = os.path.join(root, f"ac2_{stem}_{stamp}")
+    out_dir = os.path.join(root, f"{layout}_{stem}_{stamp}")
     os.makedirs(out_dir, exist_ok=True)
     dest = os.path.join(out_dir, os.path.basename(src))
-    log(f"ac2 build: writing {dest}...")
+    log(f"{layout} build: writing {dest}...")
     forge_write.write(dest, img)
 
     dt = time.time() - t0
@@ -1568,7 +1606,7 @@ def build(req, log=print, out_root=None):
     if placed_out:
         parts_summary.append(f"{len(placed_out)} placed")
     report.append(
-        f"AC2 build: {', '.join(parts_summary)} across {len(cell_edits)} cell(s)"
+        f"{game_key} build: {', '.join(parts_summary)} across {len(cell_edits)} cell(s)"
         + (f" ({cells_created} new)" if cells_created else "")
         + (f"; {total_unmerged} un-merged from MultiInertComponent" if total_unmerged else "")
     )
@@ -1598,9 +1636,11 @@ def build(req, log=print, out_root=None):
 
 def verify(dest, placed, log=print, new_mats=None, new_shapes=None,
            moves=None, removes=None, copies=None, carriers=None):
-    """Read-back verification of a built AC2 .forge archive -> (ok, [check_lines])."""
-    log(f"ac2 verify: reading back {os.path.basename(dest)}...")
-    md = ac2data.load(dest, use_cache=False, log=lambda *_a: None)
+    """Read-back verification of a built AC2 / ACB SP .forge archive -> (ok, [check_lines])."""
+    layout = ac2data.detect_layout(dest) or "ac2"
+    game_key = "ACB" if layout == "acb_sp" else "AC2"
+    log(f"{layout} verify: reading back {os.path.basename(dest)}...")
+    md = ac2data.load(dest, use_cache=False, log=lambda *_a: None, layout=layout)
     by_name = {e.name: e for e in md.entities}
     by_uid = {struct.unpack("<I", e.uid)[0]: e for e in md.entities}
 
@@ -1679,14 +1719,9 @@ def verify(dest, placed, log=print, new_mats=None, new_shapes=None,
                 if bv >= b0 + 10 and abs(struct.unpack_from("<f", blob, bv - 8)[0] - 1.0) < 1e-3:
                     if struct.unpack_from("<H", blob, bv - 10)[0] != 0xFFFF:
                         bad_fake += 1
-                ic = blob.find(ac2data.B_INERT, b0)
                 want_solid = wanted_entities[oid]
-                if want_solid is True:
-                    if ic < 0 or blob[ic + 136] != 0:
-                        bad_merged += 1
-                elif ic >= 0 and bv > ic and bv - ic == 176 and blob[ic + 131] == 0x05:
-                    if blob[ic + 136] != 0:
-                        bad_merged += 1
+                if not _is_merged_flag_ok(blob, b0, layout=layout, want_solid=want_solid):
+                    bad_merged += 1
                 checked_bin += 1
             elif kind == ac2data.T_MATERIAL and (new_mats is not None and oid in new_mats):
                 ts_b = ac2data._parse_material(blob[b0 - 10:])
@@ -1719,7 +1754,7 @@ def verify(dest, placed, log=print, new_mats=None, new_shapes=None,
         f"read-back: {len(placed or ()) - len([x for x in missing if x in {p['name'] for p in (placed or ())}])}/{len(placed or ())} placed, "
         f"{len(moves or ())} moved, {len(copies or ())} copied, {len(removes or ())} removed"
         + (f", {len(carriers)} merged physics carrier(s)" if carriers else ""),
-        f"AC2 invariants: {checked_bin}/{len(wanted_entities)} checked (FakeCellIndex=0xFFFF: "
+        f"{game_key} invariants: {checked_bin}/{len(wanted_entities)} checked (FakeCellIndex=0xFFFF: "
         f"{'OK' if bad_fake == 0 else f'{bad_fake} BAD'}, IsMerged=0: {'OK' if bad_merged == 0 else f'{bad_merged} BAD'}, "
         f"refs: {'OK' if not dangling_refs else f'{len(dangling_refs)} DANGLING'})",
     ]

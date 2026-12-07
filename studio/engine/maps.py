@@ -31,7 +31,19 @@ FRIENDLY = {"ACFE_Souk": "Souk", "ACFE_Constantinople": "Galata", "ACFE_Antioch"
             "Toscana": "Toscana (San Gimignano)", "Firenze": "Firenze", "Venezia": "Venezia",
             "Villa": "Monteriggioni (Villa)", "Wetlands": "Romagna / Forli", "Mountains": "Appennini (Mountains)",
             "Roma": "Roma (Vatican)", "Abstergo": "Abstergo", "Hideout": "Hideout",
-            "Altair_Memory": "Altair Memory (Acre)", "WhiteRoom": "White Room"}
+            "Altair_Memory": "Altair Memory (Acre)", "WhiteRoom": "White Room",
+            "ACR_Rome": "Roma (Open World)", "ACR_Villa_Past": "Monteriggioni (Past)",
+            "ACR_Villa_Present": "Monteriggioni (2012)", "ACR_Spain": "Viana (Spain)",
+            "ACR_Firenze": "Firenze (Cristina)", "ACR_Venezia": "Venezia (Cristina)",
+            "ACR_VR_Room": "Virtual Training (VR Room)", "ACR_AnimusTutorial": "Animus Tutorial",
+            "EXO_01_MachineGun": "Leonardo: Machine Gun (EXO01)", "EXO_02_NavalCannon": "Leonardo: Naval Cannon (EXO02)",
+            "EXO_03_LeoBomber": "Leonardo: Flying Machine (EXO03)", "EXO_04_Tank": "Leonardo: Tank (EXO04)",
+            "LGS301_Auditore_Cry": "Auditore Crypt (LGS301)", "LGS302_Catacombs": "Catacombs (LGS302)",
+            "LGS303_Baths_Of_Tra": "Baths of Trajan (LGS303)", "LGS304_TrajanMarket": "Trajan's Market (LGS304)",
+            "LGS305_Coliseum": "Colosseum Lair (LGS305)", "LGS306_CloacaMaxima": "Cloaca Maxima (LGS306)",
+            "LGS307_Aqueducts": "Aqueducts (LGS307)", "LGS308_LateranPalac": "Lateran Palace (LGS308)",
+            "LGS309_OldStPeter": "Old St. Peter's (LGS309)", "LGS310_Coliseum2012": "Colosseum 2012 (LGS310)",
+            "LGS311_Belriguardo": "Belriguardo (LGS311)", "LGS312_Catacombs": "Catacombs 2 (LGS312)"}
 TARGET = games.target()                     # (the game the Studio edits: its stock maps, shared archives, map prefixes)
 STOCK_MAPS = TARGET.stock_maps
 NOT_MAPS = TARGET.shared
@@ -64,15 +76,24 @@ def known_maps():
     for m in STOCK_MAPS:
         p = os.path.join(pristine, TARGET.stock_file(m)) if pristine else ""
         if p and os.path.exists(p):
-            stock.append(dict(path=p, title=title(p), source="AC3 original (untouched reference copy)", kind="AC3"))
+            stock.append(dict(
+                path=p, title=title(p), source="AC3 original (untouched reference copy)", kind="AC3",
+                section="AC3 originals (untouched - a reference)", tag="original",
+                game="AC3", edition="MP", library=False,
+            ))
     from ac3editor import install
     rel = install._release_files()
     if rel:                                    # a release list (release_set.json): the release's maps
         for base, src in sorted(rel.items()):
             if not base.endswith(".forge") or base in NOT_MAPS or not os.path.exists(src):
                 continue
-            ported.append(dict(path=os.path.abspath(src), title=title(src),
-                               source=f"release ({os.path.basename(os.path.dirname(src))})", kind="release"))
+            src_dir = os.path.basename(os.path.dirname(src))
+            ported.append(dict(
+                path=os.path.abspath(src), title=title(src),
+                source=f"release ({src_dir})", kind="release",
+                section="Assassin's Creed III multiplayer", tag=src_dir,
+                game="AC3", edition="MP", library=True,
+            ))
     else:                                      # none: the game folder's own maps (their kept originals once installed over)
         live = install.LIVE
         for base in sorted(os.listdir(live)) if os.path.isdir(live) else []:
@@ -80,58 +101,54 @@ def known_maps():
                 continue
             src = install.original_of(base)
             src = src if os.path.exists(src) else os.path.join(live, base)
-            ported.append(dict(path=os.path.abspath(src), title=title(src),
-                               source="the game's" if src.startswith(live) else "the game's (kept original)", kind="release"))
+            is_live = src.startswith(live)
+            ported.append(dict(
+                path=os.path.abspath(src), title=title(src),
+                source="the game's" if is_live else "the game's (kept original)", kind="release",
+                section="Assassin's Creed III multiplayer", tag="AC3" if is_live else "kept original",
+                game="AC3", edition="MP", library=True,
+            ))
     have = {os.path.basename(m["path"]) for m in ported}
     orig = os.path.join(WORK, "originals")
     for base in sorted(os.listdir(orig)) if os.path.isdir(orig) else []:
         if base.endswith(".forge") and base not in have:
             p = os.path.join(orig, base)
-            ported.append(dict(path=p, title=title(p), source="saved original (tools/add_map.py)", kind="saved"))
+            ported.append(dict(
+                path=p, title=title(p), source="saved original (tools/add_map.py)", kind="saved",
+                section="Assassin's Creed III multiplayer", tag="saved",
+                game="AC3", edition="MP", library=True,
+            ))
     try:                                       # singleplayer areas converted in the Studio
         import sparea
         spa = sparea.built()
+        for m in spa:
+            m.setdefault("section", "From singleplayer areas")
+            m.setdefault("tag", "SP area")
+            m.setdefault("game", "AC3")
+            m.setdefault("edition", "MP")
+            m.setdefault("library", True)
     except Exception:  # noqa: BLE001
         spa = []
     try:                                       # other games' maps imported in the Studio
         import mapimport
         imp = mapimport.built()
+        for m in imp:
+            m.setdefault("section", "Imported from other games")
+            m.setdefault("tag", "imported")
+            m.setdefault("game", "AC3")
+            m.setdefault("edition", "MP")
+            m.setdefault("library", True)
     except Exception:  # noqa: BLE001
         imp = []
-    ac2 = ac2_maps()
-    return sorted(ported, key=lambda m: m["title"].lower()) + imp + spa + stock + ac2
+    import backends
+    extra = backends.extra_maps(title)
+    return sorted(ported, key=lambda m: m["title"].lower()) + imp + spa + stock + extra
 
 
 def ac2_maps():
-    """-> [dict(path, title, source, kind)] of Assassin's Creed II world archives (read-only viewport mode).
-    Lists the installed AC2 maps plus any kept original backups in <WORK>/originals/AC2 that differ from the live file."""
-    out = []
-    try:
-        prof = games.profile("AC2", "SP")
-        inst = prof.install()
-    except Exception:  # noqa: BLE001
-        return out
-    seen_sizes = {}
-    if inst.get("found"):
-        for p in prof.map_files(inst["mp_dir"]):
-            ap = os.path.abspath(p)
-            base = os.path.basename(ap)
-            try:
-                seen_sizes[base] = os.path.getsize(ap)
-            except OSError:
-                pass
-            out.append(dict(path=ap, title=title(ap), source="Assassin's Creed II (live)", kind="ac2"))
-    orig_dir = os.path.join(WORK, "originals", "AC2")
-    if os.path.isdir(orig_dir):
-        for base in sorted(os.listdir(orig_dir)):
-            if not prof.is_map_file(base):
-                continue
-            ap = os.path.abspath(os.path.join(orig_dir, base))
-            try:
-                sz = os.path.getsize(ap)
-            except OSError:
-                continue
-            if base in seen_sizes and seen_sizes[base] == sz:
-                continue
-            out.append(dict(path=ap, title=title(ap) + " [original]", source="Assassin's Creed II (kept original)", kind="ac2"))
-    return sorted(out, key=lambda m: m["title"].lower())
+    """Backwards-compatible helper returning Assassin's Creed II maps from the registered AC2 backend."""
+    import backends
+    for b in backends.extra_backends():
+        if b.game == "AC2":
+            return b.list_maps(title)
+    return []

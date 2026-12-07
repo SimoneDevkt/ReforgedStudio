@@ -1,0 +1,29 @@
+{
+ "game": "ACB", "edition": "SP", "title": "Assassin's Creed Brotherhood", "short": "ACB",
+ "install": {
+  "guesses": ["%PF86%\\Ubisoft\\Ubisoft Game Launcher\\games\\Assassin's Creed Brotherhood",
+              "%PF86%\\Ubisoft\\Assassin's Creed Brotherhood",
+              "%PF86%\\Steam\\steamapps\\common\\Assassin's Creed Brotherhood"],
+  "mp_subdir": "",
+  "exe": "ACBSP.exe",
+  "markers": ["DataPC.forge", "ACBSP.exe"]
+ },
+ "container": {"version": 25, "compression": "lzo2a", "id_size": 4, "write": "forge25"},
+ "schema": {"from": "native", "layout": "acb_sp"},
+ "archives": {
+  "shared": ["DataPC.forge", "DataPC_extra.forge"],
+  "map_prefix": "DataPC_", "map_suffix": ".forge",
+  "map_exclude": ["DataPC_TitleScreen"]
+ },
+ "maps": {
+  "prefixes": ["ACR_", "EXO_", "LGS301_", "LGS302_", "LGS303_", "LGS304_", "LGS305_", "LGS306_", "LGS307_",
+               "LGS308_", "LGS309_", "LGS310_", "LGS311_", "LGS312_"]
+ },
+ "capabilities": {
+  "open": true, "source": true, "build": true, "install": true,
+  "characters": false, "sp_areas": false, "import_target": false,
+  "navmesh": false, "blend": false, "gameplay": false, "map_settings": false,
+  "ground": false, "spawns": false, "live": false, "climb": true,
+  "fake_cell_min": 0, "test_hint": "{title}"
+ }
+}

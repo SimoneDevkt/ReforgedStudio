@@ -1,7 +1,7 @@
-"""Install, backup, restore, and status helpers for Assassin's Creed II archives.
+"""Install, backup, restore, and status helpers for native Scimitar SP archives (AC2, ACB, ...).
 
-Originals are stored in <workspace>/originals/AC2/ and never overwritten once kept.
-Refuses to write into the live game folder while AssassinsCreedIIGame.exe is running.
+Originals are stored in <workspace>/originals/<GAME>/ and never overwritten once kept.
+Refuses to write into the live game folder while the game's executable is running.
 """
 import os
 import shutil
@@ -17,27 +17,28 @@ FIX_PERM = (
 )
 
 
-def profile():
-    return games.profile("AC2", "SP")
+def profile(game="AC2"):
+    return games.profile(game, "SP")
 
 
-def live_dir():
-    inst = profile().install()
+def live_dir(game="AC2"):
+    prof = profile(game)
+    inst = prof.install()
     if not inst.get("found") or not inst.get("mp_dir"):
-        raise FileNotFoundError("Assassin's Creed II install folder not found")
+        raise FileNotFoundError(f"{prof.title} install folder not found")
     return inst["mp_dir"]
 
 
-def originals_dir():
-    return os.path.join(WORK, "originals", "AC2")
+def originals_dir(game="AC2"):
+    return os.path.join(WORK, "originals", game.upper())
 
 
-def original_of(name):
-    return os.path.join(originals_dir(), name)
+def original_of(name, game="AC2"):
+    return os.path.join(originals_dir(game), name)
 
 
-def is_game_running():
-    exe = profile().exe_name
+def is_game_running(game="AC2"):
+    exe = profile(game).exe_name
     try:
         r = subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {exe}", "/NH"],
@@ -57,26 +58,26 @@ def _copy(src, dest):
         raise PermissionError(FIX_PERM.format(name=os.path.basename(dest), dest=dest, user=user)) from None
 
 
-def keep_original(name, log=None):
-    """Copy the live game's `name` into <workspace>/originals/AC2/ once before first overwrite."""
-    kept = original_of(name)
-    live = os.path.join(live_dir(), name)
+def keep_original(name, log=None, game="AC2"):
+    """Copy the live game's `name` into <workspace>/originals/<GAME>/ once before first overwrite."""
+    kept = original_of(name, game=game)
+    live = os.path.join(live_dir(game), name)
     if os.path.exists(kept) or not os.path.exists(live):
         return False
-    os.makedirs(originals_dir(), exist_ok=True)
+    os.makedirs(originals_dir(game), exist_ok=True)
     if log:
-        log(f"ac2: keeping original {name} ({os.path.getsize(live) / 2**20:.0f} MB) in {originals_dir()}")
+        log(f"{game.lower()}: keeping original {name} ({os.path.getsize(live) / 2**20:.0f} MB) in {originals_dir(game)}")
     _copy(live, kept + ".part")
     os.replace(kept + ".part", kept)
     return True
 
 
-def is_original(name):
+def is_original(name, game="AC2"):
     try:
-        live = os.path.join(live_dir(), name)
+        live = os.path.join(live_dir(game), name)
     except FileNotFoundError:
         return False
-    orig = original_of(name)
+    orig = original_of(name, game=game)
     if not os.path.exists(live):
         return False
     if not os.path.exists(orig):
@@ -92,39 +93,41 @@ def is_original(name):
                 return True
 
 
-def install(path, log=None):
-    if is_game_running():
-        raise RuntimeError(f"Assassin's Creed II is running ({profile().exe_name}) - close it before installing")
+def install(path, log=None, game="AC2"):
+    prof = profile(game)
+    if is_game_running(game):
+        raise RuntimeError(f"{prof.title} is running ({prof.exe_name}) - close it before installing")
     name = os.path.basename(path)
-    dest = os.path.join(live_dir(), name)
+    dest = os.path.join(live_dir(game), name)
     if not os.path.exists(dest):
-        raise FileNotFoundError(f"Assassin's Creed II has no {name} in {live_dir()}")
-    keep_original(name, log=log)
+        raise FileNotFoundError(f"{prof.title} has no {name} in {live_dir(game)}")
+    keep_original(name, log=log, game=game)
     _copy(path, dest)
     return dest
 
 
-def restore(name):
-    if is_game_running():
-        raise RuntimeError(f"Assassin's Creed II is running ({profile().exe_name}) - close it before restoring")
-    src = original_of(name)
+def restore(name, game="AC2"):
+    prof = profile(game)
+    if is_game_running(game):
+        raise RuntimeError(f"{prof.title} is running ({prof.exe_name}) - close it before restoring")
+    src = original_of(name, game=game)
     if not os.path.exists(src):
-        raise FileNotFoundError(f"no original backup for {name} in {originals_dir()}")
-    dest = os.path.join(live_dir(), name)
+        raise FileNotFoundError(f"no original backup for {name} in {originals_dir(game)}")
+    dest = os.path.join(live_dir(game), name)
     _copy(src, dest)
     return src, dest
 
 
-def status(archive):
+def status(archive, game="AC2"):
     ap = os.path.abspath(archive)
     name = os.path.basename(ap)
-    prof = profile()
+    prof = profile(game)
     inst = prof.install()
     ldir = inst.get("mp_dir") or os.path.dirname(ap)
     live = os.path.join(ldir, name)
-    orig = original_of(name)
+    orig = original_of(name, game=game)
     orig_exists = os.path.exists(orig)
-    is_orig = is_original(name) if inst.get("found") else True
+    is_orig = is_original(name, game=game) if inst.get("found") else True
     ref = orig if orig_exists else live
 
     def same(p, q):
@@ -139,6 +142,6 @@ def status(archive):
         game=inst.get("root") or ldir,
         exe=inst.get("exe") or os.path.join(ldir, prof.exe_name),
         from_release=from_orig,
-        game_key="AC2",
+        game_key=prof.game,
         readonly=False,
     )

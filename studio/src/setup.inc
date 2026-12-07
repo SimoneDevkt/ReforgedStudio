@@ -76,6 +76,19 @@ static int setup_game_order(const std::string& g) {
     return 99;
 }
 
+static bool has_all_markers(const std::string& dir, const std::vector<std::string>& markers) {
+    if (markers.empty()) return file_exists(dir + "\\DataPC.forge");
+    for (auto& m : markers)
+        if (!file_exists(dir + "\\" + m)) return false;
+    return true;
+}
+
+static std::string strip_mp_suffix(const std::string& t) {
+    if (t.size() > 12 && t.compare(t.size() - 12, 12, " multiplayer") == 0)
+        return t.substr(0, t.size() - 12);
+    return t;
+}
+
 void App::setup_profiles() {
     if (!setup.sources.empty()) return;
     std::string dir = repo + "\\studio\\games\\";
@@ -86,62 +99,87 @@ void App::setup_profiles() {
     do files.push_back(narrow(fd.cFileName)); while (FindNextFileW(h, &fd));
     FindClose(h);
     std::sort(files.begin(), files.end());
+
+    // Merge profiles by `game` so games supporting both SP and MP (ACB, ACR) show a single folder row
+    std::unordered_map<std::string, size_t> by_game;
     for (auto& f : files) {
         std::ifstream in(widen(dir + f));
         json p;
         try { p = json::parse(in); } catch (...) { continue; }
         if (!p.is_object() || !p.contains("game") || !p.contains("install")) continue;
-        SetupUI::Source s;
-        s.game = p.value("game", std::string());
-        s.edition = p.value("edition", std::string("MP"));
-        s.title = p.value("title", s.game);
-        s.short_name = p.value("short", s.game);
+        std::string g = p.value("game", std::string());
+        std::string ed = p.value("edition", std::string("MP"));
         auto inst = p.value("install", json::object());
-        s.exe = inst.value("exe", std::string());
-        s.subdir = inst.value("mp_subdir", std::string("multi"));
-        for (auto& x : inst.value("markers", json::array()))
-            if (x.is_string()) s.markers.push_back(x.get<std::string>());
-        if (s.markers.empty()) s.markers.push_back("DataPC.forge");
-        for (auto& x : inst.value("guesses", json::array()))
-            if (x.is_string()) s.guesses.push_back(expand_pf(x.get<std::string>()));
         auto caps = p.value("capabilities", json::object());
-        s.can_open = caps.value("open", false);
-        s.can_build = caps.value("build", false);
-        s.can_sp_areas = caps.value("sp_areas", false);
-        s.can_import_source = caps.value("import_source", false);
-        setup.sources.push_back(std::move(s));
+        std::string sub = inst.value("mp_subdir", std::string("multi"));
+        bool is_sp = (ed == "SP" || sub.empty());
+
+        size_t idx = 0;
+        auto it = by_game.find(g);
+        if (it == by_game.end()) {
+            idx = setup.sources.size();
+            by_game[g] = idx;
+            SetupUI::Source s;
+            s.game = g;
+            s.title = p.value("title", g);
+            s.short_name = p.value("short", g);
+            setup.sources.push_back(std::move(s));
+        } else {
+            idx = it->second;
+        }
+        SetupUI::Source& s = setup.sources[idx];
+        std::vector<std::string> mk;
+        for (auto& x : inst.value("markers", json::array()))
+            if (x.is_string()) mk.push_back(x.get<std::string>());
+        if (mk.empty()) mk.push_back("DataPC.forge");
+        for (auto& x : inst.value("guesses", json::array())) {
+            if (!x.is_string()) continue;
+            std::string eg = expand_pf(x.get<std::string>());
+            if (std::find(s.guesses.begin(), s.guesses.end(), eg) == s.guesses.end())
+                s.guesses.push_back(std::move(eg));
+        }
+        if (is_sp) {
+            s.has_sp = true;
+            s.sp_exe = inst.value("exe", std::string());
+            s.sp_markers = std::move(mk);
+            s.can_open_sp = caps.value("open", false);
+            s.can_build_sp = caps.value("build", false);
+            s.title = strip_mp_suffix(p.value("title", s.title));
+        } else {
+            s.has_mp = true;
+            s.exe = inst.value("exe", std::string());
+            s.subdir = sub;
+            s.markers = std::move(mk);
+            s.can_open_mp = caps.value("open", false);
+            s.can_build_mp = caps.value("build", false);
+            s.can_sp_areas = caps.value("sp_areas", false);
+            s.can_import_source = caps.value("import_source", false);
+            if (s.has_sp) s.title = strip_mp_suffix(s.title);
+        }
     }
     std::sort(setup.sources.begin(), setup.sources.end(), [](const SetupUI::Source& a, const SetupUI::Source& b) {
         int oa = setup_game_order(a.game), ob = setup_game_order(b.game);
         if (oa != ob) return oa < ob;
-        if (a.game != b.game) return a.game < b.game;
-        return a.edition < b.edition;
+        return a.game < b.game;
     });
 }
 
-// a folder the user picked (the game folder or its multiplayer subfolder) -> the archives folder, "" when invalid
+// Validate a picked folder for a game -> MP archives folder if MP found, else SP folder if SP found, else ""
 std::string App::setup_mp_dir(const SetupUI::Source& s, const std::string& folder) const {
     std::string f = folder;
     while (!f.empty() && (f.back() == '\\' || f.back() == '/')) f.pop_back();
     if (f.empty()) return "";
-    auto has_markers = [&](const std::string& dir) {
-        for (auto& m : s.markers)
-            if (!file_exists(dir + "\\" + m)) return false;
-        return true;
-    };
-    if (s.subdir.empty()) {
-        // Singleplayer game (archives live directly in the game folder alongside its exe)
-        return has_markers(f) ? f : "";
+    if (s.has_mp && !s.subdir.empty()) {
+        std::string sub = f + "\\" + s.subdir;
+        if (has_all_markers(sub, s.markers)) return sub;
+        if (has_all_markers(f, s.markers)) {
+            if (s.exe.empty() || s.game == "AC3") return f;
+            size_t cut = f.find_last_of("\\/");
+            if (file_exists(f + "\\" + s.exe) || (cut != std::string::npos && file_exists(f.substr(0, cut) + "\\" + s.exe)))
+                return f;
+        }
     }
-    // Multiplayer game: check the multiplayer subfolder first (game root may also hold SP archives)
-    std::string sub = f + "\\" + s.subdir;
-    if (has_markers(sub)) return sub;
-    if (has_markers(f)) {
-        if (s.exe.empty() || s.game == "AC3") return f;
-        size_t cut = f.find_last_of("\\/");
-        if (file_exists(f + "\\" + s.exe) || (cut != std::string::npos && file_exists(f.substr(0, cut) + "\\" + s.exe)))
-            return f;
-    }
+    if (s.has_sp && has_all_markers(f, s.sp_markers)) return f;
     return "";
 }
 
@@ -217,17 +255,17 @@ void App::setup_open() {
 }
 
 void App::setup_save() {
-    std::vector<std::pair<SetupUI::Source*, std::string>> picked;   // (profile, archives folder or "" = disabled)
+    std::vector<std::pair<SetupUI::Source*, std::string>> picked;   // (game, primary archives folder or "" = disabled)
     bool any_ok = false;
     for (auto& s : setup.sources) {
         std::string mp = setup_mp_dir(s, s.dir);
         if (s.dir[0] && mp.empty()) {
-            if (s.subdir.empty())
+            if (s.has_sp && !s.has_mp)
                 setup.error = "No " + s.title + " there: pick its game folder (with DataPC.forge" +
-                              (s.exe.empty() ? "" : " and " + s.exe) + "), or clear the field.";
+                              (s.sp_exe.empty() ? "" : " and " + s.sp_exe) + "), or clear the field.";
             else
-                setup.error = "No " + s.title + " there: pick its game folder (or " + s.subdir +
-                              " folder with DataPC.forge), or clear the field.";
+                setup.error = "No " + s.title + " there: pick its game folder (with DataPC.forge / " + s.subdir +
+                              "\\DataPC.forge), or clear the field.";
             return;
         }
         if (!mp.empty()) any_ok = true;
@@ -257,8 +295,13 @@ void App::setup_save() {
             if (s->game == "ACR") c.erase("acr_dir");
             continue;
         }
-        size_t cut = mp.find_last_of("\\/");
-        std::string root = s->subdir.empty() ? mp : (cut != std::string::npos ? mp.substr(0, cut) : mp);
+        // Compute game root: if `mp` ended in `\<subdir>`, parent is `root`; otherwise `mp` itself is `root`
+        std::string root = mp;
+        if (s->has_mp && !s->subdir.empty()) {
+            std::string suf = "\\" + s->subdir;
+            if (mp.size() > suf.size() && _stricmp(mp.c_str() + mp.size() - suf.size(), suf.c_str()) == 0)
+                root = mp.substr(0, mp.size() - suf.size());
+        }
         json entry = {{"root", root}, {"mp_dir", mp}};
         if (s->game == "AC3") {
             for (const char* k : {"release_set", "pristine_dir"}) {
@@ -351,28 +394,47 @@ void App::ui_setup() {
     float list_h = std::min(400.0f, std::max(180.0f, 82.0f * (float)setup.sources.size()));
     ImGui::BeginChild("setup_games", ImVec2(750.0f, list_h), ImGuiChildFlags_Borders);
     for (auto& s : setup.sources) {
-        const char* badge = s.can_build ? "[Edit]" : s.can_open ? "[View]" : "[Import source]";
-        ImVec4 bcol = s.can_build ? ImVec4(0.45f, 0.9f, 0.5f, 1)
-                    : s.can_open  ? ImVec4(0.55f, 0.85f, 1.0f, 1)
-                                  : ImVec4(0.65f, 0.65f, 0.68f, 1);
-        std::string hint = s.subdir.empty()
-            ? "...\\" + s.title + " (with DataPC.forge" + (s.exe.empty() ? "" : " and " + s.exe) + ")"
-            : "...\\" + s.title + " (or its " + s.subdir + " folder)";
-        std::string id = "game_" + s.game + "_" + s.edition;
+        bool any_build = s.can_build_sp || s.can_build_mp;
+        bool any_open = s.can_open_sp || s.can_open_mp;
+        std::string badge;
+        if (s.can_build_sp && s.can_build_mp) badge = "[Edit SP / MP]";
+        else if (s.can_build_sp && s.can_import_source) badge = "[Edit SP, Import MP]";
+        else if (any_build) badge = "[Edit]";
+        else if (s.can_open_sp && s.can_open_mp) badge = "[View SP / MP]";
+        else if (any_open) badge = "[View]";
+        else badge = "[Import source]";
+        ImVec4 bcol = any_build ? ImVec4(0.45f, 0.9f, 0.5f, 1)
+                    : any_open  ? ImVec4(0.55f, 0.85f, 1.0f, 1)
+                                : ImVec4(0.65f, 0.65f, 0.68f, 1);
+
+        std::string hint = (s.has_sp && !s.has_mp)
+            ? "...\\" + s.title + " (with DataPC.forge" + (s.sp_exe.empty() ? "" : " and " + s.sp_exe) + ")"
+            : "...\\" + s.title + " (game folder or its " + s.subdir + " folder)";
+        std::string id = "game_" + s.game;
         row(id.c_str(), s.title.c_str(), s.dir, sizeof s.dir, hint.c_str(), true,
-            widen("Game folder for " + s.title).c_str(), 600.0f, badge, bcol);
+            widen("Game folder for " + s.title).c_str(), 600.0f, badge.c_str(), bcol);
         if (s.dir[0]) {
-            std::string mp = setup_mp_dir(s, s.dir);
-            bool ok = !mp.empty();
+            std::string f = s.dir;
+            while (!f.empty() && (f.back() == '\\' || f.back() == '/')) f.pop_back();
+            bool sp_ok = s.has_sp && has_all_markers(f, s.sp_markers);
+            bool mp_ok = s.has_mp && !s.subdir.empty() &&
+                         (has_all_markers(f + "\\" + s.subdir, s.markers) ||
+                          (has_all_markers(f, s.markers) &&
+                           (s.exe.empty() || s.game == "AC3" || file_exists(f + "\\" + s.exe) ||
+                            (f.find_last_of("\\/") != std::string::npos && file_exists(f.substr(0, f.find_last_of("\\/")) + "\\" + s.exe)))));
+            bool ok = sp_ok || mp_ok;
             any_ok |= ok;
             any_bad |= !ok;
             if (ok) {
-                ImGui::TextColored(ImVec4(0.5f, 0.85f, 0.5f, 1), "%s",
-                                   s.subdir.empty() ? "DataPC.forge found" : (s.subdir + "\\DataPC.forge found").c_str());
+                const char* msg = (sp_ok && mp_ok) ? "SP & MP found"
+                                : sp_ok ? "DataPC.forge found"
+                                        : "multiplayer folder found";
+                ImGui::TextColored(ImVec4(0.5f, 0.85f, 0.5f, 1), "%s", msg);
             } else {
                 ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "%s",
-                                   s.subdir.empty() ? ("not found (expected DataPC.forge" + (s.exe.empty() ? "" : " & " + s.exe) + ")").c_str()
-                                                    : ("not found (expected " + s.subdir + "\\DataPC.forge)").c_str());
+                                   (s.has_sp && !s.has_mp)
+                                       ? ("not found (expected DataPC.forge" + (s.sp_exe.empty() ? "" : " & " + s.sp_exe) + ")").c_str()
+                                       : ("not found (expected " + s.subdir + "\\DataPC.forge)").c_str());
             }
         } else {
             ImGui::TextDisabled("not configured (leave blank to skip)");

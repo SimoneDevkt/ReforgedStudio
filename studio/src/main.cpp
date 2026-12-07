@@ -126,7 +126,11 @@ static uint32_t rgba(float r, float g, float b, float a = 1) {
 
 // ------------------------------------------------------------------------------------------------ the app --
 
-struct MapEntry { std::string path, title, source, kind; };
+struct MapEntry { std::string path, title, source, kind, section, tag, game; };
+static MapEntry map_entry_from(const json& m) {
+    return {m["path"], m["title"], m["source"], m.value("kind", std::string()),
+            m.value("section", std::string()), m.value("tag", std::string()), m.value("game", std::string())};
+}
 
 struct Camera {
     V3 pos{0, -40, 30};
@@ -596,7 +600,7 @@ struct App {
         engine.request("maps", json::object(), [this](bool ok, const json& r, const std::string& e) {
             if (!ok) { add_log("map list: " + e); return; }
             maps.clear();
-            for (auto& m : r["maps"]) maps.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+            for (auto& m : r["maps"]) maps.push_back(map_entry_from(m));
         });
     }
 
@@ -2237,7 +2241,7 @@ struct App {
             engine.request("maps", json::object(), [this](bool ok2, const json& r2, const std::string&) {
                 if (!ok2) return;
                 maps.clear();
-                for (auto& m : r2["maps"]) maps.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+                for (auto& m : r2["maps"]) maps.push_back(map_entry_from(m));
             });
         });
     }
@@ -2446,7 +2450,7 @@ struct App {
             engine.request("maps", json::object(), [this](bool ok2, const json& r2, const std::string&) {
                 if (!ok2) return;
                 maps.clear();
-                for (auto& m : r2["maps"]) maps.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+                for (auto& m : r2["maps"]) maps.push_back(map_entry_from(m));
             });
         });
     }
@@ -3219,7 +3223,7 @@ struct App {
         engine.request("maps", json::object(), [this](bool ok, const json& r, const std::string&) {
             if (!ok) return;
             std::vector<MapEntry> now;
-            for (auto& m : r["maps"]) now.push_back({m["path"], m["title"], m["source"], m.value("kind", std::string())});
+            for (auto& m : r["maps"]) now.push_back(map_entry_from(m));
             auto same = [](const MapEntry& a, const MapEntry& b) { return a.path == b.path && a.title == b.title && a.source == b.source; };
             if (now.size() == maps.size() && std::equal(now.begin(), now.end(), maps.begin(), same)) return;
             int added = 0;
@@ -4378,11 +4382,13 @@ struct App {
         bool open = false, ingesting = false;
         char game[512] = "", sp[512] = "", work[512] = "", blender[512] = "";
         std::string error, ingest_msg;
-        // every game profile in studio\games\*.json (AC1, AC2, ACB, ACR, AC3, AC4, ...)
+        // every game in studio\games\*.json, merged per game when both SP and MP profiles exist
         struct Source {
-            std::string game, edition, title, short_name, exe, subdir;
-            std::vector<std::string> markers, guesses;
-            bool can_open = false, can_build = false, can_sp_areas = false, can_import_source = false;
+            std::string game, title, short_name, exe, subdir, sp_exe;
+            std::vector<std::string> markers, sp_markers, guesses;
+            bool has_sp = false, has_mp = false;
+            bool can_open_sp = false, can_build_sp = false;
+            bool can_open_mp = false, can_build_mp = false, can_sp_areas = false, can_import_source = false;
             char dir[512] = "";
         };
         std::vector<Source> sources;
@@ -4797,7 +4803,8 @@ void App::ui_maps() {
     std::string last_kind;
     for (auto& m : maps) {
         if (!contains_ci(m.title + " " + m.source, map_filter)) continue;
-        std::string section = m.kind == "AC3" ? "AC3 originals (untouched - a reference)"
+        std::string section = !m.section.empty() ? m.section
+                              : m.kind == "AC3" ? "AC3 originals (untouched - a reference)"
                               : m.kind == "ac2" ? "Assassin's Creed II"
                               : m.kind == "sparea" ? "From singleplayer areas"
                               : m.kind == "import" ? "Imported from other games" : "Release (what the game runs)";
@@ -4815,7 +4822,8 @@ void App::ui_maps() {
             }
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s\nDouble-click to open", m.source.c_str(), m.path.c_str());
-        std::string tag = m.kind == "AC3" ? "original"
+        std::string tag = !m.tag.empty() ? m.tag
+                          : m.kind == "AC3" ? "original"
                           : m.kind == "ac2" ? (m.source.find("original") != std::string::npos ? "AC2 orig" : "AC2")
                           : m.kind == "sparea" ? "SP area" : m.kind == "import" ? "imported"
                                                                                  : m.source.substr(m.source.find('(') + 1);

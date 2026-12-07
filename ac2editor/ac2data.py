@@ -102,7 +102,8 @@ KNOWN_CLASS_NAMES = {
     T_COL_MAT: "CollisionMaterial",
 }
 
-_AC2_DETECT_CACHE = {}
+_DETECT_CACHE = {}
+_QUADTREE_CACHE = {}
 _CLIMB_CACHE = {}
 
 
@@ -179,44 +180,46 @@ def walk_record(data, first):
         pos += sz
 
 
-def is_ac2_archive(path):
-    """True when `path` is an Assassin's Creed II .forge archive (path check + fast binary sniff)."""
+def detect_layout(path):
+    """Detect native Scimitar v25 SP layout: 'ac2', 'acb_sp', or None (cached by path/size/mtime)."""
     if not path or not os.path.isfile(path):
-        return False
+        return None
     ap = os.path.abspath(path)
     try:
         st = os.stat(ap)
     except OSError:
-        return False
+        return None
     key = (os.path.normcase(ap), st.st_size, int(st.st_mtime))
-    if key in _AC2_DETECT_CACHE:
-        return _AC2_DETECT_CACHE[key]
+    if key in _DETECT_CACHE:
+        return _DETECT_CACHE[key]
+    res = _detect_layout_uncached(ap)
+    _DETECT_CACHE[key] = res
+    return res
 
-    result = _detect_ac2(ap)
-    _AC2_DETECT_CACHE[key] = result
-    return result
 
-
-def _detect_ac2(ap):
+def _detect_layout_uncached(ap):
     nc = os.path.normcase(ap)
-    orig_ac2 = os.path.normcase(os.path.join(WORK, "originals", "AC2"))
-    if nc.startswith(orig_ac2 + os.sep):
-        return True
-    try:
-        from ac3editor import games
-        inst = games.profile("AC2", "SP").install()
-        if inst.get("found") and inst.get("mp_dir"):
-            ac2_dir = os.path.normcase(os.path.abspath(inst["mp_dir"]))
-            if nc.startswith(ac2_dir + os.sep):
-                return True
-    except Exception:  # noqa: BLE001
-        pass
+    for game, lay in (("AC2", "ac2"), ("ACB", "acb_sp")):
+        orig_dir = os.path.normcase(os.path.join(WORK, "originals", game))
+        if nc.startswith(orig_dir + os.sep):
+            return lay
+        try:
+            from ac3editor import games
+            inst = games.profile(game, "SP").install()
+            if inst.get("found") and inst.get("mp_dir"):
+                gdir = os.path.normcase(os.path.abspath(inst["mp_dir"]))
+                # Match files directly inside the SP root (not inside a `multi\` subfolder!)
+                if os.path.normcase(os.path.dirname(ap)) == gdir:
+                    return lay
+        except Exception:  # noqa: BLE001
+            pass
 
-    # Binary sniff: inspect first TextureMap record (AC2 places CompiledTextureMap at body+78; AC3MP at +82).
+    # Binary sniff: inspect TextureMap (CompiledTextureMap@78 => AC2; @82 + 61B footer => ACB SP)
+    # and Entity matrix offset (fields+0 => AC2; fields+1 => ACB SP).
     try:
         with Forge(ap) as f:
             if f.version != 25:
-                return False
+                return None
             checked = 0
             for rec in f.records:
                 if rec.name == "GlobalMetaFile":
@@ -227,13 +230,62 @@ def _detect_ac2(ap):
                         continue
                     checked += 1
                     for _oid, _name, kind, body in walk_record(d, first):
-                        if kind == T_TEXTURE_MAP and len(body) >= 86:
-                            return body[78:82] == B_COMPILED_TEX
+                        if kind == T_TEXTURE_MAP and len(body) >= 90:
+                            if body[78:82] == B_COMPILED_TEX:
+                                return "ac2"
+                            if body[82:86] == B_COMPILED_TEX:
+                                dlen = struct.unpack_from("<I", body, 86)[0]
+                                if len(body) - (90 + dlen) == 61:
+                                    return "acb_sp"
                     if checked >= 60:
                         break
     except Exception:  # noqa: BLE001
-        return False
-    return False
+        return None
+    return None
+
+
+def is_ac2_archive(path):
+    """True when `path` is an Assassin's Creed II .forge archive."""
+    return detect_layout(path) == "ac2"
+
+
+def is_acb_sp_archive(path):
+    """True when `path` is an Assassin's Creed Brotherhood SP .forge archive."""
+    return detect_layout(path) == "acb_sp"
+
+
+def quadtree_level0_cap(path):
+    """Root quadtree cell index (340 for 16x16, 1364 for 32x32, 5460 for 64x64) holding far low-LOD Fake/LOD1
+    stand-ins, so intermediate quadtree cells (which store large LOD0 ground chunks in open worlds like Rome) stay visible."""
+    ap = os.path.abspath(path)
+    try:
+        st = os.stat(ap)
+    except OSError:
+        return 0
+    key = (os.path.normcase(ap), st.st_size, int(st.st_mtime))
+    if key in _QUADTREE_CACHE:
+        return _QUADTREE_CACHE[key]
+    cap = 0
+    try:
+        with Forge(ap) as f:
+            max_c = -1
+            for rec in f.records:
+                rn = rec.name
+                if len(rn) == 19 and rn.startswith("Cell") and rn.endswith("_DataBlock") and rn[4:9].isdigit():
+                    c = int(rn[4:9])
+                    if c > max_c:
+                        max_c = c
+            if max_c >= 256:
+                for cols in (16, 32, 64, 128):
+                    l0 = cols * cols
+                    root_cell = (4 * l0 - 1) // 3 - 1
+                    if max_c <= root_cell:
+                        cap = root_cell if max_c == root_cell else 0
+                        break
+    except Exception:  # noqa: BLE001
+        cap = 0
+    _QUADTREE_CACHE[key] = cap
+    return cap
 
 
 def _uid_bytes(oid):
@@ -287,48 +339,49 @@ def _parse_components(buf):
     return visual, shapes, comps
 
 
-def _parse_entity(oid, name, body, rec_name, group=None):
-    if len(body) < 74 or body[:2] != UID_MARK:
+def _parse_entity(oid, name, body, rec_name, group=None, mat_off=10):
+    if len(body) < mat_off + 64 or body[:2] != UID_MARK:
         return None
-    m = struct.unpack_from("<16f", body, 10)
+    m = struct.unpack_from("<16f", body, mat_off)
     if not _plausible_matrix(m):
         return None
-    visual, shapes, comps = _parse_components(body[74:])
+    visual, shapes, comps = _parse_components(body[mat_off + 64:])
     return Entity(name, _uid_bytes(oid), m, None, visual, shapes, comps, group=group, record=rec_name, layer=None)
 
 
-def _parse_entity_group(oid, name, body, rec_name):
+def _parse_entity_group(oid, name, body, rec_name, mat_off=10):
     """Decode an EntityGroup head and any inline child Entities embedded inside it."""
     out = []
-    if len(body) < 74 or body[:2] != UID_MARK:
+    if len(body) < mat_off + 64 or body[:2] != UID_MARK:
         return out
-    m = struct.unpack_from("<16f", body, 10)
+    m = struct.unpack_from("<16f", body, mat_off)
     if not _plausible_matrix(m):
         return out
 
-    # Locate inline Entity objects: `00 01 <oid:4> <T_ENTITY:4>` followed by a plausible 4x4 matrix.
+    # Locate inline Entity objects: `00 01 <oid:4> <T_ENTITY:4>` (+ 1 leading byte on ACB SP) followed by a plausible 4x4 matrix.
+    delta = mat_off - 10
     starts = []
-    pos = 74
+    pos = mat_off + 64
     while True:
         k = body.find(B_ENTITY, pos)
         if k < 0:
             break
-        if k >= 6 and body[k - 6:k - 4] == UID_MARK and k + 68 <= len(body):
-            cm = struct.unpack_from("<16f", body, k + 4)
+        if k >= 6 and body[k - 6:k - 4] == UID_MARK and k + 68 + delta <= len(body):
+            cm = struct.unpack_from("<16f", body, k + 4 + delta)
             if _plausible_matrix(cm):
                 c_oid = struct.unpack_from("<I", body, k - 4)[0]
                 starts.append((k - 6, c_oid, cm))
-                pos = k + 68
+                pos = k + 68 + delta
                 continue
         pos = k + 4
 
     head_end = starts[0][0] if starts else len(body)
-    h_vis, h_shapes, h_comps = _parse_components(body[74:head_end])
+    h_vis, h_shapes, h_comps = _parse_components(body[mat_off + 64:head_end])
     out.append(Entity(name, _uid_bytes(oid), m, None, h_vis, h_shapes, h_comps, group=None, record=rec_name, layer=None))
 
     for idx, (s_off, c_oid, cm) in enumerate(starts):
         e_off = starts[idx + 1][0] if idx + 1 < len(starts) else len(body)
-        c_vis, c_shapes, c_comps = _parse_components(body[s_off + 74:e_off])
+        c_vis, c_shapes, c_comps = _parse_components(body[s_off + mat_off + 64:e_off])
         out.append(Entity(f"{name}/{idx}", _uid_bytes(c_oid), cm, None, c_vis, c_shapes, c_comps,
                           group=name, record=rec_name, layer=None))
     return out
@@ -387,14 +440,21 @@ def _parse_texture_set(body):
 
 
 def _dds_bytes(body):
-    """AC2 TextureMap body -> DDS file bytes, or None."""
-    if len(body) < 86 or body[78:82] != B_COMPILED_TEX:
+    """AC2 / ACB SP TextureMap body -> DDS file bytes, or None."""
+    if len(body) < 86:
+        return None
+    if body[78:82] == B_COMPILED_TEX:
+        ctm = 78
+    elif len(body) >= 90 and body[82:86] == B_COMPILED_TEX:
+        ctm = 82
+    else:
         return None
     w, h = struct.unpack_from("<II", body, 10)
     fmt = struct.unpack_from("<I", body, 22)[0]
     mips = struct.unpack_from("<I", body, 34)[0]
-    size = struct.unpack_from("<I", body, 82)[0]
-    if fmt not in DDS_FOURCC or not (1 <= w <= 8192 and 1 <= h <= 8192) or 86 + size > len(body):
+    size = struct.unpack_from("<I", body, ctm + 4)[0]
+    data_at = ctm + 8
+    if fmt not in DDS_FOURCC or not (1 <= w <= 8192 and 1 <= h <= 8192) or data_at + size > len(body):
         return None
     fourcc = DDS_FOURCC[fmt]
     block = 8 if fourcc == b"DXT1" else 16
@@ -404,7 +464,7 @@ def _dds_bytes(body):
                       h, w, linear, 0, max(mips, 1), bytes(44))
     pf = struct.pack("<II4sIIIII", 32, 0x4, fourcc, 0, 0, 0, 0, 0)
     caps = struct.pack("<IIIII", 0x1000 | (0x400008 if mips > 1 else 0), 0, 0, 0, 0)
-    return hdr + pf + caps + body[86:86 + size]
+    return hdr + pf + caps + body[data_at:data_at + size]
 
 
 def _parse_mesh(body):
@@ -590,11 +650,13 @@ def _parse_guidance_edges(buf, matrix):
     return out
 
 
-def load(archive, use_cache=True, log=print):
-    """Read an AC2 .forge archive into a standard ac3editor.mapdata.MapData (cached under <workspace>/cache/)."""
+def load(archive, use_cache=True, log=print, layout=None):
+    """Read an AC2 / ACB SP .forge archive into a standard ac3editor.mapdata.MapData (cached under <workspace>/cache/)."""
     ap = os.path.abspath(archive)
+    layout = layout or detect_layout(ap) or "ac2"
+    mat_off = 11 if layout == "acb_sp" else 10
     st = os.stat(ap)
-    key = f"{os.path.basename(ap)}_{st.st_size}_{int(st.st_mtime)}_ac2_v{AC2_CACHE_VERSION}.pkl"
+    key = f"{os.path.basename(ap)}_{st.st_size}_{int(st.st_mtime)}_{layout}_v{AC2_CACHE_VERSION}.pkl"
     cpath = os.path.join(CACHE, key)
     if use_cache and os.path.exists(cpath):
         with open(cpath, "rb") as f:
@@ -604,7 +666,7 @@ def load(archive, use_cache=True, log=print):
     md = MapData(ap)
     lods, raw_meshes, skipped, kinds = {}, {}, {}, {}
     material_set, tex_sets, textures = {}, {}, {}
-    tex_dir = os.path.join(CACHE, "textures", os.path.basename(ap).rsplit(".", 1)[0] + "_ac2")
+    tex_dir = os.path.join(CACHE, "textures", f"{os.path.basename(ap).rsplit('.', 1)[0]}_{layout}")
     os.makedirs(tex_dir, exist_ok=True)
 
     def skip(reason):
@@ -634,13 +696,13 @@ def load(archive, use_cache=True, log=print):
                         if os.path.exists(tpath):
                             textures[uid] = (name, tpath)
                 elif kind == T_ENTITY:
-                    ent = _parse_entity(oid, name, body, rec.name)
+                    ent = _parse_entity(oid, name, body, rec.name, mat_off=mat_off)
                     if ent is not None:
                         md.entities.append(ent)
                     else:
                         skip("Entity not decodable")
                 elif kind == T_ENTITY_GROUP:
-                    ents = _parse_entity_group(oid, name, body, rec.name)
+                    ents = _parse_entity_group(oid, name, body, rec.name, mat_off=mat_off)
                     if ents:
                         md.entities.extend(ents)
                     else:
@@ -692,7 +754,7 @@ def load(archive, use_cache=True, log=print):
     if bad_records:
         skipped["unreadable records"] = bad_records
     md.skipped = skipped
-    log(f"read AC2 {os.path.basename(ap)}: {len(md.entities)} entities, {len(md.meshes)} meshes, "
+    log(f"read {layout.upper()} {os.path.basename(ap)}: {len(md.entities)} entities, {len(md.meshes)} meshes, "
         f"{len(md.shapes)} collision shapes, {len(textures)} textures in {time.time() - t0:.1f} s")
 
     os.makedirs(CACHE, exist_ok=True)
@@ -716,11 +778,13 @@ def _runs(flags):
     return out
 
 
-def climb_data(archive, log=lambda *_a: None):
-    """Climbing overlay data for an AC2 map in the exact format studio/engine/climbview.py returns."""
+def climb_data(archive, log=lambda *_a: None, layout=None):
+    """Climbing overlay data for an AC2 / ACB SP map in the exact format studio/engine/climbview.py returns."""
     ap = os.path.abspath(archive)
+    layout = layout or detect_layout(ap) or "ac2"
+    mat_off = 11 if layout == "acb_sp" else 10
     st = os.stat(ap)
-    ckey = (os.path.normcase(ap), st.st_size, int(st.st_mtime))
+    ckey = (os.path.normcase(ap), st.st_size, int(st.st_mtime), layout)
     if ckey in _CLIMB_CACHE:
         return _CLIMB_CACHE[ckey]
 
@@ -744,11 +808,11 @@ def climb_data(archive, log=lambda *_a: None):
                     sr = _parse_shape(body, want_materials=True)
                     if sr is not None and sr[3] is not None:
                         shape_mats[uid] = (sr[3], sr[4])
-                elif kind == T_ENTITY and len(body) >= 74 and body[:2] == UID_MARK:
-                    m = struct.unpack_from("<16f", body, 10)
+                elif kind == T_ENTITY and len(body) >= mat_off + 64 and body[:2] == UID_MARK:
+                    m = struct.unpack_from("<16f", body, mat_off)
                     if not _plausible_matrix(m):
                         continue
-                    for a, b, n0, n1, sub in _parse_guidance_edges(body[74:], m):
+                    for a, b, n0, n1, sub in _parse_guidance_edges(body[mat_off + 64:], m):
                         n = n0 if abs(float(n0[2])) <= abs(float(n1[2])) else n1
                         h = np.asarray(n[:2], dtype=np.float64)
                         h = h / max(float(np.linalg.norm(h)), 1e-9)

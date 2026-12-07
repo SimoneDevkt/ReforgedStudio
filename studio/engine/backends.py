@@ -1,0 +1,345 @@
+"""Multi-game backend registry for Reforged Studio.
+
+Each supported game edition (AC3/MP, AC2/SP, and future AC1/SP, ACB/SP, ACB/MP, ACR/SP, ACR/MP, AC4/MP)
+registers a Backend implementing map discovery, scene opening, climbing overlay, building selection,
+build+verify, install/restore, and live status.
+
+`worker.py` and `maps.py` dispatch through `backends.for_archive(path)` and `backends.extra_maps()`
+instead of hardcoding per-game `if` branches.
+"""
+import os
+import sys
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+for _p in (REPO, HERE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from ac3editor import games, install, mapdata  # noqa: E402
+from ac3editor.workspace import WORK  # noqa: E402
+from ac2editor import ac2data, ac2install, scenebuild as ac2_scenebuild  # noqa: E402
+import plan  # noqa: E402
+import scene_cache  # noqa: E402
+
+
+class Backend:
+    """Base interface for one (game, edition) backend."""
+
+    game = ""
+    edition = ""
+    kind = ""
+    is_default = False
+
+    def profile(self):
+        return games.profile(self.game, self.edition)
+
+    def can(self, cap):
+        return self.profile().can(cap)
+
+    def capabilities(self):
+        return dict(self.profile().data.get("capabilities") or {})
+
+    def open_meta(self, path, title, cache, skipped):
+        prof = self.profile()
+        return dict(
+            archive=path,
+            title=title,
+            cache=cache,
+            skipped=skipped,
+            game=prof.game,
+            edition=prof.edition,
+            game_title=prof.title,
+            game_short=prof.short,
+            game_exe_name=prof.exe_name,
+            capabilities=self.capabilities(),
+            readonly=not prof.can("build"),
+        )
+
+    def matches(self, path):
+        return False
+
+    def list_maps(self, title_fn):
+        return []
+
+    def open_map(self, path, title_fn, log=print):
+        raise NotImplementedError
+
+    def climb_data(self, path, log=print):
+        raise RuntimeError(f"Climbing view is not supported for {self.profile().short} maps")
+
+    def climb_preview(self, path, req, targets, log=print):
+        return dict(edges={})
+
+    def select_building(self, path, uids, current, removed, log=print):
+        raise NotImplementedError
+
+    def build_and_verify(self, req, log=print):
+        raise RuntimeError(f"Build is not supported for {self.profile().short} maps")
+
+    def install(self, dest, log=print):
+        raise RuntimeError(f"Install is not supported for {self.profile().short} maps")
+
+    def restore(self, archive, log=print):
+        raise RuntimeError(f"Restore is not supported for {self.profile().short} maps")
+
+    def status(self, archive):
+        raise RuntimeError(f"Status is not supported for {self.profile().short} maps")
+
+
+class ScimitarSPBackend(Backend):
+    """Native Scimitar v25 singleplayer backend (AC2, ACB, ...)."""
+
+    layout = "ac2"
+
+    def matches(self, path):
+        return ac2data.detect_layout(path) == self.layout
+
+    def list_maps(self, title_fn):
+        out = []
+        try:
+            prof = self.profile()
+            inst = prof.install()
+        except Exception:  # noqa: BLE001
+            return out
+        section = prof.title
+        seen_sizes = {}
+        if inst.get("found"):
+            for p in prof.map_files(inst["mp_dir"]):
+                ap = os.path.abspath(p)
+                base = os.path.basename(ap)
+                try:
+                    seen_sizes[base] = os.path.getsize(ap)
+                except OSError:
+                    seen_sizes[base] = -1
+                out.append(dict(
+                    path=ap,
+                    title=title_fn(ap),
+                    source=f"{prof.title} ({os.path.basename(ap)})",
+                    kind=self.kind,
+                    section=section,
+                    tag=prof.short,
+                    game=prof.game,
+                    edition=prof.edition,
+                    library=False,
+                ))
+        orig_dir = os.path.join(WORK, "originals", prof.game)
+        if os.path.isdir(orig_dir):
+            for base in sorted(os.listdir(orig_dir)):
+                if not prof.is_map_file(base):
+                    continue
+                ap = os.path.abspath(os.path.join(orig_dir, base))
+                try:
+                    sz = os.path.getsize(ap)
+                except OSError:
+                    continue
+                if base not in seen_sizes or seen_sizes[base] != sz:
+                    out.append(dict(
+                        path=ap,
+                        title=f"{title_fn(ap)} [original]",
+                        source=f"{prof.title} original backup ({base})",
+                        kind=self.kind,
+                        section=section,
+                        tag=f"{prof.short} orig",
+                        game=prof.game,
+                        edition=prof.edition,
+                        library=False,
+                    ))
+        return sorted(out, key=lambda m: m["title"].lower())
+
+    def open_map(self, path, title_fn, log=print):
+        md = ac2data.load(path, log=log, layout=self.layout)
+        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout)
+        meta = self.open_meta(path, title_fn(path), cache, md.skipped)
+        # Dynamically hide far low-LOD FakeCell stand-in quadtree cells (>= level0_cap: 256 / 1024 / 4096)
+        qcap = ac2data.quadtree_level0_cap(path)
+        if qcap > 0:
+            meta["capabilities"]["fake_cell_min"] = qcap
+        return meta
+
+    def climb_data(self, path, log=print):
+        return ac2data.climb_data(path, log=log, layout=self.layout)
+
+    def select_building(self, path, uids, current, removed, log=print):
+        md = ac2data.load(path, log=lambda *_x: None, layout=self.layout)
+        sinfo = dict(spawns={}, modes={})
+        cur = {bytes.fromhex(k): np.array(v, dtype=np.float64).reshape(4, 4) for k, v in current.items()}
+        sel = [bytes.fromhex(h) for h in uids]
+        found = plan.building_of(md, sinfo, sel, cur, [bytes.fromhex(h) for h in removed])
+        by_uid = {e.uid: e for e in md.entities}
+        act = by_uid.get(sel[-1]) if sel else None
+        key = (act.group or act.name) if act is not None else None
+        return dict(uids=[u.hex() for u in found], key=key)
+
+    def build_and_verify(self, req, log=print):
+        res = ac2_scenebuild.build(req, log=log)
+        new_mats = res.pop("_new_mats", None)
+        new_shapes = res.pop("_new_shapes", None)
+        ac2_moves = res.pop("_ac2_moves", None)
+        ac2_removes = res.pop("_ac2_removes", None)
+        ac2_copies = res.pop("_ac2_copies", None)
+        ac2_carriers = res.pop("_ac2_carriers", None)
+        for k in ("_carry", "_moved", "_plugs", "_riders", "_dropped"):
+            res.pop(k, None)
+        res["plugs"] = []
+        ok, lines = ac2_scenebuild.verify(
+            res["dest"], res.get("placed") or [], log=log,
+            new_mats=new_mats, new_shapes=new_shapes,
+            moves=ac2_moves, removes=ac2_removes, copies=ac2_copies, carriers=ac2_carriers,
+        )
+        res.update(verified=ok, checks=lines)
+        return res
+
+    def install(self, dest, log=print):
+        return dict(live=ac2install.install(dest, log=log, game=self.game))
+
+    def restore(self, archive, log=print):
+        src, dest = ac2install.restore(os.path.basename(archive), game=self.game)
+        return dict(original=src, live=dest)
+
+    def status(self, archive):
+        return ac2install.status(archive, game=self.game)
+
+
+class AC2Backend(ScimitarSPBackend):
+    """Native Scimitar v25 backend for Assassin's Creed II (singleplayer)."""
+
+    game = "AC2"
+    edition = "SP"
+    kind = "ac2"
+    layout = "ac2"
+
+
+class ACBSPBackend(ScimitarSPBackend):
+    """Native Scimitar v25 backend for Assassin's Creed Brotherhood (singleplayer)."""
+
+    game = "ACB"
+    edition = "SP"
+    kind = "acb_sp"
+    layout = "acb_sp"
+
+
+class AC3Backend(Backend):
+    """Default Scimitar MP backend for Assassin's Creed III multiplayer."""
+
+    game = "AC3"
+    edition = "MP"
+    kind = "release"
+    is_default = True
+
+    def matches(self, path):
+        return True
+
+    def open_map(self, path, title_fn, log=print):
+        # If the game's live file has a test build installed over it, open the kept original instead
+        name = os.path.basename(path)
+        if os.path.normcase(os.path.dirname(path)) == os.path.normcase(os.path.abspath(install.LIVE)):
+            kept = install.original_of(name)
+            if os.path.exists(kept) and not install.is_original(name):
+                log(f"{name}: the game has a test build installed - opening the kept original ({kept})")
+                path = os.path.abspath(kept)
+        md = mapdata.load(path, log=log)
+        cache = scene_cache.write(path, md, log=log)
+        return self.open_meta(path, title_fn(path), cache, md.skipped)
+
+    def climb_data(self, path, log=print):
+        import climbview
+        return climbview.climb_data(path)
+
+    def climb_preview(self, path, req, targets, log=print):
+        import climbpreview
+        return climbpreview.preview(path, req, targets)
+
+    def select_building(self, path, uids, current, removed, log=print):
+        md = plan.ground_of(path)[0]
+        sinfo = plan.spawns_of(path)
+        cur = {bytes.fromhex(k): np.array(v, dtype=np.float64).reshape(4, 4) for k, v in current.items()}
+        sel = [bytes.fromhex(h) for h in uids]
+        found = plan.building_of(md, sinfo, sel, cur, [bytes.fromhex(h) for h in removed])
+        by_uid = {e.uid: e for e in md.entities}
+        act = by_uid.get(sel[-1]) if sel else None
+        key = (act.group or act.name) if act is not None else None
+        return dict(uids=[u.hex() for u in found], key=key)
+
+    def build_and_verify(self, req, log=print):
+        res = plan.build(req, log=log)
+        carry, moved = res.pop("_carry"), res.pop("_moved")
+        plugs = res.pop("_plugs", None)
+        res["plugs"] = [
+            dict(z=round(z, 2), kind=kind, cells=[[round(x, 2), round(y, 2)] for x, y in pts[:6000]])
+            for pts, z, kind in (plugs or [])
+        ]
+        ok, lines, found = plan.verify(
+            req, res["dest"], log=log, carry=carry, moved=moved, placed=res.get("placed"),
+            added=res.get("added"), riders=res.pop("_riders", None), plugs=plugs,
+            dropped=res.pop("_dropped", None),
+        )
+        res.update(verified=ok, checks=lines)
+        if found is not None:
+            res["holes"] = {k: [[round(v, 2) for v in p] for p in found[k][:4000]] for k in ("visible", "collision")}
+        return res
+
+    def install(self, dest, log=print):
+        return dict(live=install.install(dest))
+
+    def restore(self, archive, log=print):
+        src, dest = install.restore(os.path.basename(archive))
+        return dict(original=src, live=dest)
+
+    def status(self, archive):
+        name = os.path.basename(archive)
+        live = os.path.join(install.LIVE, name)
+        release = install.original_of(name)
+        original = install.is_original(name)
+        if not os.path.exists(release):
+            release = live
+
+        def same(p, q):
+            return os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(q))
+
+        from_release = same(release, archive) or (same(live, archive) and original)
+        return dict(
+            live=live, exists=os.path.exists(live), original=original, release=release,
+            game=os.path.dirname(install.LIVE),
+            exe=os.path.join(os.path.dirname(install.LIVE), self.profile().exe_name),
+            from_release=from_release,
+        )
+
+
+_DEFAULT = AC3Backend()
+_BACKENDS = [AC2Backend(), ACBSPBackend()]
+
+
+def register(backend):
+    """Register a non-default game backend ahead of the default AC3 fallback."""
+    _BACKENDS.append(backend)
+
+
+def extra_backends():
+    return list(_BACKENDS)
+
+
+def extra_maps(title_fn):
+    out = []
+    for b in _BACKENDS:
+        out.extend(b.list_maps(title_fn))
+    return out
+
+
+def for_archive(path):
+    """Resolve the Backend responsible for a given .forge archive path."""
+    ap = os.path.abspath(path)
+    for b in _BACKENDS:
+        if b.matches(ap):
+            return b
+    return _DEFAULT
+
+
+def require_cap(path, cap, label):
+    """Return the Backend for `path` if it declares capability `cap`, else raise RuntimeError."""
+    b = for_archive(path)
+    if not b.can(cap):
+        raise RuntimeError(f"{label} is not supported for {b.profile().short} maps")
+    return b

@@ -37,11 +37,12 @@ VOLUME_COMPONENTS = {"OutOfBoundsComponent", "GameplayZoneComponent"}
 F_VOLUME, F_SPAWN, F_START, F_FIXED, F_MODE, F_GROUP_HEAD = 1, 2, 4, 8, 16, 32
 
 
-def cache_path(archive, is_ac2=False):
+def cache_path(archive, is_ac2=False, tag=None):
     st = os.stat(archive)
-    if is_ac2:
+    if is_ac2 or tag:
         from ac2editor.ac2data import AC2_CACHE_VERSION
-        return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_ac2v{AC2_CACHE_VERSION}_s{VERSION}.ac3s")
+        t = tag or "ac2"
+        return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_{t}v{AC2_CACHE_VERSION}_s{VERSION}.ac3s")
     return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_s{VERSION}.ac3s")
 
 
@@ -67,13 +68,13 @@ class _W:
         self.f.write(np.ascontiguousarray(a, dtype=dtype).tobytes())
 
 
-def write(archive, md=None, log=print, is_ac2=False):
+def write(archive, md=None, log=print, is_ac2=False, tag=None):
     """-> path of the archive's scene cache, made if missing."""
-    out = cache_path(archive, is_ac2=is_ac2)
+    out = cache_path(archive, is_ac2=is_ac2, tag=tag)
     if os.path.exists(out):
         return out
     md = md or mapdata.load(archive, log=log)
-    if is_ac2:
+    if is_ac2 or tag:
         sinfo = dict(spawns={}, modes={})
         used_in = {}
     else:

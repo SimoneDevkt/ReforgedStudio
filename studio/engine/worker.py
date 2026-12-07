@@ -67,11 +67,11 @@ sys.stdout = _LogStream()
 
 import numpy as np  # noqa: E402
 
+import backends  # noqa: E402
 import library  # noqa: E402
 import maps  # noqa: E402
 import plan  # noqa: E402
 import scene_cache  # noqa: E402
-from ac2editor import ac2data, ac2install, scenebuild as ac2_scenebuild  # noqa: E402
 from ac3editor import games, install, mapdata  # noqa: E402
 
 
@@ -86,35 +86,7 @@ def cmd_maps(_a):
 
 def cmd_open(a):
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
-        prof = games.profile("AC2", "SP")
-        md = ac2data.load(path, log=log)
-        cache = scene_cache.write(path, md, log=log, is_ac2=True)
-        return dict(
-            archive=path, title=maps.title(path), cache=cache, skipped=md.skipped,
-            game=prof.game, edition=prof.edition, game_title=prof.title,
-            game_short=prof.short, game_exe_name=prof.exe_name,
-            capabilities=prof.data.get("capabilities") or {},
-            readonly=not prof.can("build"),
-        )
-    # the game's own file with a test build installed over it (e.g. a project naming the game folder's map): the kept
-    # original is opened instead - edits and builds start from the original, never from an installed build
-    name = os.path.basename(path)
-    if os.path.normcase(os.path.dirname(path)) == os.path.normcase(os.path.abspath(install.LIVE)):
-        kept = install.original_of(name)
-        if os.path.exists(kept) and not install.is_original(name):
-            log(f"{name}: the game has a test build installed - opening the kept original ({kept})")
-            path = os.path.abspath(kept)
-    prof = games.target()
-    md = mapdata.load(path, log=log)
-    cache = scene_cache.write(path, md, log=log)
-    return dict(
-        archive=path, title=maps.title(path), cache=cache, skipped=md.skipped,
-        game=prof.game, edition=prof.edition, game_title=prof.title,
-        game_short=prof.short, game_exe_name=prof.exe_name,
-        capabilities=prof.data.get("capabilities") or {},
-        readonly=not prof.can("build"),
-    )
+    return backends.for_archive(path).open_map(path, maps.title, log=log)
 
 
 _indexer = None
@@ -128,7 +100,7 @@ def cmd_library(a):
         _indexer = library.Indexer(log=log)
     import acrlib
     import splib
-    ms = [m for m in maps.known_maps() if m["kind"] not in ("AC3", "ac2")] + splib.sp_maps() + acrlib.sp_maps()   # (installs' SP)
+    ms = [m for m in maps.known_maps() if m.get("library", m["kind"] != "AC3")] + splib.sp_maps() + acrlib.sp_maps()   # (installs' SP)
     return _indexer.state(ms, prefer=a.get("prefer"), wanted=set(a.get("sp_wanted", [])))
 
 
@@ -358,33 +330,23 @@ def cmd_assets(a):
 
 
 def cmd_building_ground(a):
-    if ac2data.is_ac2_archive(os.path.abspath(a["archive"])):
-        return dict(ok=False, note="Ground carry is not enabled for AC2 maps yet")
+    b = backends.for_archive(a["archive"])
+    if not b.can("ground"):
+        return dict(ok=False, note=f"Ground carry is not supported for {b.profile().short} maps")
     return plan.building_ground(a["archive"], a["uids"], a.get("current", {}))
 
 
 def cmd_select_building(a):
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
-        md = ac2data.load(path, log=lambda *_x: None)
-        sinfo = dict(spawns={}, modes={})
-    else:
-        md = plan.ground_of(path)[0]
-        sinfo = plan.spawns_of(path)
-    current = {bytes.fromhex(k): np.array(v, dtype=np.float64).reshape(4, 4) for k, v in a.get("current", {}).items()}
-    sel = [bytes.fromhex(h) for h in a["uids"]]
-    found = plan.building_of(md, sinfo, sel, current, [bytes.fromhex(h) for h in a.get("removed", [])])
-    by_uid = {e.uid: e for e in md.entities}
-    act = by_uid.get(sel[-1]) if sel else None
-    key = (act.group or act.name) if act is not None else None
-    return dict(uids=[u.hex() for u in found], key=key)
+    return backends.for_archive(path).select_building(
+        path, a["uids"], a.get("current", {}), a.get("removed", []), log=log,
+    )
 
 
 def cmd_nav(a):
     """The crowds' navmesh of a map for the viewport: edges by kind, waypoints and links, crowd routes."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Navmesh is not supported for AC2 maps")
+    backends.require_cap(path, "navmesh", "Navmesh")
     import navview
     return navview.nav_data(path)
 
@@ -392,25 +354,19 @@ def cmd_nav(a):
 def cmd_climb(a):
     """Where the open map can be climbed: every climb edge (and its owner), the no-climb collision triangles."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
-        return ac2data.climb_data(path, log=log)
-    import climbview
-    return climbview.climb_data(path)
+    return backends.for_archive(path).climb_data(path, log=log)
 
 
 def cmd_climb_preview(a):
     """The climbing Build will generate for some objects of the request (climbpreview.py): world edges per target."""
-    if ac2data.is_ac2_archive(os.path.abspath(a["archive"])):
-        return dict(edges={})
-    import climbpreview
-    return climbpreview.preview(a["archive"], a["request"], a["targets"])
+    path = os.path.abspath(a["archive"])
+    return backends.for_archive(path).climb_preview(path, a["request"], a["targets"], log=log)
 
 
 def cmd_blend(a):
     """The map's blend groups (their NPC slots) and the stock maps' blend groups to place."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Blend groups are not supported for AC2 maps")
+    backends.require_cap(path, "blend", "Blend groups")
     import blendview
     return blendview.blend_data(path)
 
@@ -418,8 +374,7 @@ def cmd_blend(a):
 def cmd_mapsettings(a):
     """The Map panel: the map's lighting controls, presets and curves, its kill height and view distance."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Map settings are not supported for AC2 maps")
+    backends.require_cap(path, "map_settings", "Map settings")
     import mapsettings
     return mapsettings.read(path)
 
@@ -427,8 +382,7 @@ def cmd_mapsettings(a):
 def cmd_mapsettings_preview(a):
     """The curves as the panel's settings would leave them, and what they'd warn about."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Map settings are not supported for AC2 maps")
+    backends.require_cap(path, "map_settings", "Map settings")
     import mapsettings
     res = mapsettings.preview(path, a.get("settings") or {})
     res["errors"], res["warnings"] = mapsettings.check(path, a.get("settings") or {})
@@ -438,7 +392,7 @@ def cmd_mapsettings_preview(a):
 def cmd_boundaries(a):
     """Every out-of-bounds area and gameplay zone of a map, with its corners and modes."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
+    if not backends.for_archive(path).can("spawns"):
         return dict(areas=[])
     import spawnview
     return dict(areas=spawnview.boundary_data(path))
@@ -447,7 +401,7 @@ def cmd_boundaries(a):
 def cmd_gameplay(a):
     """The map's gameplay objects (each with its members / companions) and the stock ones to place."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
+    if not backends.for_archive(path).can("gameplay"):
         return dict(objects=[], templates=[])
     import gameplayview
     return gameplayview.data(path)
@@ -457,7 +411,7 @@ def cmd_map_check(a):
     """The spawn and boundary edits of a request checked as the build will (spawns.problems, the new boundaries):
     -> {errors, warnings, counts: {mode record: {kind label: n}}}."""
     path = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(path):
+    if not backends.for_archive(path).can("spawns"):
         return dict(errors=[], warnings=[], counts={})
     import spawnview
     from ac3editor import ground, spawns
@@ -480,75 +434,22 @@ def cmd_map_check(a):
 
 def cmd_build(a):
     req = a["request"]
-    if ac2data.is_ac2_archive(os.path.abspath(req["archive"])):
-        res = ac2_scenebuild.build(req, log=log)
-        new_mats = res.pop("_new_mats", None)
-        new_shapes = res.pop("_new_shapes", None)
-        ac2_moves = res.pop("_ac2_moves", None)
-        ac2_removes = res.pop("_ac2_removes", None)
-        ac2_copies = res.pop("_ac2_copies", None)
-        ac2_carriers = res.pop("_ac2_carriers", None)
-        for k in ("_carry", "_moved", "_plugs", "_riders", "_dropped"):
-            res.pop(k, None)
-        res["plugs"] = []
-        ok, lines = ac2_scenebuild.verify(
-            res["dest"], res.get("placed") or [], log=log,
-            new_mats=new_mats, new_shapes=new_shapes,
-            moves=ac2_moves, removes=ac2_removes, copies=ac2_copies, carriers=ac2_carriers,
-        )
-        res.update(verified=ok, checks=lines)
-        return res
-    res = plan.build(req, log=log)
-    carry, moved = res.pop("_carry"), res.pop("_moved")
-    plugs = res.pop("_plugs", None)
-    # the plugged holes for the viewport - (x, y) cells of 0.5 m, their height, collision only or not
-    res["plugs"] = [dict(z=round(z, 2), kind=kind, cells=[[round(x, 2), round(y, 2)] for x, y in pts[:6000]])
-                    for pts, z, kind in (plugs or [])]
-    ok, lines, found = plan.verify(req, res["dest"], log=log, carry=carry, moved=moved, placed=res.get("placed"),
-                                   added=res.get("added"), riders=res.pop("_riders", None), plugs=plugs,
-                                   dropped=res.pop("_dropped", None))
-    res.update(verified=ok, checks=lines)
-    if found is not None:
-        # the hole points for the viewport (x, y, z), at most 4000 of each kind
-        res["holes"] = {k: [[round(v, 2) for v in p] for p in found[k][:4000]] for k in ("visible", "collision")}
-    return res
+    return backends.for_archive(req["archive"]).build_and_verify(req, log=log)
 
 
 def cmd_install(a):
     dest = os.path.abspath(a["dest"])
-    if ac2data.is_ac2_archive(dest):
-        return dict(live=ac2install.install(dest, log=log))
-    return dict(live=install.install(a["dest"]))
+    return backends.for_archive(dest).install(dest, log=log)
 
 
 def cmd_restore(a):
     ap = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(ap):
-        src, dest = ac2install.restore(os.path.basename(ap))
-        return dict(original=src, live=dest)
-    src, dest = install.restore(os.path.basename(a["archive"]))
-    return dict(original=src, live=dest)
+    return backends.for_archive(ap).restore(ap, log=log)
 
 
 def cmd_status(a):
     ap = os.path.abspath(a["archive"])
-    if ac2data.is_ac2_archive(ap):
-        return ac2install.status(ap)
-    name = os.path.basename(a["archive"])
-    live = os.path.join(install.LIVE, name)
-    release = install.original_of(name)
-    original = install.is_original(name)
-    if not os.path.exists(release):
-        release = live                 # nothing kept yet: the game's own file is the release's (as maps.known_maps lists it)
-
-    def same(p, q):
-        return os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(q))
-    # the game's file opened while it is still the original (the Maps entry before the first install, or the same
-    # map after put-back) is as good as the kept copy
-    from_release = same(release, a["archive"]) or (same(live, a["archive"]) and original)
-    return dict(live=live, exists=os.path.exists(live), original=original, release=release,
-                game=os.path.dirname(install.LIVE), exe=os.path.join(os.path.dirname(install.LIVE), games.target().exe_name),
-                from_release=from_release)
+    return backends.for_archive(ap).status(ap)
 
 
 COMMANDS = {k[4:]: v for k, v in globals().items() if k.startswith("cmd_")}

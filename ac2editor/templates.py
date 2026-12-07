@@ -116,10 +116,10 @@ def raw_objects(data, first):
         pos += sz
 
 
-def shared_ac2_ids(log=lambda *_a: None):
-    """Set of 32-bit object IDs used in AC2's shared archives (DataPC.forge), cached under <WORK>/cache/."""
+def shared_ids(game="AC2", log=lambda *_a: None):
+    """Set of 32-bit object IDs used in a game's shared DataPC.forge, cached under <WORK>/cache/."""
     try:
-        prof = games.profile("AC2", "SP")
+        prof = games.profile(game, "SP")
         inst = prof.install()
     except Exception:  # noqa: BLE001
         return set()
@@ -129,7 +129,8 @@ def shared_ac2_ids(log=lambda *_a: None):
     if not os.path.exists(dp):
         return set()
     st = os.stat(dp)
-    cpath = os.path.join(WORK, "cache", f"ac2_shared_ids_{st.st_size}_{int(st.st_mtime)}.pkl")
+    tag = game.lower()
+    cpath = os.path.join(WORK, "cache", f"{tag}_shared_ids_{st.st_size}_{int(st.st_mtime)}.pkl")
     if os.path.exists(cpath):
         try:
             with open(cpath, "rb") as f:
@@ -137,7 +138,7 @@ def shared_ac2_ids(log=lambda *_a: None):
         except Exception:  # noqa: BLE001
             pass
 
-    log("ac2: indexing shared DataPC.forge object IDs (once)...")
+    log(f"{tag}: indexing shared DataPC.forge object IDs (once)...")
     ids = set()
     with Forge(dp) as f:
         for r in f.records:
@@ -157,6 +158,11 @@ def shared_ac2_ids(log=lambda *_a: None):
         pickle.dump(ids, f)
     os.replace(part, cpath)
     return ids
+
+
+def shared_ac2_ids(log=lambda *_a: None):
+    """Backwards-compatible alias for AC2 shared DataPC.forge IDs."""
+    return shared_ids("AC2", log=log)
 
 
 def _mesh_template_ok(mblob, f0):
@@ -272,14 +278,24 @@ def _entity_has_clean_visual_and_bv(te, body0, cell_objs):
     scale = struct.unpack_from("<f", te, bv - 8)[0]
     if abs(scale - 1.0) > 1e-4:
         return None
+    # Reject mission/sequence/interior-gated entities (DataLayerFilter with n_layers != 0 would hide placed objects in free-roam!)
+    dl = te.find(ac2data.B_DATA_LAYER, body0)
+    if dl >= 0 and dl + 8 <= len(te) and struct.unpack_from("<I", te, dl + 4)[0] != 0:
+        return None
     return mesh_id, bv
 
 
-def _entity_has_clean_physics(te, body0, bv, cell_objs):
+def _entity_has_clean_physics(te, body0, bv, cell_objs, layout="ac2"):
     """Verify an Entity has clean InertComponent + RigidBody -> MeshShape + GuidanceSystem + EdgeFilter + Partitioner."""
     ic = te.find(ac2data.B_INERT, body0)
-    if ic < 0 or bv - ic != 176 or te[ic + 131] != 0x05:
+    if ic < 0 or bv <= ic:
         return None
+    if layout == "acb_sp":
+        if (bv - ic) not in (187, 191) or te[ic + 145] not in (0x03, 0x05):
+            return None
+    else:
+        if bv - ic != 176 or te[ic + 131] != 0x05:
+            return None
     rb = te.find(ac2data.B_RIGID_BODY, ic, bv)
     if rb < 0 or rb + 26 > len(te) or te[rb + 20] != 1:
         return None
@@ -344,8 +360,8 @@ def _infer_grid(cell_bounds, entity_samples=()):
     return (-128.0, -96.0, 32.0, 8)
 
 
-def discover_world(img, plain, taken, log=print):
-    """Auto-discover grid parameters and binary templates from an AC2 ArchiveImage + decompressed `plain` map.
+def discover_world(img, plain, taken, log=print, layout="ac2"):
+    """Auto-discover grid parameters and binary templates from an AC2 / ACB SP ArchiveImage + decompressed `plain` map.
 
     `plain`: {rec_index: (links, data, first, tail)}.
     Returns a dict with:
@@ -363,8 +379,10 @@ def discover_world(img, plain, taken, log=print):
     key2rec = {record_key(sf): i for i, sf in enumerate(img.files)}
     rec_of = {record_name(sf): i for i, sf in enumerate(img.files)}
 
+    mat_shift = 1 if layout == "acb_sp" else 0
     cell_bounds = []
     entity_samples = []
+    l0_cell_cands = []  # (cno, ri, is_empty)
     empty_cell_rec = None
     any_l0_cell_rec = None
     tex_fmt = {}  # 3/4/5 -> rec_idx, 'normal' -> rec_idx, 'spec' -> rec_idx
@@ -390,17 +408,14 @@ def discover_world(img, plain, taken, log=print):
                             any_l0_cell_rec = ri
                         if len(objs) == 2 and objs[1][2] == T_AMBIENT_GRID and empty_cell_rec is None:
                             empty_cell_rec = ri
-            elif cno < 1024:
-                if any_l0_cell_rec is None:
-                    any_l0_cell_rec = ri
-                if len(objs) == 1 and empty_cell_rec is None:
-                    empty_cell_rec = ri
+            else:
+                l0_cell_cands.append((cno, ri, len(objs) == 1))
             ent_sampled = 0
             for o in objs:
                 if o[2] == ac2data.T_COL_MAT and o[0] not in col_mats:
                     col_mats[o[0]] = (o[1], bytes(data[o[3]:o[3] + o[4]]))
-                elif o[2] == ac2data.T_ENTITY and ent_sampled < 4 and o[5] + 64 <= o[3] + o[4]:
-                    x, y = struct.unpack_from("<2f", data, o[5] + 48)
+                elif o[2] == ac2data.T_ENTITY and ent_sampled < 4 and o[5] + mat_shift + 64 <= o[3] + o[4]:
+                    x, y = struct.unpack_from("<2f", data, o[5] + mat_shift + 48)
                     if abs(x) < 10000 and abs(y) < 10000:
                         entity_samples.append((cno, x, y))
                         ent_sampled += 1
@@ -412,10 +427,11 @@ def discover_world(img, plain, taken, log=print):
             if len(objs) != 1 or objs[0][2] != ac2data.T_TEXTURE_MAP:
                 continue
             tf = objs[0][5]
-            if tf + 76 > len(data):
+            ctm = data.find(ac2data.B_COMPILED_TEX, tf, tf + 80)
+            if ctm < 0 or ctm + 8 > len(data):
                 continue
             w_, h_, _dp, pf = struct.unpack_from("<4I", data, tf)
-            dlen = struct.unpack_from("<I", data, tf + 72)[0]
+            dlen = struct.unpack_from("<I", data, ctm + 4)[0]
             if rn.endswith("_DiffuseMap"):
                 if pf == 3 and tex_fmt.get(3) is None and dlen >= max(1, w_ // 4) * max(1, h_ // 4) * 8:
                     tex_fmt[3] = ri
@@ -434,6 +450,12 @@ def discover_world(img, plain, taken, log=print):
 
     grid = _infer_grid(cell_bounds, entity_samples)
     max_l0 = grid[3] * grid[3]
+    for cno, ri, is_empty in l0_cell_cands:
+        if cno < max_l0:
+            if any_l0_cell_rec is None:
+                any_l0_cell_rec = ri
+            if is_empty and empty_cell_rec is None:
+                empty_cell_rec = ri
 
     # Pick preferred CollisionMaterial (exact Stone_Clean / Marble first, avoiding NoCam variants).
     pref_cm_id = None
@@ -450,9 +472,10 @@ def discover_world(img, plain, taken, log=print):
     if pref_cm_id is None and col_mats:
         pref_cm_id = next(iter(col_mats))
 
-    # Pass 2: Find clean solid_t, vis_t, opaque_t, alpha_t, blend_t in level-0 cells.
+    # Pass 2: Find clean solid_t, vis_t, mesh_vfmt3_bytes, opaque_t, alpha_t, blend_t in level-0 cells.
     solid_t = None
     vis_t = None
+    mesh_vfmt3_bytes = None
     opaque_t = None
     alpha_t = None
     blend_t = None
@@ -468,13 +491,18 @@ def discover_world(img, plain, taken, log=print):
         by_id = {o[0]: o for o in objs}
         table_ids = set(by_id)
 
-        # Scan Meshes for MaterialType 0 (Opaque), 1 (AlphaTest), and 2 (AlphaBlend) material templates
-        if opaque_t is None or alpha_t is None or blend_t is None:
+        # Scan Meshes for vfmt=3 Mesh template and MaterialType 0 (Opaque), 1 (AlphaTest), and 2 (AlphaBlend) material templates
+        if mesh_vfmt3_bytes is None or opaque_t is None or alpha_t is None or blend_t is None:
             for o in objs:
                 if o[2] != ac2data.T_MESH:
                     continue
                 mb = bytes(data[o[3]:o[3] + o[4]])
-                q = o[5] - o[3]
+                mf0 = o[5] - o[3]
+                if mesh_vfmt3_bytes is None and _mesh_template_ok(mb, mf0) is not None:
+                    mesh_vfmt3_bytes = mb
+                if opaque_t is not None and "_NormalMap" in opaque_t["maps"] and alpha_t is not None and blend_t is not None:
+                    continue
+                q = mf0
                 while True:
                     hit = mb.find(ac2data.B_MESH_INST, q)
                     if hit < 0 or hit + 15 > len(mb):
@@ -508,7 +536,7 @@ def discover_world(img, plain, taken, log=print):
                                     blend_t = dict(cand, cell_links=links)
                     q = hit + 57
 
-        # Scan Entities for solid_t and vis_t (ent_mat_id need not reside in the same cell; opaque_t is discovered independently)
+        # Scan Entities for solid_t and vis_t (decoupled from vfmt=3 Mesh and opaque_t Material so free-roam dl=0 entities qualify)
         if solid_t is None or vis_t is None:
             for o in objs:
                 if o[2] != ac2data.T_ENTITY:
@@ -519,10 +547,14 @@ def discover_world(img, plain, taken, log=print):
                 if vbv is None:
                     continue
                 mesh_id, bv = vbv
-                mo = by_id[mesh_id]
-                mblob = bytes(data[mo[3]:mo[3] + mo[4]])
-                ent_mat_id = _mesh_template_ok(mblob, mo[5] - mo[3])
-                if ent_mat_id is None:
+                mi_pos = te.find(B_MAT_INFO, body0)
+                if mi_pos < 8 or mi_pos + 20 > len(te):
+                    continue
+                el0 = te[mi_pos - 4:mi_pos + 20]
+                if len(el0) < 24 or el0[14:18] != el0[20:24]:
+                    continue
+                ent_mat_id = struct.unpack_from("<I", el0, 14)[0]
+                if ent_mat_id == 0:
                     continue
 
                 has_inert = te.find(ac2data.B_INERT, body0) >= 0
@@ -534,7 +566,7 @@ def discover_world(img, plain, taken, log=print):
                     vis_t = dict(te0=te, body0=body0, old=vold, mesh=mesh_id, mat=ent_mat_id, name=o[1], cell_rec=ri)
 
                 if has_inert and has_rb and has_gs and (solid_t is None or "anim" in solid_t["name"].lower()):
-                    shape_id = _entity_has_clean_physics(te, body0, bv, by_id)
+                    shape_id = _entity_has_clean_physics(te, body0, bv, by_id, layout=layout)
                     if shape_id is None:
                         continue
                     if solid_t is not None and "anim" in o[1].lower():
@@ -543,16 +575,17 @@ def discover_world(img, plain, taken, log=print):
                     sblob = bytes(data[so[3]:so[3] + so[4]])
                     sold = _owned_component_ids(te, body0, o[0], table_ids, taken)
                     solid_t = dict(
-                        te0=te, body0=body0, old=sold, mesh=mesh_id, mesh_bytes=mblob,
+                        te0=te, body0=body0, old=sold, mesh=mesh_id, mesh_bytes=None,
                         shape=shape_id, shape_bytes=sblob, mat=ent_mat_id, name=o[1],
                         cell_rec=ri, cell_links=links,
                     )
 
-        if solid_t and vis_t and opaque_t and "_NormalMap" in opaque_t["maps"] and alpha_t and blend_t:
+        if solid_t and vis_t and mesh_vfmt3_bytes is not None and opaque_t and "_NormalMap" in opaque_t["maps"] and alpha_t and blend_t:
             break
 
-    if solid_t is None:
-        raise RuntimeError("Could not find a suitable solid Entity template (vfmt=3 Mesh + MeshShape + GuidanceSystem) in this AC2 archive")
+    if solid_t is None or mesh_vfmt3_bytes is None:
+        raise RuntimeError("Could not find a suitable free-roam solid Entity or vfmt=3 Mesh template in this archive")
+    solid_t["mesh_bytes"] = mesh_vfmt3_bytes
     if opaque_t is None:
         raise RuntimeError("Could not find a suitable opaque Material template in this AC2 archive")
 
