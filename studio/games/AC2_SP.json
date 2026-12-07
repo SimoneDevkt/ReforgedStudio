@@ -22,6 +22,7 @@
   "open": true, "source": true, "build": true, "install": true,
   "characters": false, "sp_areas": false, "import_target": false,
   "navmesh": false, "blend": false, "gameplay": false, "map_settings": false,
-  "climb": true, "readonly": false
+  "ground": false, "spawns": false, "live": false, "climb": true,
+  "fake_cell_min": 1024, "test_hint": "F10 > {title}"
  }
 }

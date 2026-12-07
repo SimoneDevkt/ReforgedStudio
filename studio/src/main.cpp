@@ -471,10 +471,22 @@ struct App {
     bool tg_restore = true, tg_dry = false, tg_test = false;
     bool tg_chr = false;                              // (the test is a character build: its DataPC goes in and back)
     std::string game_exe;
-    std::string scene_game = "AC3", pending_game = "AC3";
+    struct SceneCaps {
+        std::string game = "AC3", edition = "MP", game_title = "Assassin's Creed III multiplayer";
+        std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
+        bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
+        bool map_settings = true, ground = true, spawns = true, live = true, climb = true;
+        int fake_cell_min = 0;
+    } scene_caps, pending_caps;
     bool scene_readonly = false, pending_readonly = false;
-    bool is_ac2_map() const { return scene != nullptr && !workspace && scene_game == "AC2"; }
-    bool map_readonly() const { return scene != nullptr && !workspace && scene_readonly; }
+    bool map_readonly() const { return scene != nullptr && !workspace && (scene_readonly || !scene_caps.build); }
+    bool map_has_nav() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.navmesh; }
+    bool map_has_blend() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.blend; }
+    bool map_has_ground() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.ground; }
+    bool map_has_settings() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.map_settings; }
+    bool map_has_spawns() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.spawns; }
+    bool map_has_live() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.live; }
+    bool map_has_gameplay() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.gameplay; }
     std::wstring tg_proc = L"AC3MP.exe";
     double tg_t = 0, tg_poll = 0, tg_gone = 0;
     bool tg_restored = false;
@@ -600,7 +612,27 @@ struct App {
         engine.request("open", {{"archive", path}}, [this](bool ok, const json& r, const std::string& e) {
             if (!ok) { load_state = 4; load_error = e; status = "Couldn't open the map: " + e; return; }
             std::string cache = r["cache"], archive = r["archive"], title = r["title"];
-            pending_game = r.value("game", std::string("AC3"));
+            pending_caps = SceneCaps();
+            pending_caps.game = r.value("game", std::string("AC3"));
+            pending_caps.edition = r.value("edition", std::string("MP"));
+            pending_caps.game_title = r.value("game_title", pending_caps.game);
+            pending_caps.game_short = r.value("game_short", pending_caps.game);
+            pending_caps.exe_name = r.value("game_exe_name", std::string("AC3MP.exe"));
+            if (r.contains("capabilities") && r["capabilities"].is_object()) {
+                const json& cp = r["capabilities"];
+                pending_caps.build = cp.value("build", true);
+                pending_caps.install = cp.value("install", true);
+                pending_caps.navmesh = cp.value("navmesh", false);
+                pending_caps.blend = cp.value("blend", false);
+                pending_caps.gameplay = cp.value("gameplay", false);
+                pending_caps.map_settings = cp.value("map_settings", false);
+                pending_caps.ground = cp.value("ground", false);
+                pending_caps.spawns = cp.value("spawns", false);
+                pending_caps.live = cp.value("live", false);
+                pending_caps.climb = cp.value("climb", true);
+                pending_caps.fake_cell_min = cp.value("fake_cell_min", 0);
+                pending_caps.test_hint = cp.value("test_hint", std::string("{title}"));
+            }
             pending_readonly = r.value("readonly", false);
             // the old scene goes first (its GPU resources too), then a thread reads and uploads the new one
             selection.clear();
@@ -634,7 +666,7 @@ struct App {
         if (load_state != 3) return;
         if (loader.joinable()) loader.join();
         scene = std::move(loaded);
-        scene_game = pending_game;
+        scene_caps = pending_caps;
         scene_readonly = pending_readonly;
         edits.reset(scene.get());
         sel_region = -1;
@@ -643,25 +675,25 @@ struct App {
         draft.clear();
         navv = NavView();
         sel_route = -1;
-        if (!is_ac2_map() && !scene_readonly && (show_nav || show_waypoints || show_routes)) load_nav();
+        if (map_has_nav() && (show_nav || show_waypoints || show_routes)) load_nav();
         blendv = BlendView();
         climbv = ClimbView();
         gen_climb.clear();
         gen_climb_want = json();
-        if (show_climb) load_climb();
-        if (!is_ac2_map() && !scene_readonly && show_blend) load_blend();
+        if (show_climb && scene_caps.climb) load_climb();
+        if (map_has_blend() && show_blend) load_blend();
         msv = MsView();
         msg = MsGame();
         ms_area = ms_corner = gp_sel = -1;
         record_hidden.assign(scene->records.size(), 0);
-        if (is_ac2_map()) {
-            // AC2 32x32 open-world archives store far low-LOD FakeCell stand-in tiles in high quadtree cells
-            // (Cell01024..Cell01364); hide them by default to avoid z-fighting with detailed 32m cells (toggleable in Outliner).
+        if (scene_caps.fake_cell_min > 0) {
+            // Open-world archives store far low-LOD FakeCell stand-in tiles in high quadtree cells
+            // (e.g. Cell01024..Cell01364); hide them by default to avoid z-fighting with detailed cells (toggleable in Outliner).
             for (size_t i = 0; i < scene->records.size(); i++) {
                 const std::string& rn = scene->records[i].name;
                 if (rn.size() > 14 && rn.rfind("Cell", 0) == 0 && rn.compare(rn.size() - 10, 10, "_DataBlock") == 0) {
                     int cn = std::atoi(rn.c_str() + 4);
-                    if (cn >= 1024) record_hidden[i] = 1;
+                    if (cn >= scene_caps.fake_cell_min) record_hidden[i] = 1;
                 }
             }
         }
@@ -853,7 +885,7 @@ struct App {
         return scene && k >= 0 && k < (int)edits.cur.regions.size() && !edits.cur.regions[k].removed;
     }
     void load_nav() {
-        if (!scene || is_ac2_map() || map_readonly() || navv.loaded || navv.loading) return;
+        if (!map_has_nav() || navv.loaded || navv.loading) return;
         navv.loading = true;
         std::string archive = scene->archive;
         engine.request("nav", {{"archive", archive}}, [this, archive](bool ok, const json& r, const std::string& e) {
@@ -1313,7 +1345,7 @@ struct App {
 
     // ---- blend groups
     void load_blend() {
-        if (!scene || workspace || is_ac2_map() || map_readonly() || blendv.loaded || blendv.loading) return;
+        if (!map_has_blend() || blendv.loaded || blendv.loading) return;
         blendv.loading = true;
         std::string archive = scene->archive;
         auto read = [](const json& r) {
@@ -3071,8 +3103,8 @@ struct App {
     // been gone 20 s (its Uplay check exits and is relaunched twice at every start), the original goes back
     void test_in_game() {
         if (!scene || workspace) { status = "Open a map first"; return; }
-        std::wstring proc = is_ac2_map() ? L"AssassinsCreedIIGame.exe" : L"AC3MP.exe";
-        std::string gname = is_ac2_map() ? "AC2" : "AC3";
+        std::wstring proc = widen(scene_caps.exe_name.empty() ? "AC3MP.exe" : scene_caps.exe_name);
+        std::string gname = scene_caps.game_short.empty() ? scene_caps.game : scene_caps.game_short;
         if (tg_state) { status = "Already testing - quit " + gname + " (the original comes back) or Build > Stop testing"; return; }
         if (!tg_dry && process_running(proc)) {
             status = gname + " is running - close it first (a map can't be swapped under a running game)";
@@ -3094,7 +3126,8 @@ struct App {
         if (tg_dry) { tg_launch(); return; }
         if (!from_release) {
             tg_state = 0;
-            status = "Test in game: this map isn't the release's (AC3's original) - use Build > Install to put it in on purpose";
+            std::string gname = scene_caps.game_short.empty() ? scene_caps.game : scene_caps.game_short;
+            status = "Test in game: this map isn't the active original (" + gname + ") - use Build > Install to put it in on purpose";
             return;
         }
         engine.request("install", {{"dest", last_dest}}, [this](bool ok, const json& r, const std::string& e) {
@@ -3120,10 +3153,15 @@ struct App {
         }
         std::wstring exe = widen(game_exe), dir = exe.substr(0, exe.find_last_of(L"\\/"));
         HINSTANCE h = ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL);
-        std::string gname = is_ac2_map() ? "AC2" : "AC3";
-        std::string where = tg_chr ? "the customisation menu > " + persona_name(chr.loaded_id)
-                            : is_ac2_map() ? "F10 > " + (scene ? scene->title : std::string())
-                            : "Training > " + (scene ? scene->title : std::string());
+        std::string gname = scene_caps.game_short.empty() ? scene_caps.game : scene_caps.game_short;
+        std::string where;
+        if (tg_chr) {
+            where = "the customisation menu > " + persona_name(chr.loaded_id);
+        } else {
+            where = scene_caps.test_hint;
+            size_t ph = where.find("{title}");
+            if (ph != std::string::npos) where.replace(ph, 7, scene ? scene->title : std::string());
+        }
         status = (INT_PTR)h > 32 ? "Test in game: " + gname + " is starting - in the game: " + where +
                                        (tg_restore ? (tg_chr ? ". The original DataPC comes back when you quit." : ". The original comes back when you quit " + gname + ".") : ".")
                                  : "Test in game: " + gname + " didn't start (" + std::to_string((INT_PTR)h) + ") - start it yourself";
@@ -4340,8 +4378,13 @@ struct App {
         bool open = false, ingesting = false;
         char game[512] = "", sp[512] = "", work[512] = "", blender[512] = "";
         std::string error, ingest_msg;
-        // the other games' installs (read only: map imports), from their profiles (studio\games\<GAME>_MP.json)
-        struct Source { std::string game, title, exe, subdir; std::vector<std::string> guesses; char dir[512] = ""; };
+        // every game profile in studio\games\*.json (AC1, AC2, ACB, ACR, AC3, AC4, ...)
+        struct Source {
+            std::string game, edition, title, short_name, exe, subdir;
+            std::vector<std::string> markers, guesses;
+            bool can_open = false, can_build = false, can_sp_areas = false, can_import_source = false;
+            char dir[512] = "";
+        };
         std::vector<Source> sources;
         std::string target_title = "Assassin's Creed III multiplayer";
     } setup;
@@ -4591,7 +4634,7 @@ void App::ui() {
 
 void App::ui_menu() {
     if (!ImGui::BeginMainMenuBar()) return;
-    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.2f, 1), "AC3");
+    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.2f, 1), "REFORGED");
     ImGui::SameLine(0, 4);
     ImGui::TextUnformatted("STUDIO");
     ImGui::SameLine();
@@ -4671,12 +4714,11 @@ void App::ui_menu() {
         if (ImGui::MenuItem("Add a wall", nullptr, false, scene != nullptr)) add_primitive("wall");
         if (ImGui::MenuItem("Add a box", nullptr, false, scene != nullptr)) add_primitive("box");
         if (ImGui::MenuItem("Add a floor slab", nullptr, false, scene != nullptr)) add_primitive("slab");
-        bool mp_tools = scene && !workspace && !is_ac2_map() && !map_readonly();
-        if (ImGui::MenuItem("Raise / lower ground...", nullptr, false, mp_tools)) start_region();
-        if (ImGui::MenuItem("Remake the navmesh in an area...", nullptr, false, mp_tools)) start_region(AREA_NAV_REMAKE);
-        if (ImGui::MenuItem("Keep crowds out of an area...", nullptr, false, mp_tools)) start_region(AREA_NAV_BLOCK);
-        if (ImGui::MenuItem("Clear the map (start from bare)...", nullptr, false, mp_tools)) bare_ask = true;
-        if (ImGui::MenuItem("Clear an area...", nullptr, false, mp_tools)) { load_gameplay(); start_region(AREA_CLEAR); }
+        if (ImGui::MenuItem("Raise / lower ground...", nullptr, false, map_has_ground())) start_region();
+        if (ImGui::MenuItem("Remake the navmesh in an area...", nullptr, false, map_has_nav())) start_region(AREA_NAV_REMAKE);
+        if (ImGui::MenuItem("Keep crowds out of an area...", nullptr, false, map_has_nav())) start_region(AREA_NAV_BLOCK);
+        if (ImGui::MenuItem("Clear the map (start from bare)...", nullptr, false, map_has_ground())) bare_ask = true;
+        if (ImGui::MenuItem("Clear an area...", nullptr, false, map_has_gameplay())) { load_gameplay(); start_region(AREA_CLEAR); }
         if (ImGui::MenuItem("Save selection as an asset...", nullptr, false, sel)) { ask_name_for = 0; ask_name = true; name_buf[0] = 0; }
         if (ImGui::MenuItem("Make asset from building...", nullptr, false, sel && !workspace)) { ask_name_for = 2; ask_name = true; name_buf[0] = 0; }
         ImGui::Separator();
@@ -4708,24 +4750,25 @@ void App::ui_menu() {
         if (ImGui::MenuItem("Build test map", "Ctrl+B", false, can_build && !engine.busy())) build();
         if (ImGui::MenuItem("Install into the game", nullptr, false, can_build && !last_dest.empty() && !engine.busy())) install_build();
         if (ImGui::MenuItem("Restore the original", nullptr, false, can_build && !engine.busy())) restore_original();
-        ImGui::Separator();
-        ImGui::MenuItem("Buildings carry their ground", nullptr, &carry_ground);
+        if (map_has_ground()) {
+            ImGui::Separator();
+            ImGui::MenuItem("Buildings carry their ground", nullptr, &carry_ground);
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Help")) {
         if (ImGui::MenuItem("Keyboard shortcuts", "F1")) show_help = true;
         ImGui::Separator();
         ImGui::Text("Engine: %s", python.c_str());
-        ImGui::Text("ac3-editor: %s", repo.c_str());
+        ImGui::Text("Studio: %s", repo.c_str());
         ImGui::TextDisabled("Settings: %s", settings_path().c_str());
         ImGui::EndMenu();
     }
     if (scene) {
         ImGui::Separator();
-        if (is_ac2_map())
-            ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1), "%s  (AC2)%s", scene->title.c_str(), edits.dirty() ? "  (changed)" : "");
-        else
-            ImGui::TextDisabled("%s%s", scene->title.c_str(), edits.dirty() ? "  (changed)" : "");
+        ImVec4 col = scene_caps.game == "AC3" ? ImVec4(0.8f, 0.8f, 0.82f, 1) : ImVec4(0.55f, 0.85f, 1.0f, 1);
+        ImGui::TextColored(col, "%s  (%s)%s", scene->title.c_str(), scene_caps.game_short.c_str(),
+                           edits.dirty() ? "  (changed)" : "");
     }
     ImGui::EndMainMenuBar();
 }
@@ -5346,15 +5389,18 @@ void App::ui_project() {
         if (ImGui::BeginTabItem("Build", nullptr, focus_build ? ImGuiTabItemFlags_SetSelected : 0)) {
             focus_build = false;
             if (map_readonly()) {
-                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1), "Assassin's Creed II - read-only viewport mode");
-                ImGui::TextWrapped("Build and Install for AC2 maps are not enabled yet. You can inspect geometry, "
-                                   "textures, collision wireframes (C), climbing edges and Walk mode (V).");
+                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1), "%s - read-only viewport mode", scene_caps.game_title.c_str());
+                ImGui::TextWrapped("Build and Install are not enabled for %s maps yet. You can inspect geometry, "
+                                   "textures, collision wireframes (C), climbing edges and Walk mode (V).",
+                                   scene_caps.game_short.c_str());
                 ImGui::EndTabItem();
             } else {
             ImGui::BeginDisabled(engine.busy());
             if (ImGui::Button("Build test map  (Ctrl+B)")) build();
-            ImGui::SameLine();
-            ImGui::Checkbox("Buildings carry their ground", &carry_ground);
+            if (map_has_ground()) {
+                ImGui::SameLine();
+                ImGui::Checkbox("Buildings carry their ground", &carry_ground);
+            }
             ImGui::EndDisabled();
             if (!holes_vis.empty() || !holes_col.empty() || !plug_tris.empty()) {
                 ImGui::SameLine();
@@ -5366,7 +5412,7 @@ void App::ui_project() {
                                       "ground's material; light blue: in the collision only (the ground still shows); yellow: drawn only\n"
                                       "(you saw through, but the ground's collision ran on under it).");
             }
-            ImGui::TextDisabled("Builds from the map's original archive into ac3-editor\\out\\edits\\ - the game isn't touched.");
+            ImGui::TextDisabled("Builds from the map's original archive into your workspace's edits\\ folder - the game isn't touched.");
             if (last_build.contains("error")) {
                 ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "Failed: %s", last_build["error"].get<std::string>().c_str());
             } else if (!last_build.is_null()) {
@@ -5381,8 +5427,9 @@ void App::ui_project() {
             ImGui::SeparatorText("The game");
             ImGui::TextUnformatted(live_state.c_str());
             if (!from_release)
-                ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "This map isn't the release's file (an untouched AC3 original?) -\n"
-                                                             "installing a build of it drops the release's changes to it.");
+                ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "This map isn't the active original (%s) -\n"
+                                                             "open the original copy or use Restore first, or Install on purpose.",
+                                                             scene_caps.game_short.c_str());
             ImGui::BeginDisabled(last_dest.empty() || engine.busy());
             if (ImGui::Button("Install into the game")) install_build();
             ImGui::EndDisabled();
@@ -5797,13 +5844,13 @@ void App::ui_help() {
     table("Walk (V)", {{"W A S D", "move (Shift runs, Ctrl walks)"}, {"Space", "jump, or climb a ledge in reach (again: onto it)"},
                        {"Right mouse", "look"}, {"R", "back to where you started"}, {"V / Esc", "leave"}});
     table("Project and build", {{"Ctrl+S / Ctrl+O", "save / open a project"}, {"Ctrl+B", "build a test map"},
-                                {"F5", "test in game: build, install, start AC3; the original back when you quit"},
+                                {"F5", "test in game: build, install, start the game; the original back when you quit"},
                                 {"F1", "this sheet"}});
     table("Characters (the menu bar's Characters)", {{"Click a part", "pick it: the Inspector edits it (Parts lists them too)"},
                                 {"Left drag / wheel", "turn / zoom"}, {"Esc", "the whole look"}, {"F", "frame the character"},
                                 {"Space", "play / pause the clip"}, {"Ctrl+Z / Ctrl+Y", "undo / redo (every change is in Changes)"},
                                 {"Ctrl+B", "build the changes into a test DataPC"},
-                                {"F5", "test in game: build, install, start AC3; the original DataPC back when you quit"}});
+                                {"F5", "test in game: build, install, start the game; the original DataPC back when you quit"}});
     ImGui::End();
 }
 
@@ -5994,17 +6041,21 @@ void App::ui_viewport() {
         if (ImGui::MenuItem("Make an asset from the building...", nullptr, false, sel && !workspace)) { ask_name_for = 2; ask_name = true; name_buf[0] = 0; }
         ImGui::EndPopup();
     }
-    if (scene && !workspace && !is_ac2_map() && !map_readonly()) {
+    if (map_has_ground() || map_has_nav()) {
         const char* gl = sculpting ? "Ground (sculpting)" : drawing_region ? "Ground (drawing)" : "Ground";
         if (tool(gl, sculpting || drawing_region, "The ground: sculpt hills and hollows, raise / lower an area; the crowds'\n"
                                                   "navmesh: remake it in an area, keep crowds out of an area")) ImGui::OpenPopup("groundmenu");
         if (ImGui::BeginPopup("groundmenu")) {
-            if (ImGui::MenuItem("Sculpt (a soft brush: click raises, Shift+click lowers)", nullptr, sculpting)) start_sculpt();
-            if (ImGui::MenuItem("Raise / lower an area (its corners, Enter)...", nullptr, drawing_region && draw_kind == AREA_GROUND))
-                { if (drawing_region) finish_region(); else start_region(); }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Remake the navmesh in an area...")) start_region(AREA_NAV_REMAKE);
-            if (ImGui::MenuItem("Keep crowds out of an area...")) start_region(AREA_NAV_BLOCK);
+            if (map_has_ground()) {
+                if (ImGui::MenuItem("Sculpt (a soft brush: click raises, Shift+click lowers)", nullptr, sculpting)) start_sculpt();
+                if (ImGui::MenuItem("Raise / lower an area (its corners, Enter)...", nullptr, drawing_region && draw_kind == AREA_GROUND))
+                    { if (drawing_region) finish_region(); else start_region(); }
+            }
+            if (map_has_ground() && map_has_nav()) ImGui::Separator();
+            if (map_has_nav()) {
+                if (ImGui::MenuItem("Remake the navmesh in an area...")) start_region(AREA_NAV_REMAKE);
+                if (ImGui::MenuItem("Keep crowds out of an area...")) start_region(AREA_NAV_BLOCK);
+            }
             if (drawing_region) {
                 ImGui::Separator();
                 if (ImGui::MenuItem("Finish the area", "Enter")) finish_region();
@@ -6017,9 +6068,11 @@ void App::ui_viewport() {
     if (tool("Show", shown, "What the viewport draws: collision, climbing, blend groups' slots, the navmesh, markers...")) ImGui::OpenPopup("showmenu");
     if (ImGui::BeginPopup("showmenu")) {
         ImGui::MenuItem("Collision (wireframe)", "C", &show_collision);
-        if (ImGui::MenuItem("Climbing (edges; the selection green / red)", nullptr, &show_climb) && show_climb) load_climb();
-        if (scene && !workspace && !is_ac2_map() && !map_readonly()) {
+        if (scene_caps.climb && ImGui::MenuItem("Climbing (edges; the selection green / red)", nullptr, &show_climb) && show_climb) load_climb();
+        if (map_has_blend()) {
             if (ImGui::MenuItem("Blend groups' NPC slots", nullptr, &show_blend) && show_blend) load_blend();
+        }
+        if (map_has_nav()) {
             if (ImGui::MenuItem("The crowds' navmesh", nullptr, &show_nav) && show_nav) load_nav();
             if (ImGui::MenuItem("Navmesh waypoints and links", nullptr, &show_waypoints) && show_waypoints) load_nav();
             if (ImGui::MenuItem("Crowd routes (click one to edit it)", nullptr, &show_routes) && show_routes) load_nav();
@@ -6042,14 +6095,14 @@ void App::ui_viewport() {
         }
         if (!map_readonly()) {
         // Test in game
-        const char* gnm = is_ac2_map() ? "AC2" : "AC3";
+        const char* gnm = scene_caps.game_short.c_str();
         std::string tl_s = tg_state == 1 ? "Testing: building..." : tg_state == 2 ? "Testing: installing..."
                          : tg_state == 3 ? std::string("Testing: starting ") + gnm + "..."
                          : tg_state == 4 ? std::string("Testing (") + gnm + " running)" : "Test in game";
         std::string tip_s = std::string("Build (if anything changed), install into the game, start ") + gnm +
                             " (F5); when you quit it the\noriginal map goes back (Build menu: on / off)";
         if (tool(tl_s.c_str(), tg_state != 0, tip_s.c_str())) { if (!tg_state) test_in_game(); }
-        if (!is_ac2_map()) {
+        if (map_has_live()) {
         // the live match view
         bool fresh = live_fresh();
         if (tool(!live.running() ? "Live" : fresh ? "Live (on)" : "Live (waiting)", live.running(),
@@ -6105,7 +6158,7 @@ void App::ui_viewport() {
         }
         }
     }
-    if (scene && !is_ac2_map() && !map_readonly()) {
+    if (map_has_spawns()) {
         ImGui::SetNextItemWidth(220);
         const char* cur = mode_record >= 0 ? scene->records[mode_record].label.c_str() : "No game mode";
         if (ImGui::BeginCombo("##mode", cur)) {
@@ -6916,6 +6969,8 @@ void App::test_tick() {
         return;
     case 3001:
         strncpy_s(setup.game, test_archive.c_str(), sizeof setup.game - 1);
+        for (auto& s : setup.sources)
+            if (s.game == "AC3") strncpy_s(s.dir, test_archive.c_str(), sizeof s.dir - 1);
         strncpy_s(setup.work, (test_dir + "\\work").c_str(), sizeof setup.work - 1);
         setup_save();
         if (setup.open) { tlog("FAIL: the setup didn't save: " + setup.error); test_exit = 1; test_step = 99; return; }

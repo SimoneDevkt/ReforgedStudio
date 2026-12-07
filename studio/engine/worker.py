@@ -87,9 +87,16 @@ def cmd_maps(_a):
 def cmd_open(a):
     path = os.path.abspath(a["archive"])
     if ac2data.is_ac2_archive(path):
+        prof = games.profile("AC2", "SP")
         md = ac2data.load(path, log=log)
         cache = scene_cache.write(path, md, log=log, is_ac2=True)
-        return dict(archive=path, title=maps.title(path), cache=cache, skipped=md.skipped, game="AC2", readonly=False)
+        return dict(
+            archive=path, title=maps.title(path), cache=cache, skipped=md.skipped,
+            game=prof.game, edition=prof.edition, game_title=prof.title,
+            game_short=prof.short, game_exe_name=prof.exe_name,
+            capabilities=prof.data.get("capabilities") or {},
+            readonly=not prof.can("build"),
+        )
     # the game's own file with a test build installed over it (e.g. a project naming the game folder's map): the kept
     # original is opened instead - edits and builds start from the original, never from an installed build
     name = os.path.basename(path)
@@ -98,10 +105,16 @@ def cmd_open(a):
         if os.path.exists(kept) and not install.is_original(name):
             log(f"{name}: the game has a test build installed - opening the kept original ({kept})")
             path = os.path.abspath(kept)
+    prof = games.target()
     md = mapdata.load(path, log=log)
     cache = scene_cache.write(path, md, log=log)
-    return dict(archive=path, title=maps.title(path), cache=cache, skipped=md.skipped,
-                game=games.target().game, readonly=False)
+    return dict(
+        archive=path, title=maps.title(path), cache=cache, skipped=md.skipped,
+        game=prof.game, edition=prof.edition, game_title=prof.title,
+        game_short=prof.short, game_exe_name=prof.exe_name,
+        capabilities=prof.data.get("capabilities") or {},
+        readonly=not prof.can("build"),
+    )
 
 
 _indexer = None
@@ -371,7 +384,7 @@ def cmd_nav(a):
     """The crowds' navmesh of a map for the viewport: edges by kind, waypoints and links, crowd routes."""
     path = os.path.abspath(a["archive"])
     if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Navmesh is not supported for AC2 maps yet (read-only viewport mode)")
+        raise RuntimeError("Navmesh is not supported for AC2 maps")
     import navview
     return navview.nav_data(path)
 
@@ -397,7 +410,7 @@ def cmd_blend(a):
     """The map's blend groups (their NPC slots) and the stock maps' blend groups to place."""
     path = os.path.abspath(a["archive"])
     if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Blend groups are not supported for AC2 maps yet (read-only viewport mode)")
+        raise RuntimeError("Blend groups are not supported for AC2 maps")
     import blendview
     return blendview.blend_data(path)
 
@@ -406,7 +419,7 @@ def cmd_mapsettings(a):
     """The Map panel: the map's lighting controls, presets and curves, its kill height and view distance."""
     path = os.path.abspath(a["archive"])
     if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Map settings are not supported for AC2 maps yet (read-only viewport mode)")
+        raise RuntimeError("Map settings are not supported for AC2 maps")
     import mapsettings
     return mapsettings.read(path)
 
@@ -415,7 +428,7 @@ def cmd_mapsettings_preview(a):
     """The curves as the panel's settings would leave them, and what they'd warn about."""
     path = os.path.abspath(a["archive"])
     if ac2data.is_ac2_archive(path):
-        raise RuntimeError("Map settings are not supported for AC2 maps yet (read-only viewport mode)")
+        raise RuntimeError("Map settings are not supported for AC2 maps")
     import mapsettings
     res = mapsettings.preview(path, a.get("settings") or {})
     res["errors"], res["warnings"] = mapsettings.check(path, a.get("settings") or {})

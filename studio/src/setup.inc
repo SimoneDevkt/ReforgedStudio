@@ -1,6 +1,7 @@
 // The first-run setup (a release tree - forgelib\ beside studio\ - with no config yet; File > Settings... any time):
-// where the game is, where the Studio keeps its work, Blender. Writes the config the engine's paths read
-// (REFORGED_STUDIO_CONFIG or AC3STUDIO_CONFIG, else %APPDATA%\Reforged Studio\config.json), then starts the engine and reads the game once (ingest).
+// where your Assassin's Creed installs are, where the Studio keeps its work, Blender. Writes the config the engine's
+// paths read (REFORGED_STUDIO_CONFIG or AC3STUDIO_CONFIG, else %APPDATA%\Reforged Studio\config.json), then restarts
+// the engine and refreshes the game list (ingest).
 #include <shobjidl.h>
 
 static std::string config_file() {
@@ -68,74 +69,127 @@ static std::string expand_pf(std::string p) {
     return p;
 }
 
+static int setup_game_order(const std::string& g) {
+    static const char* ord[] = {"AC1", "AC2", "ACB", "ACR", "AC3", "AC4"};
+    for (int i = 0; i < (int)std::size(ord); i++)
+        if (g == ord[i]) return i;
+    return 99;
+}
+
 void App::setup_profiles() {
     if (!setup.sources.empty()) return;
     std::string dir = repo + "\\studio\\games\\";
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(widen(dir + "*_MP.json").c_str(), &fd);
+    HANDLE h = FindFirstFileW(widen(dir + "*.json").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     std::vector<std::string> files;
     do files.push_back(narrow(fd.cFileName)); while (FindNextFileW(h, &fd));
     FindClose(h);
     std::sort(files.begin(), files.end());
-    for (const char* g : {"ACR", "ACB", "AC4"})               // (the chain's order)
-        for (auto& f : files) {
-            if (f != std::string(g) + "_MP.json") continue;
-            std::ifstream in(widen(dir + f));
-            json p;
-            try { p = json::parse(in); } catch (...) { continue; }
-            SetupUI::Source s;
-            s.game = p.value("game", std::string(g));
-            s.title = p.value("title", s.game);
-            auto inst = p.value("install", json::object());
-            s.exe = inst.value("exe", std::string());
-            s.subdir = inst.value("mp_subdir", std::string("multi"));
-            for (auto& x : inst.value("guesses", json::array())) s.guesses.push_back(expand_pf(x.get<std::string>()));
-            setup.sources.push_back(s);
-        }
+    for (auto& f : files) {
+        std::ifstream in(widen(dir + f));
+        json p;
+        try { p = json::parse(in); } catch (...) { continue; }
+        if (!p.is_object() || !p.contains("game") || !p.contains("install")) continue;
+        SetupUI::Source s;
+        s.game = p.value("game", std::string());
+        s.edition = p.value("edition", std::string("MP"));
+        s.title = p.value("title", s.game);
+        s.short_name = p.value("short", s.game);
+        auto inst = p.value("install", json::object());
+        s.exe = inst.value("exe", std::string());
+        s.subdir = inst.value("mp_subdir", std::string("multi"));
+        for (auto& x : inst.value("markers", json::array()))
+            if (x.is_string()) s.markers.push_back(x.get<std::string>());
+        if (s.markers.empty()) s.markers.push_back("DataPC.forge");
+        for (auto& x : inst.value("guesses", json::array()))
+            if (x.is_string()) s.guesses.push_back(expand_pf(x.get<std::string>()));
+        auto caps = p.value("capabilities", json::object());
+        s.can_open = caps.value("open", false);
+        s.can_build = caps.value("build", false);
+        s.can_sp_areas = caps.value("sp_areas", false);
+        s.can_import_source = caps.value("import_source", false);
+        setup.sources.push_back(std::move(s));
+    }
+    std::sort(setup.sources.begin(), setup.sources.end(), [](const SetupUI::Source& a, const SetupUI::Source& b) {
+        int oa = setup_game_order(a.game), ob = setup_game_order(b.game);
+        if (oa != ob) return oa < ob;
+        if (a.game != b.game) return a.game < b.game;
+        return a.edition < b.edition;
+    });
 }
 
-// a folder the user picked (the game folder or its multiplayer folder) -> the multiplayer folder, "" when neither is
+// a folder the user picked (the game folder or its multiplayer subfolder) -> the archives folder, "" when invalid
 std::string App::setup_mp_dir(const SetupUI::Source& s, const std::string& folder) const {
     std::string f = folder;
     while (!f.empty() && (f.back() == '\\' || f.back() == '/')) f.pop_back();
     if (f.empty()) return "";
-    // (the multiplayer subfolder first: the game folder holds singleplayer archives under the same names)
-    if (file_exists(f + "\\" + s.subdir + "\\DataPC.forge")) return f + "\\" + s.subdir;
-    size_t cut = f.find_last_of("\\/");
-    if (file_exists(f + "\\DataPC.forge") && cut != std::string::npos && file_exists(f.substr(0, cut) + "\\" + s.exe)) return f;
+    auto has_markers = [&](const std::string& dir) {
+        for (auto& m : s.markers)
+            if (!file_exists(dir + "\\" + m)) return false;
+        return true;
+    };
+    if (s.subdir.empty()) {
+        // Singleplayer game (archives live directly in the game folder alongside its exe)
+        return has_markers(f) ? f : "";
+    }
+    // Multiplayer game: check the multiplayer subfolder first (game root may also hold SP archives)
+    std::string sub = f + "\\" + s.subdir;
+    if (has_markers(sub)) return sub;
+    if (has_markers(f)) {
+        if (s.exe.empty() || s.game == "AC3") return f;
+        size_t cut = f.find_last_of("\\/");
+        if (file_exists(f + "\\" + s.exe) || (cut != std::string::npos && file_exists(f.substr(0, cut) + "\\" + s.exe)))
+            return f;
+    }
     return "";
 }
 
 bool App::setup_needed() const {
     if (!is_release_tree()) return false;                 // (a development checkout, without forgelib\, needs no setup)
     json c = read_config();
-    return !c.is_object() || !file_exists(config_ac3(c, "mp_dir", "game_dir") + "\\DataPC.forge");
+    if (!c.is_object()) return true;
+    std::string ac3_mp = config_ac3(c, "mp_dir", "game_dir");
+    if (!ac3_mp.empty() && file_exists(ac3_mp + "\\DataPC.forge")) return false;
+    if (c.contains("installs") && c["installs"].is_object()) {
+        for (auto& [g, v] : c["installs"].items()) {
+            if (!v.is_object() || v.value("disabled", false)) continue;
+            std::string mp = v.value("mp_dir", std::string());
+            if (mp.empty()) mp = v.value("root", std::string());
+            if (!mp.empty() && file_exists(mp + "\\DataPC.forge")) return false;
+        }
+    }
+    return true;
 }
 
 void App::setup_open() {
     json c = read_config();
     auto put = [](char* buf, size_t n, const std::string& v) { strncpy_s(buf, n, v.c_str(), n - 1); };
     setup_profiles();
-    for (auto& s : setup.sources) {                       // the configured install, else the first usual place found
+    setup.game[0] = 0;
+    for (auto& s : setup.sources) {                       // the configured install, else auto-detect from guesses
         std::string have;
-        if (c.is_object() && c.contains("installs") && c["installs"].is_object() && c["installs"].contains(s.game) &&
-            c["installs"][s.game].is_object()) {
+        bool explicitly_disabled = false;
+        if (c.is_object() && c.contains("installs") && c["installs"].is_object() &&
+            c["installs"].contains(s.game) && c["installs"][s.game].is_object()) {
             const json& i = c["installs"][s.game];
-            have = i.value("root", std::string());
-            if (have.empty()) have = i.value("mp_dir", std::string());
+            explicitly_disabled = i.value("disabled", false);
+            if (!explicitly_disabled) {
+                have = i.value("root", std::string());
+                if (have.empty()) have = i.value("mp_dir", std::string());
+            }
         }
-        if (have.empty() && s.game == "ACR" && c.is_object()) have = c.value("acr_dir", std::string());
-        if (have.empty())
-            for (auto& g : s.guesses) if (!setup_mp_dir(s, g).empty()) { have = g; break; }
+        if (have.empty() && !explicitly_disabled && c.is_object()) {
+            if (s.game == "AC3") have = c.value("game_dir", std::string());
+            else if (s.game == "ACR") have = c.value("acr_dir", std::string());
+        }
+        if (have.empty() && !explicitly_disabled) {
+            for (auto& g : s.guesses)
+                if (!setup_mp_dir(s, g).empty()) { have = g; break; }
+        }
         put(s.dir, sizeof s.dir, have);
+        if (s.game == "AC3") put(setup.game, sizeof setup.game, have);
     }
-    std::string game = config_ac3(c, "mp_dir", "game_dir");
-    if (game.empty()) {                                     // the launcher's usual place
-        std::string guess = "C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games\\Assassin's Creed III\\multi";
-        if (file_exists(guess + "\\DataPC.forge")) game = guess;
-    }
-    put(setup.game, sizeof setup.game, game);
     put(setup.sp, sizeof setup.sp, config_ac3(c, "sp_dir", "sp_dir"));
     std::string work = c.is_object() ? c.value("workspace", std::string()) : "";
     if (work.empty()) {
@@ -163,45 +217,65 @@ void App::setup_open() {
 }
 
 void App::setup_save() {
-    std::string game = setup.game;
-    while (!game.empty() && (game.back() == '\\' || game.back() == '/')) game.pop_back();
-    if (!file_exists(game + "\\DataPC.forge") && file_exists(game + "\\multi\\DataPC.forge")) game += "\\multi";
-    if (!file_exists(game + "\\DataPC.forge")) {
-        setup.error = "No DataPC.forge in that folder: pick the game's multiplayer folder (...\\Assassin's Creed III\\multi).";
-        return;
-    }
-    std::vector<std::pair<SetupUI::Source*, std::string>> picked;   // (each other game's multiplayer folder, "" = none)
+    std::vector<std::pair<SetupUI::Source*, std::string>> picked;   // (profile, archives folder or "" = disabled)
+    bool any_ok = false;
     for (auto& s : setup.sources) {
         std::string mp = setup_mp_dir(s, s.dir);
         if (s.dir[0] && mp.empty()) {
-            setup.error = "No " + s.title + " there: pick its game folder (with " + s.exe + " and the multi folder), or clear the field.";
+            if (s.subdir.empty())
+                setup.error = "No " + s.title + " there: pick its game folder (with DataPC.forge" +
+                              (s.exe.empty() ? "" : " and " + s.exe) + "), or clear the field.";
+            else
+                setup.error = "No " + s.title + " there: pick its game folder (or " + s.subdir +
+                              " folder with DataPC.forge), or clear the field.";
             return;
         }
+        if (!mp.empty()) any_ok = true;
         picked.push_back({&s, mp});
     }
+    if (!any_ok) {
+        setup.error = "Configure at least one Assassin's Creed install folder (with DataPC.forge).";
+        return;
+    }
+    if (!setup.work[0]) {
+        setup.error = "Pick a workspace folder where Reforged Studio can store builds, caches and backups.";
+        return;
+    }
+
     json c = read_config();
     if (!c.is_object()) c = json::object();
-    // config version 2: the target and every game's install; the first version's keys are kept beside them, so an
-    // older Studio reading the same file still finds the game
+    // config version 2: every game's install under `installs`; v1 keys (`game_dir`, `sp_dir`, `acr_dir`) kept in sync
     c["version"] = 2;
     c["target"] = {{"game", "AC3"}, {"edition", "MP"}};
     if (!c.contains("installs") || !c["installs"].is_object()) c["installs"] = json::object();
-    json& ac3 = c["installs"]["AC3"];
-    if (!ac3.is_object()) ac3 = json::object();
-    ac3["mp_dir"] = game;
-    ac3["root"] = game.substr(0, game.find_last_of("\\/"));
-    for (const char* k : {"release_set", "pristine_dir"})
-        if (!ac3.contains(k) && c.contains(k)) ac3[k] = c[k];
-    c["game_dir"] = game;
     c["workspace"] = std::string(setup.work);
-    if (setup.sp[0]) { c["sp_dir"] = std::string(setup.sp); ac3["sp_dir"] = std::string(setup.sp); }
-    else { c.erase("sp_dir"); ac3.erase("sp_dir"); }
+
     for (auto& [s, mp] : picked) {
-        if (mp.empty()) { c["installs"].erase(s->game); if (s->game == "ACR") c.erase("acr_dir"); continue; }
-        c["installs"][s->game] = {{"root", mp.substr(0, mp.find_last_of("\\/"))}, {"mp_dir", mp}};
+        if (mp.empty()) {
+            c["installs"][s->game] = {{"disabled", true}};
+            if (s->game == "AC3") { c.erase("game_dir"); c.erase("sp_dir"); }
+            if (s->game == "ACR") c.erase("acr_dir");
+            continue;
+        }
+        size_t cut = mp.find_last_of("\\/");
+        std::string root = s->subdir.empty() ? mp : (cut != std::string::npos ? mp.substr(0, cut) : mp);
+        json entry = {{"root", root}, {"mp_dir", mp}};
+        if (s->game == "AC3") {
+            for (const char* k : {"release_set", "pristine_dir"}) {
+                if (c["installs"].contains("AC3") && c["installs"]["AC3"].is_object() && c["installs"]["AC3"].contains(k))
+                    entry[k] = c["installs"]["AC3"][k];
+                else if (c.contains(k))
+                    entry[k] = c[k];
+            }
+            c["game_dir"] = mp;
+            if (setup.sp[0]) { c["sp_dir"] = std::string(setup.sp); entry["sp_dir"] = std::string(setup.sp); }
+            else { c.erase("sp_dir"); }
+        }
         if (s->game == "ACR") c["acr_dir"] = mp;
+        c["installs"][s->game] = entry;
     }
     if (setup.blender[0]) c["blender"] = std::string(setup.blender); else c.erase("blender");
+
     std::string path = config_file();
     std::wstring wdir = widen(path.substr(0, path.find_last_of("\\/")));
     CreateDirectoryW(wdir.c_str(), nullptr);
@@ -212,7 +286,7 @@ void App::setup_save() {
     }
     CreateDirectoryW(widen(setup.work).c_str(), nullptr);
     setup.open = false;
-    // the engine reads the config when it starts: (re)start it, then read the game once
+    // the engine reads the config when it starts: (re)start it, then refresh maps/personas
     if (engine.running()) engine.stop();
     start_engine();
     ingest();
@@ -220,13 +294,20 @@ void App::setup_save() {
 
 void App::ingest() {
     setup.ingesting = true;
-    setup.ingest_msg = "Reading your game (once): the maps, the personas, the ids in use - a few minutes the first time...";
+    setup.ingest_msg = "Reading your games (once): maps, personas and IDs - a few minutes the first time...";
     status = setup.ingest_msg;
     engine.request("ingest", json::object(), [this](bool ok, const json& r, const std::string& e) {
         setup.ingesting = false;
-        setup.ingest_msg = ok ? "Ready: " + std::to_string(r.value("maps", 0)) + " maps, " + std::to_string(r.value("personas", 0)) +
-                                    " personas, " + std::to_string(r.value("ids", 0)) + " ids read from " + r.value("game", std::string())
-                              : "Reading the game failed: " + e;
+        if (ok) {
+            int nm = r.value("maps", 0), np = r.value("personas", 0), ni = r.value("ids", 0);
+            std::string msg = "Ready: " + std::to_string(nm) + " maps";
+            if (np > 0 || ni > 0) msg += ", " + std::to_string(np) + " personas, " + std::to_string(ni) + " ids";
+            std::string g = r.value("game", std::string());
+            if (!g.empty()) msg += " (" + g + ")";
+            setup.ingest_msg = msg;
+        } else {
+            setup.ingest_msg = "Reading the game failed: " + e;
+        }
         status = setup.ingest_msg;
         for (auto& p : r.value("problems", json::array())) add_log("setup: " + p.get<std::string>());
     });
@@ -238,16 +319,23 @@ void App::ui_setup() {
     if (!ImGui::IsPopupOpen("Set up Reforged Studio")) ImGui::OpenPopup("Set up Reforged Studio");
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     if (!ImGui::BeginPopupModal("Set up Reforged Studio", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
-    ImGui::TextWrapped("Reforged Studio ships no game files: it reads yours. Point it at your Assassin's Creed III install - "
-                       "the multiplayer folder that holds DataPC.forge (an acmpreforged install has every persona and map "
-                       "the Studio knows). It never changes a game file until you press Install, and it keeps the game's "
-                       "own copy first, so Put back always works.");
-    ImGui::Text("Game: %s", setup.target_title.c_str());
+    ImGui::PushTextWrapPos(750.0f);
+    ImGui::TextWrapped("Reforged Studio ships no game files: it reads yours. Point it at any Assassin's Creed install "
+                       "you want to open or edit (detected ones are filled in automatically; clear a field to leave a "
+                       "game out). It never changes a game file until you press Install, and keeps a backup of the "
+                       "original first so Restore always works.");
+    ImGui::PopTextWrapPos();
     ImGui::Separator();
-    auto row = [&](const char* label, char* buf, size_t n, const char* hint, bool folder, const wchar_t* title) {
-        ImGui::PushID(label);
+
+    auto row = [&](const char* id, const char* label, char* buf, size_t n, const char* hint, bool folder,
+                   const wchar_t* title, float width = 620.0f, const char* badge = nullptr, ImVec4 badge_col = ImVec4(0.5f, 0.85f, 0.5f, 1)) {
+        ImGui::PushID(id);
         ImGui::TextUnformatted(label);
-        ImGui::SetNextItemWidth(640);
+        if (badge && badge[0]) {
+            ImGui::SameLine();
+            ImGui::TextColored(badge_col, "%s", badge);
+        }
+        ImGui::SetNextItemWidth(width);
         ImGui::InputTextWithHint("##v", hint, buf, n);
         ImGui::SameLine();
         if (ImGui::Button("Browse...")) {
@@ -257,37 +345,58 @@ void App::ui_setup() {
         }
         ImGui::PopID();
     };
-    row("The game's multiplayer folder (required)", setup.game, sizeof setup.game,
-        "...\\Assassin's Creed III\\multi", true, L"The game's multiplayer folder (with DataPC.forge)");
-    bool ok_game = file_exists(std::string(setup.game) + "\\DataPC.forge") || file_exists(std::string(setup.game) + "\\multi\\DataPC.forge");
-    ImGui::TextColored(ok_game ? ImVec4(0.5f, 0.85f, 0.5f, 1) : ImVec4(1, 0.6f, 0.3f, 1), ok_game ? "DataPC.forge found" : "no DataPC.forge there yet");
-    row("The singleplayer install (optional: singleplayer models and areas)", setup.sp, sizeof setup.sp,
-        "default: the multiplayer folder's parent", true, L"The singleplayer install (with DataPC_DX11.forge)");
-    if (!setup.sources.empty()) {
-        ImGui::Spacing();
-        ImGui::TextDisabled("Other games (optional, read only - File > Import a map from another game). Found ones are filled in;");
-        ImGui::TextDisabled("clear a field to leave that game out.");
-        for (auto& s : setup.sources) {
-            std::string name = s.title.size() > 12 && s.title.compare(s.title.size() - 12, 12, " multiplayer") == 0
-                                   ? s.title.substr(0, s.title.size() - 12) : s.title;
-            std::string label = name + " - its game folder";
-            row(label.c_str(), s.dir, sizeof s.dir, ("...\\" + name + " (with " + s.exe + ")").c_str(),
-                true, widen("The game folder of " + name).c_str());
-            if (s.dir[0]) {
-                bool ok = !setup_mp_dir(s, s.dir).empty();
-                ImGui::TextColored(ok ? ImVec4(0.5f, 0.85f, 0.5f, 1) : ImVec4(1, 0.6f, 0.3f, 1),
-                                   ok ? "multiplayer folder found" : "no multiplayer folder (multi\\DataPC.forge) there");
+
+    bool any_ok = false, any_bad = false;
+    ImGui::TextDisabled("Installed games (loaded from studio\\games\\*.json):");
+    float list_h = std::min(400.0f, std::max(180.0f, 82.0f * (float)setup.sources.size()));
+    ImGui::BeginChild("setup_games", ImVec2(750.0f, list_h), ImGuiChildFlags_Borders);
+    for (auto& s : setup.sources) {
+        const char* badge = s.can_build ? "[Edit]" : s.can_open ? "[View]" : "[Import source]";
+        ImVec4 bcol = s.can_build ? ImVec4(0.45f, 0.9f, 0.5f, 1)
+                    : s.can_open  ? ImVec4(0.55f, 0.85f, 1.0f, 1)
+                                  : ImVec4(0.65f, 0.65f, 0.68f, 1);
+        std::string hint = s.subdir.empty()
+            ? "...\\" + s.title + " (with DataPC.forge" + (s.exe.empty() ? "" : " and " + s.exe) + ")"
+            : "...\\" + s.title + " (or its " + s.subdir + " folder)";
+        std::string id = "game_" + s.game + "_" + s.edition;
+        row(id.c_str(), s.title.c_str(), s.dir, sizeof s.dir, hint.c_str(), true,
+            widen("Game folder for " + s.title).c_str(), 600.0f, badge, bcol);
+        if (s.dir[0]) {
+            std::string mp = setup_mp_dir(s, s.dir);
+            bool ok = !mp.empty();
+            any_ok |= ok;
+            any_bad |= !ok;
+            if (ok) {
+                ImGui::TextColored(ImVec4(0.5f, 0.85f, 0.5f, 1), "%s",
+                                   s.subdir.empty() ? "DataPC.forge found" : (s.subdir + "\\DataPC.forge found").c_str());
+            } else {
+                ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "%s",
+                                   s.subdir.empty() ? ("not found (expected DataPC.forge" + (s.exe.empty() ? "" : " & " + s.exe) + ")").c_str()
+                                                    : ("not found (expected " + s.subdir + "\\DataPC.forge)").c_str());
             }
+        } else {
+            ImGui::TextDisabled("not configured (leave blank to skip)");
+        }
+        if (s.can_sp_areas) {
+            ImGui::Indent(18.0f);
+            row("ac3_sp", "Singleplayer install (optional: SP models and areas)", setup.sp, sizeof setup.sp,
+                "default: the multiplayer folder's parent", true,
+                L"The singleplayer install (with DataPC_DX11.forge)", 582.0f);
+            ImGui::Unindent(18.0f);
         }
         ImGui::Spacing();
     }
-    row("Your workspace (builds, caches, the game's originals the Studio keeps - can grow to tens of GB)", setup.work,
-        sizeof setup.work, "Documents\\Reforged Studio", true, L"Where Reforged Studio keeps its work");
-    row("Blender (optional: editing character meshes)", setup.blender, sizeof setup.blender, "blender.exe", false, nullptr);
+    ImGui::EndChild();
+
+    ImGui::Spacing();
+    row("workspace", "Your workspace (builds, caches, original backups - can grow to tens of GB)", setup.work,
+        sizeof setup.work, "Documents\\Reforged Studio", true, L"Where Reforged Studio keeps its work", 640.0f);
+    row("blender", "Blender (optional: editing character meshes)", setup.blender, sizeof setup.blender,
+        "blender.exe", false, nullptr, 640.0f);
     if (!setup.error.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", setup.error.c_str());
     ImGui::Separator();
-    ImGui::BeginDisabled(!ok_game || !setup.work[0]);
-    if (ImGui::Button("Save and read the game", ImVec2(220, 0))) { setup_save(); if (!setup.open) ImGui::CloseCurrentPopup(); }
+    ImGui::BeginDisabled(!any_ok || any_bad || !setup.work[0]);
+    if (ImGui::Button("Save and apply", ImVec2(180, 0))) { setup_save(); if (!setup.open) ImGui::CloseCurrentPopup(); }
     ImGui::EndDisabled();
     ImGui::SameLine();
     bool can_cancel = !setup_needed();

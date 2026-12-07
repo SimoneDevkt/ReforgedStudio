@@ -21,6 +21,11 @@
  },
  "ids": {"fresh": [268435456, 4026531840], "min": 65536, "unmapped": [[4026531840, 4160749567]], "low16_nonzero": true,
          "measured": true},
- "capabilities": {"open": true, "source": true, "build": true, "install": true, "characters": true, "sp_areas": true,
-                  "import_target": true}
+ "capabilities": {
+  "open": true, "source": true, "build": true, "install": true,
+  "characters": true, "sp_areas": true, "import_target": true,
+  "navmesh": true, "blend": true, "gameplay": true, "map_settings": true,
+  "ground": true, "spawns": true, "live": true, "climb": true,
+  "fake_cell_min": 0, "test_hint": "Training > {title}"
+ }
 }

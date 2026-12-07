@@ -18,7 +18,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 GAMES_DIR = os.path.join(REPO, "studio", "games")
-ORDER = ("AC3", "AC2", "ACR", "ACB", "AC4")
+ORDER = ("AC3", "AC2", "AC1", "ACR", "ACB", "AC4")
 TARGET = ("AC3", "MP")
 
 _PROFILES = {}
@@ -110,6 +110,8 @@ class Profile:
         AC3's multiplayer folder is forgelib's paths.AC3 (the folder Install writes to)."""
         cfg = load_config() if cfg is None else cfg
         conf = config_installs(cfg).get(self.game, {})
+        if conf.get("disabled"):
+            return dict(root="", mp_dir="", exe="", found=False, configured=False)
         mp = conf.get("mp_dir") or (self.mp_dir_of(conf["root"]) if conf.get("root") else None)
         if self.game == TARGET[0]:
             from . import mapdata  # noqa: F401  (puts forgelib on the path)
@@ -217,8 +219,8 @@ def sources(cfg=None):
 
 
 def read_only_dirs(cfg=None):
-    """Every source install's folder: never written to."""
-    return [i["root"] for _p, i in sources(cfg) if i["root"]]
+    """Every read-only source install's folder: never written to."""
+    return [i["root"] for p, i in sources(cfg) if not p.can("install") and i["root"]]
 
 
 def assert_source_untouched(path, cfg=None):
