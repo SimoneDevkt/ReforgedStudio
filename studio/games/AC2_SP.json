@@ -1,0 +1,27 @@
+{
+ "game": "AC2", "edition": "SP", "title": "Assassin's Creed II", "short": "AC2",
+ "install": {
+  "guesses": ["%PF86%\\Ubisoft\\Ubisoft Game Launcher\\games\\Assassin's Creed II",
+              "%PF86%\\Ubisoft\\Assassin's Creed II",
+              "%PF86%\\Steam\\steamapps\\common\\Assassin's Creed II"],
+  "mp_subdir": "",
+  "exe": "AssassinsCreedIIGame.exe",
+  "markers": ["DataPC.forge", "AssassinsCreedIIGame.exe"]
+ },
+ "container": {"version": 25, "compression": "lzo2a", "id_size": 4, "write": "forge25"},
+ "schema": {"from": "native", "layout": "ac2"},
+ "archives": {
+  "shared": ["DataPC.forge", "DataPC_extra.forge", "DataPC_extra_dlc.forge"],
+  "map_prefix": "DataPC_", "map_suffix": ".forge",
+  "map_exclude": ["DataPC_TitleScreen", "DataPC_LGS01_DuomoAC3"]
+ },
+ "maps": {
+  "prefixes": ["LGS01_", "LGS02_", "LGS03_", "LGS04_", "LGS05_", "LGS06_", "LGS07_", "LGS08_", "LGS09_", "LGS10_"]
+ },
+ "capabilities": {
+  "open": true, "source": true, "build": true, "install": true,
+  "characters": false, "sp_areas": false, "import_target": false,
+  "navmesh": false, "blend": false, "gameplay": false, "map_settings": false,
+  "climb": true, "readonly": false
+ }
+}

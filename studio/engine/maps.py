@@ -22,7 +22,16 @@ FRIENDLY = {"ACFE_Souk": "Souk", "ACFE_Constantinople": "Galata", "ACFE_Antioch"
             "AC3MP_FortMathieu": "Fort St-Mathieu", "AC3MP_Charlestown": "Charlestown", "AC2MP_SanMarco": "San Marco",
             "AC3MP_Martinique": "Martinique", "AC3MP_Boston_Harbou": "Boston Harbour",
             "AC3MP_Charlestown_dlc": "Charlestown", "AC3MP_Martinique_dlc": "Martinique", "ACGA_KINGSTON_MAP": "Kingston",
-            "ACGA_Pirate_Headqua": "Pirate Headquarters", "ACR_Rome_Multi": "Rome", "ACGA_Secret_Pirate_": "Secret Pirate"}
+            "ACGA_Pirate_Headqua": "Pirate Headquarters", "ACR_Rome_Multi": "Rome", "ACGA_Secret_Pirate_": "Secret Pirate",
+            "LGS01_Duomo": "Duomo (LGS01)", "LGS02_Palazzo_Medic": "Palazzo Medici (LGS02)",
+            "LGS03_Gimignano": "San Gimignano Tomb (LGS03)", "LGS04_Novella": "Santa Maria Novella (LGS04)",
+            "LGS05_Forli_Citadel": "Forli Citadel (LGS05)", "LGS06_Frari": "Frari (LGS06)",
+            "LGS07_San_Marco": "San Marco Basilica (LGS07)", "LGS08_ArsenalShipya": "Arsenal Shipyard (LGS08)",
+            "LGS09_Monteregionni": "Monteriggioni Crypt (LGS09)", "LGS10_Visitazione": "Visitazione (LGS10)",
+            "Toscana": "Toscana (San Gimignano)", "Firenze": "Firenze", "Venezia": "Venezia",
+            "Villa": "Monteriggioni (Villa)", "Wetlands": "Romagna / Forli", "Mountains": "Appennini (Mountains)",
+            "Roma": "Roma (Vatican)", "Abstergo": "Abstergo", "Hideout": "Hideout",
+            "Altair_Memory": "Altair Memory (Acre)", "WhiteRoom": "White Room"}
 TARGET = games.target()                     # (the game the Studio edits: its stock maps, shared archives, map prefixes)
 STOCK_MAPS = TARGET.stock_maps
 NOT_MAPS = TARGET.shared
@@ -89,4 +98,40 @@ def known_maps():
         imp = mapimport.built()
     except Exception:  # noqa: BLE001
         imp = []
-    return sorted(ported, key=lambda m: m["title"].lower()) + imp + spa + stock
+    ac2 = ac2_maps()
+    return sorted(ported, key=lambda m: m["title"].lower()) + imp + spa + stock + ac2
+
+
+def ac2_maps():
+    """-> [dict(path, title, source, kind)] of Assassin's Creed II world archives (read-only viewport mode).
+    Lists the installed AC2 maps plus any kept original backups in <WORK>/originals/AC2 that differ from the live file."""
+    out = []
+    try:
+        prof = games.profile("AC2", "SP")
+        inst = prof.install()
+    except Exception:  # noqa: BLE001
+        return out
+    seen_sizes = {}
+    if inst.get("found"):
+        for p in prof.map_files(inst["mp_dir"]):
+            ap = os.path.abspath(p)
+            base = os.path.basename(ap)
+            try:
+                seen_sizes[base] = os.path.getsize(ap)
+            except OSError:
+                pass
+            out.append(dict(path=ap, title=title(ap), source="Assassin's Creed II (live)", kind="ac2"))
+    orig_dir = os.path.join(WORK, "originals", "AC2")
+    if os.path.isdir(orig_dir):
+        for base in sorted(os.listdir(orig_dir)):
+            if not prof.is_map_file(base):
+                continue
+            ap = os.path.abspath(os.path.join(orig_dir, base))
+            try:
+                sz = os.path.getsize(ap)
+            except OSError:
+                continue
+            if base in seen_sizes and seen_sizes[base] == sz:
+                continue
+            out.append(dict(path=ap, title=title(ap) + " [original]", source="Assassin's Creed II (kept original)", kind="ac2"))
+    return sorted(out, key=lambda m: m["title"].lower())

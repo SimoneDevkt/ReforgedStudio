@@ -18,7 +18,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 GAMES_DIR = os.path.join(REPO, "studio", "games")
-ORDER = ("AC3", "ACR", "ACB", "AC4")
+ORDER = ("AC3", "AC2", "ACR", "ACB", "AC4")
 TARGET = ("AC3", "MP")
 
 _PROFILES = {}
@@ -86,12 +86,13 @@ class Profile:
         return bool(mp_dir) and all(os.path.exists(os.path.join(mp_dir, m)) for m in self.data["install"]["markers"])
 
     def mp_dir_of(self, folder):
-        """A folder the user picked (the game folder or its multiplayer folder) -> the multiplayer folder, or None."""
+        """A folder the user picked (the game folder or its multiplayer folder) -> the archives folder, or None."""
         folder = os.path.normpath(folder) if folder else ""
         if not folder:
             return None
-        # (the multiplayer subfolder first: a game folder holds singleplayer archives under the same names)
-        for p in (os.path.join(folder, self.mp_subdir), folder):
+        # (the multiplayer subfolder first when one exists: a game folder may hold SP archives under the same names)
+        candidates = (os.path.join(folder, self.mp_subdir), folder) if self.mp_subdir else (folder,)
+        for p in candidates:
             if self.is_install(p):
                 return p
         return None
@@ -117,7 +118,12 @@ class Profile:
         configured = bool(mp)
         if not mp:
             mp = self.detect()
-        root = conf.get("root") or (os.path.dirname(os.path.normpath(mp)) if mp else "")
+        if conf.get("root"):
+            root = conf["root"]
+        elif mp:
+            root = os.path.normpath(mp) if not self.mp_subdir else os.path.dirname(os.path.normpath(mp))
+        else:
+            root = ""
         return dict(root=root, mp_dir=mp or "", exe=os.path.join(root, self.exe_name) if root else "",
                     found=self.is_install(mp), configured=configured)
 
