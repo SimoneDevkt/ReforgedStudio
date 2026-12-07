@@ -71,13 +71,11 @@ jobs:
         run: |
           $stage = "dist/ReforgedStudio"
           if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
-          New-Item -ItemType Directory -Force -Path "$stage/studio/build" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/studio" | Out-Null
 
-          # Executables and launcher
-          Copy-Item "studio/build/ReforgedStudio.exe" "$stage/studio/build/ReforgedStudio.exe"
-          Copy-Item "studio/start_studio.cmd" "$stage/studio/start_studio.cmd"
+          # Executable at the bundle root: it finds studio/engine/worker.py and python/python.exe next to itself
+          Copy-Item "studio/build/ReforgedStudio.exe" "$stage/ReforgedStudio.exe"
           Copy-Item "studio/GUIDE.md" "$stage/studio/GUIDE.md"
-          "@echo off`r`nstart `"`" `"%~dp0studio\build\ReforgedStudio.exe`"" | Set-Content -Path "$stage/ReforgedStudio.cmd" -Encoding ascii
 
           # Runtime Python packages, game profiles, and docs
           $dirs = @(
@@ -156,9 +154,8 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $zip = "dist/ReforgedStudio-$tag-win64.zip"
           Compress-Archive -Path "dist/ReforgedStudio/*" -DestinationPath $zip -CompressionLevel Optimal
-          Copy-Item "studio/build/ReforgedStudio.exe" "dist/ReforgedStudio.exe"
 
-          $files = @($zip, "dist/ReforgedStudio.exe")
+          $files = @($zip)
           $sums = foreach ($f in $files) {
             $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
             "$h  $(Split-Path -Leaf $f)"
@@ -172,7 +169,6 @@ jobs:
           name: ReforgedStudio-${{ steps.meta.outputs.tag }}-win64
           path: |
             dist/ReforgedStudio-${{ steps.meta.outputs.tag }}-win64.zip
-            dist/ReforgedStudio.exe
             dist/SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -184,5 +180,4 @@ jobs:
           generate_release_notes: true
           files: |
             dist/ReforgedStudio-${{ steps.meta.outputs.tag }}-win64.zip
-            dist/ReforgedStudio.exe
             dist/SHA256SUMS.txt
