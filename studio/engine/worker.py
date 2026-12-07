@@ -471,11 +471,18 @@ def cmd_build(a):
         res = ac2_scenebuild.build(req, log=log)
         new_mats = res.pop("_new_mats", None)
         new_shapes = res.pop("_new_shapes", None)
+        ac2_moves = res.pop("_ac2_moves", None)
+        ac2_removes = res.pop("_ac2_removes", None)
+        ac2_copies = res.pop("_ac2_copies", None)
+        ac2_carriers = res.pop("_ac2_carriers", None)
         for k in ("_carry", "_moved", "_plugs", "_riders", "_dropped"):
             res.pop(k, None)
         res["plugs"] = []
-        ok, lines = ac2_scenebuild.verify(res["dest"], res.get("placed") or [], log=log,
-                                          new_mats=new_mats, new_shapes=new_shapes)
+        ok, lines = ac2_scenebuild.verify(
+            res["dest"], res.get("placed") or [], log=log,
+            new_mats=new_mats, new_shapes=new_shapes,
+            moves=ac2_moves, removes=ac2_removes, copies=ac2_copies, carriers=ac2_carriers,
+        )
         res.update(verified=ok, checks=lines)
         return res
     res = plan.build(req, log=log)

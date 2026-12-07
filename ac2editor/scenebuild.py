@@ -1,7 +1,13 @@
-"""Reforged Studio build backend for Assassin's Creed II maps (Milestone 2: asset placement).
+"""Reforged Studio build backend for Assassin's Creed II maps.
 
-Ports the in-game-verified AC2 writing pipeline cleanly on top of forgelib, ac3editor (mopp, climb, materials),
-and ac2editor.templates (automatic grid + template discovery for any AC2 map, interior or open-world).
+Supports:
+* Library asset placement (`places`) with instancing, auto-split > 65,535 verts, UV wrapping, multi-ShadowPrimitives,
+  AlphaTest/AlphaBlend/Opaque materials, Havok 6.5 MOPP collision, generated/native climbing with 14-bit cell budget,
+  automatic cell creation, and optional/automatic per-cell static physics merging (`merge_physics`).
+* Vanilla AC2 object edits (`moves`, `removes`, `copies`) including automatic un-merging from open-world
+  `MultiInertComponent` compound shapes (rebuilding their MOPP over remaining entries), cross-cell dependency copying
+  for duplicates, and `FakeCellIndex = 0xFFFF` / `IsMerged = 0` enforcement.
+* Comprehensive read-back verification (`verify`).
 """
 import bisect
 import json
@@ -30,6 +36,8 @@ from . import ac2data, templates  # noqa: E402
 
 HELPER_MATERIALS = ("blendstatic", "ShadeBall", "Lock_disable")
 PART_BUDGET = 40000          # vertex budget before UV-fix duplication (AC2 16-bit index cap: 65,535)
+COL_MERGE_VERT_BUDGET = 55000  # collision vertex budget per merged per-cell MeshShape (< 65,535)
+MERGE_PHYSICS_THRESHOLD = 64   # auto-enable per-cell static collision merging above this many solid placements
 LEDGE_BUDGET = 500           # max generated ledges per model part
 CELL_EDGE_BUDGET = 4000      # per-cell climbing edge cap (AC2 14-bit nearby-edge array: 16,383)
 CELL_OBJ_WARN = 9500         # AC2 practical per-cell object cap (~10,000)
@@ -38,6 +46,8 @@ RIGID_BODY_CAP = 16000       # AC2 14-bit hkpRigidBody* array limit (16,383)
 
 _AT_RE = re.compile(r"(^|_)AT($|_)")
 
+T_MULTI_INERT = ac2data._h("MultiInertComponent")
+B_MULTI_INERT = struct.pack("<I", T_MULTI_INERT)
 B_MESH_PRIM = struct.pack("<I", ac2data.T_MESH_PRIMITIVE)
 
 
@@ -58,6 +68,132 @@ def _fields_at(obj):
 def _sanitize_name(name, fallback="AC2_Placed"):
     clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", (name or "").strip()).strip("_")
     return (clean or fallback)[:96]
+
+
+def _uid_u32(hex_uid):
+    b = bytes.fromhex(hex_uid)
+    return struct.unpack("<I", b)[0]
+
+
+def _set_entity_matrix_and_flags(blob, body_off, matrix, clear_merged=True):
+    """Update an Entity's GlobalMatrix, FakeCellIndex = 0xFFFF, and optionally InertComponent::IsMerged = 0."""
+    out = bytearray(blob)
+    M4 = np.asarray(matrix, dtype=np.float64).reshape(4, 4)
+    m = list(struct.unpack_from("<16f", out, body_off))
+    m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
+    m[12], m[13], m[14] = float(M4[3, 0]), float(M4[3, 1]), float(M4[3, 2])
+    m[3], m[7], m[11], m[15] = 0.0, 0.0, 0.0, 1.0
+    struct.pack_into("<16f", out, body_off, *m)
+    bv = out.find(ac2data.B_BOUNDING_VOL, body_off)
+    if bv >= body_off + 10 and abs(struct.unpack_from("<f", out, bv - 8)[0] - 1.0) < 1e-3:
+        struct.pack_into("<H", out, bv - 10, 0xFFFF)
+    if clear_merged:
+        ic = out.find(ac2data.B_INERT, body_off)
+        if ic >= body_off and bv > ic and bv - ic == 176 and out[ic + 131] == 0x05:
+            out[ic + 136] = 0
+    return out
+
+
+# ----------------------------------------------------------------------- MultiInertComponent unmerging --
+
+def _entity_world_aabb(ent_blob, ent_body, shape_blob=None, shape_body=None):
+    """Compute world-space (lo, hi) AABB of an entity from its MeshShape (preferred) or BoundingVolume."""
+    m = np.asarray(struct.unpack_from("<16f", ent_blob, ent_body), dtype=np.float64).reshape(4, 4)
+    lo = hi = None
+    if shape_blob is not None and shape_body is not None and len(shape_blob) >= shape_body + 32:
+        # MeshShape ends with MinLocalAABBox (4f) + MaxLocalAABBox (4f)
+        lo = np.asarray(struct.unpack_from("<3f", shape_blob, len(shape_blob) - 32), dtype=np.float64)
+        hi = np.asarray(struct.unpack_from("<3f", shape_blob, len(shape_blob) - 16), dtype=np.float64)
+    if lo is None:
+        bv = ent_blob.find(ac2data.B_BOUNDING_VOL, ent_body)
+        if bv >= 0 and bv + 28 <= len(ent_blob):
+            vals = struct.unpack_from("<6f", ent_blob, bv + 4)
+            lo = np.asarray(vals[:3], dtype=np.float64)
+            hi = np.asarray(vals[3:], dtype=np.float64)
+    if lo is None:
+        p = m[3, :3]
+        return p - 0.5, p + 0.5
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+    w = corners @ m[:3, :3] + m[3, :3]
+    return w.min(0), w.max(0)
+
+
+def _prune_multi_inert(rows, remove_entity_uids):
+    """Remove any entity UIDs in `remove_entity_uids` from every MultiInertComponent carrier in `rows`.
+
+    Rebuilds the MultiInertComponent's Havok MOPP over the remaining (Entity, Shape) pairs' world AABBs.
+    Returns (removed_carrier_uids_set, pruned_entry_count).
+    """
+    if not remove_entity_uids:
+        return set(), 0
+    by_id = {r[0]: bytes(r[1]) for r in rows}
+    removed_carriers = set()
+    pruned = 0
+
+    for row in rows:
+        blob = bytes(row[1])
+        mi = blob.find(B_MULTI_INERT)
+        if mi < 0:
+            continue
+        p0 = mi + 20
+        if p0 + 4 > len(blob):
+            continue
+        n1 = struct.unpack_from("<I", blob, p0)[0]
+        p1 = p0 + 4 + 5 * n1
+        if p1 + 4 > len(blob):
+            continue
+        n2 = struct.unpack_from("<I", blob, p1)[0]
+        if n1 != n2 or n1 == 0:
+            continue
+        p2 = p1 + 4 + 6 * n2
+        if p2 + 4 > len(blob):
+            continue
+        mlen = struct.unpack_from("<I", blob, p2)[0]
+        m_end = p2 + 4 + mlen + 16
+        if m_end > len(blob):
+            continue
+
+        ents = [struct.unpack_from("<BI", blob, p0 + 4 + 5 * i) for i in range(n1)]
+        shapes = [struct.unpack_from("<HI", blob, p1 + 4 + 6 * i) for i in range(n2)]
+        keep_idx = [i for i, (_fl, eid) in enumerate(ents) if eid not in remove_entity_uids]
+        if len(keep_idx) == n1:
+            continue
+
+        pruned += n1 - len(keep_idx)
+        if not keep_idx:
+            removed_carriers.add(row[0])
+            continue
+
+        kept_ents = [ents[i] for i in keep_idx]
+        kept_shapes = [shapes[i] for i in keep_idx]
+        # Build proxy triangles (one per kept box with identical AABB) for mopp.build -> keys 0..len(kept)-1
+        los, his = [], []
+        for (_ef, eid), (_sf, sid) in zip(kept_ents, kept_shapes):
+            eb = by_id.get(eid)
+            sb = by_id.get(sid)
+            if eb is not None:
+                lo, hi = _entity_world_aabb(eb, _fields_at(eb), sb, _fields_at(sb) if sb else None)
+            else:
+                lo, hi = np.zeros(3), np.ones(3)
+            los.append(lo)
+            his.append(hi)
+        nk = len(los)
+        code, (ox, oy, oz, sc) = mopp.build_boxes(los, his)
+
+        new_mid = (
+            struct.pack("<I", nk)
+            + b"".join(struct.pack("<BI", fl, eid) for fl, eid in kept_ents)
+            + struct.pack("<I", nk)
+            + b"".join(struct.pack("<HI", fl, sid) for fl, sid in kept_shapes)
+            + struct.pack("<I", len(code)) + bytes(code)
+            + struct.pack("<4f", ox, oy, oz, sc)
+        )
+        new_blob = bytearray(blob[:p0] + new_mid + blob[m_end:])
+        nl = struct.unpack_from("<I", new_blob, 8)[0]
+        struct.pack_into("<I", new_blob, 4, len(new_blob) - nl - 13)
+        row[1] = new_blob
+
+    return removed_carriers, pruned
 
 
 # ---------------------------------------------------------------------------------- geometry encoding --
@@ -280,7 +416,6 @@ def write_guidance(blob, start, edges):
     node = blob[q + 4:q + 4 + 20] if nn else None
     end = q + 4 + 20 * nn
 
-    # Filter out edges whose endpoints overflow compressed 16-bit 5 mm coordinates (±163.8 m)
     pts, idx = [], {}
     kept_edges = []
 
@@ -421,7 +556,6 @@ def _encode_texture(path, label, have_alpha_t, have_blend_t, tex_fmt):
                     a = np.take_along_axis(pal, idx.astype(np.int64), axis=1).reshape(-1)
                 if _alpha_is_cutout(a):
                     return 1, pf, w, h, mips, d[128:]
-            # Strip alpha -> opaque DXT1 blocks (swap c0/c1 where c0 <= c1 to keep 4-colour opaque mode)
             B = np.frombuffer(d[128:], np.uint8).reshape(-1, 16)[:, 8:16].copy()
             c0 = B[:, 0].astype(np.uint16) | (B[:, 1].astype(np.uint16) << 8)
             c1 = B[:, 2].astype(np.uint16) | (B[:, 3].astype(np.uint16) << 8)
@@ -430,7 +564,6 @@ def _encode_texture(path, label, have_alpha_t, have_blend_t, tex_fmt):
             B[sw, 4:8] ^= 0x55
             return 0, 3, w, h, mips, B.tobytes()
 
-    # PNG or other image -> Pillow -> DXT1 / DXT5
     from PIL import Image
     im = Image.open(path).convert("RGBA")
     arr = np.asarray(im, dtype=np.uint8)
@@ -462,7 +595,6 @@ def _add_texture_record(img, plain, tmpl_rec, new_id, new_name, pixels, dims):
         struct.pack_into("<I", buf, oh, dims[1])
         struct.pack_into("<I", buf, om, dims[2])
     obj = _header(kind, new_name, new_id, bytes(head) + struct.pack("<I", len(pixels)) + pixels + bytes(rest))
-    # Always write a clean 16-byte TextureMap table (never carry over trailing AnvilToolkit LZMA stamps from chunk 1)
     table = struct.pack("<HIIHI", 1, new_id, len(obj), 0xFFFF, 0)
     payload = struct.pack("<I", 0) + datafile.compress(table + bytes(obj), first_chunk=len(table), pack=True)[4:]
     uids = {struct.unpack_from("<Q", sf.meta, 4)[0] for sf in img.files}
@@ -632,23 +764,50 @@ def _load_asset_parts(folder, solid, climb_mode):
     return parts
 
 
+# ------------------------------------------------------------------ cross-cell dependency closure (copies) --
+
+def _collect_entity_deps(ent_blob, ent_body, src_by_id, src_data, src_links_map):
+    """Collect transitive in-cell dependencies (LODSelector, Mesh, MeshShape, Material, TextureSet, CollisionMaterial)
+    and external links referenced by a vanilla AC2 Entity so it can be duplicated into another cell cleanly."""
+    dep_kinds = {
+        ac2data.T_LOD_SELECTOR, ac2data.T_MESH, ac2data.T_MESH_SHAPE,
+        ac2data.T_MATERIAL, ac2data.T_TEXTURE_SET, ac2data.T_COL_MAT,
+    }
+    deps = {}
+    ext = {}
+    queue = [(ent_blob, ent_body)]
+    while queue:
+        blob, b0 = queue.pop()
+        for k in range(b0, len(blob) - 3):
+            x = struct.unpack_from("<I", blob, k)[0]
+            if x in src_links_map:
+                ext[x] = src_links_map[x]
+            if x in src_by_id and x not in deps:
+                o = src_by_id[x]
+                if o[2] in dep_kinds:
+                    ob = bytes(src_data[o[3]:o[3] + o[4]])
+                    deps[x] = [x, ob]
+                    queue.append((ob, o[5] - o[3]))
+    return deps, ext
+
+
 # -------------------------------------------------------------------------------------- main build API --
 
 def build(req, log=print, out_root=None):
-    """Build a modified AC2 .forge archive from a Reforged Studio edit request (Milestone 2: `places`)."""
+    """Build a modified AC2 .forge archive from a Reforged Studio edit request (`moves`, `removes`, `copies`, `places`)."""
     import library
 
     t0 = time.time()
     src = os.path.abspath(req["archive"])
+    moves = list(req.get("moves") or [])
+    removes = list(req.get("removes") or [])
+    copies = list(req.get("copies") or [])
     places = list(req.get("places") or [])
     report, warnings = [], []
 
-    # Check unsupported Milestone 3 edit kinds gracefully
-    for k, label in (("moves", "moved objects"), ("removes", "removed objects"), ("copies", "copied objects"),
-                     ("regions", "ground/navmesh regions"), ("sculpts", "ground sculpts"), ("routes", "crowd routes")):
+    for k, label in (("regions", "ground/navmesh regions"), ("sculpts", "ground sculpts"), ("routes", "crowd routes")):
         if req.get(k):
-            warnings.append(f"{len(req[k])} {label} skipped (Milestone 2 builds placed library models; "
-                            f"vanilla object edits come in Milestone 3)")
+            warnings.append(f"{len(req[k])} {label} skipped (not supported on AC2)")
 
     usable_places = []
     for pl in places:
@@ -658,13 +817,15 @@ def build(req, log=print, out_root=None):
             continue
         usable_places.append(pl)
 
-    if not usable_places:
-        raise ValueError("Nothing to build for AC2 yet: place at least one model or primitive from the Library first.")
+    if not moves and not removes and not copies and not usable_places:
+        raise ValueError("Nothing to build for AC2: move, copy, remove, or place at least one object first.")
 
-    # Resolve library assets into cache folders
-    keys = list(dict.fromkeys(pl["key"] for pl in usable_places))
-    log(f"ac2 build: preparing {len(keys)} library asset(s) for {len(usable_places)} placement(s)...")
-    folders = library.ensure(keys, log=log)
+    # Resolve library assets when placing
+    folders = {}
+    if usable_places:
+        keys = list(dict.fromkeys(pl["key"] for pl in usable_places))
+        log(f"ac2 build: preparing {len(keys)} library asset(s) for {len(usable_places)} placement(s)...")
+        folders = library.ensure(keys, log=log)
 
     # Read source AC2 forge image and decompress records
     log(f"ac2 build: reading {os.path.basename(src)}...")
@@ -717,213 +878,474 @@ def build(req, log=print, out_root=None):
             if (c_ & 0xFFFF) != 0 and c_ not in taken and (c_ & 0xFFFF) not in excluded(c_ >> 16):
                 return c_
 
+    def cell_of_xy(x, y):
+        ox, oy, cs, cols = grid
+        cx = max(0, min(cols - 1, int(np.floor((x - ox) / cs))))
+        cy = max(0, min(cols - 1, int(np.floor((y - oy) / cs))))
+        return cy * cols + cx
+
+    # Index all vanilla Entity / EntityGroup objects across CellNNNNN_DataBlock records for moves/removes/copies
+    # Maps uid -> (rec_idx, cell_no, is_inline, parent_oid)
+    vanilla_loc = {}
+    if moves or removes or copies:
+        wanted_v = (
+            {_uid_u32(m["uid"]) for m in moves}
+            | {_uid_u32(h) for h in removes}
+            | {_uid_u32(c["uid"]) for c in copies}
+        )
+        max_l0 = grid[3] * grid[3]
+        for ri, (_l, d, f0, _t) in plain.items():
+            rn = templates.record_name(img.files[ri])
+            mc = templates._CELL_RE.match(rn)
+            if not mc:
+                continue
+            cno = int(mc.group(1))
+            if cno >= max_l0:
+                continue
+            for oid, _nm, kind, at, sz, body in templates.raw_objects(d, f0):
+                if kind in (ac2data.T_ENTITY, ac2data.T_ENTITY_GROUP) and oid in wanted_v:
+                    vanilla_loc.setdefault(oid, (ri, cno, False, oid))
+                if kind == ac2data.T_ENTITY_GROUP:
+                    eb = d[at:at + sz]
+                    pos = body - at + 64
+                    while True:
+                        k = eb.find(ac2data.B_ENTITY, pos)
+                        if k < 0:
+                            break
+                        if k >= 6 and eb[k - 6:k - 4] == ac2data.UID_MARK and k + 68 <= len(eb):
+                            c_oid = struct.unpack_from("<I", eb, k - 4)[0]
+                            if c_oid in wanted_v:
+                                vanilla_loc.setdefault(c_oid, (ri, cno, True, oid))
+                            pos = k + 68
+                            continue
+                        pos = k + 4
+
+    # Track per-cell edits (unified structure for moves, removes, copies, places, and merged physics carriers)
+    # cell_edits[cell_no] = dict(moves={oid: matrix}, inline_moves={parent: {c_oid: matrix}},
+    #                            removes=set(), inline_removes={parent: set()},
+    #                            roots=[[rid, blob]], deps=[[did, blob]], links={x: kind})
+    cell_edits = {}
+
+    def edit_of(cell):
+        return cell_edits.setdefault(cell, dict(
+            moves={}, inline_moves={}, removes=set(), inline_removes={},
+            roots=[], deps=[], links={},
+        ))
+
+    moved_out = []
+    removed_out = []
+    copied_out = []
+
+    # 1. Queue moves
+    for mv in moves:
+        uid = _uid_u32(mv["uid"])
+        loc = vanilla_loc.get(uid)
+        if loc is None:
+            warnings.append(f"move: entity {mv['uid']} not found in level-0 cells")
+            continue
+        _ri, cno, is_inline, parent_oid = loc
+        ce = edit_of(cno)
+        if is_inline:
+            ce["inline_moves"].setdefault(parent_oid, {})[uid] = mv["matrix"]
+        else:
+            ce["moves"][uid] = mv["matrix"]
+        moved_out.append(dict(uid=uid, matrix=list(mv["matrix"]), cell=cno, inline=is_inline))
+
+    # 2. Queue removes
+    for h in removes:
+        uid = _uid_u32(h)
+        loc = vanilla_loc.get(uid)
+        if loc is None:
+            warnings.append(f"remove: entity {h} not found in level-0 cells")
+            continue
+        _ri, cno, is_inline, parent_oid = loc
+        ce = edit_of(cno)
+        if is_inline:
+            ce["inline_removes"].setdefault(parent_oid, set()).add(uid)
+        else:
+            ce["removes"].add(uid)
+        removed_out.append(dict(uid=uid, cell=cno, inline=is_inline))
+
+    # 3. Queue copies (duplicate vanilla AC2 Entity into its target cell)
+    used_names = set()
+    created_uids = []
+    for ci_idx, cp in enumerate(copies):
+        uid = _uid_u32(cp["uid"])
+        loc = vanilla_loc.get(uid)
+        if loc is None:
+            warnings.append(f"copy: entity {cp['uid']} not found in level-0 cells")
+            continue
+        src_ri, src_cno, is_inline, _parent_oid = loc
+        if is_inline:
+            warnings.append(f"copy: inline EntityGroup member {cp['uid']} skipped (duplicate the parent group instead)")
+            continue
+        s_links, s_data, s_first, _s_tail = plain[src_ri]
+        s_objs = list(templates.raw_objects(s_data, s_first))
+        s_by_id = {o[0]: o for o in s_objs}
+        src_o = s_by_id.get(uid)
+        if src_o is None or src_o[2] != ac2data.T_ENTITY:
+            warnings.append(f"copy: {cp['uid']} is not a plain Entity")
+            continue
+
+        src_blob = bytes(s_data[src_o[3]:src_o[3] + src_o[4]])
+        src_b0 = src_o[5] - src_o[3]
+        old_ids = templates._owned_component_ids(src_blob, src_b0, uid, set(s_by_id), taken)
+        new_ids = [fresh() for _ in old_ids]
+        te = src_blob
+        for x, y in zip(old_ids, new_ids):
+            te = te.replace(struct.pack("<I", x), struct.pack("<I", y))
+
+        cp_name = _sanitize_name(f"{src_o[1]}_copy{ci_idx:02d}", f"AC2_Copy_{ci_idx:02d}")
+        while cp_name in used_names:
+            cp_name += "x"
+        used_names.add(cp_name)
+        nm_b = cp_name.encode("ascii")
+        te = bytearray(te[:12]) + nm_b + te[12 + struct.unpack_from("<I", te, 8)[0]:]
+        struct.pack_into("<I", te, 8, len(nm_b))
+        b0 = 12 + len(nm_b) + 10
+        te = _set_entity_matrix_and_flags(te, b0, cp["matrix"], clear_merged=True)
+        struct.pack_into("<I", te, 4, len(te) - len(nm_b) - 13)
+
+        M4 = np.asarray(cp["matrix"], dtype=np.float64).reshape(4, 4)
+        dst_cell = cell_of_xy(float(M4[3, 0]), float(M4[3, 1]))
+        ce = edit_of(dst_cell)
+        ce["roots"].append([new_ids[0], te])
+        if dst_cell != src_cno:
+            n_sl = struct.unpack_from("<I", s_links, 0)[0]
+            sl_map = dict(struct.unpack_from("<II", s_links, 4 + 8 * j) for j in range(n_sl))
+            deps_map, ext_map = _collect_entity_deps(src_blob, src_b0, s_by_id, s_data, sl_map)
+            for row_dep in deps_map.values():
+                ce["deps"].append(row_dep)
+            for lx, lk in ext_map.items():
+                ce["links"].setdefault(lx, lk)
+        created_uids.append(struct.pack("<I", new_ids[0]).hex())
+        copied_out.append(dict(name=cp_name, uid=new_ids[0], matrix=list(cp["matrix"]), cell=dst_cell))
+
+    # 4. Library placements (`places`) + optional/automatic per-cell static physics merging
     def dims_of(rec_idx):
         _, td, tf0, _ = plain[rec_idx]
         tf = list(templates.raw_objects(td, tf0))[0][5]
         return struct.unpack_from("<II", td, tf) + (struct.unpack_from("<I", td, tf + 24)[0],)
 
-    # Create shared flat NormalMap and neutral SpecularMap
     new_maps, shared = [], {}
-    for suf, fk, rgb in (("_NormalMap", "normal", (128, 128, 255)), ("_SpecularMap", "spec", (60, 60, 60))):
-        if fk in tex_fmt:
-            tw, th, tm_ = dims_of(tex_fmt[fk])
-            sid = fresh()
-            _add_texture_record(img, plain, tex_fmt[fk], sid, "AC2Studio_Shared" + suf, _dxt1_fill(tw, th, tm_, rgb),
-                                (tw, th, tm_))
-            shared[suf] = sid
-            new_maps.append(sid)
-
-    # Material deduplication across all placed assets
     mat_ids, mat_rows, mat_maps, mat_kind = {}, {}, {}, {}
+    shared_geo = {}
+    placed_out = []
+    merged_carriers_out = []
+    n_solid_bodies = 0
+    merge_physics = False
 
-    def get_material(a, mk):
-        mkey = (a["images"].get(mk, ""), a["labels"].get(mk, mk))
-        if mkey in mat_ids:
-            return mat_ids[mkey], mat_kind[mkey]
-        label = a["labels"][mk]
-        mtype, pf, w, h, mips, px = _encode_texture(
-            a["images"].get(mk, ""), label, alpha_t is not None, blend_t is not None, tex_fmt,
-        )
-        if mtype == 2 and blend_t is not None and pf in tex_fmt:
-            tmpl = blend_t
-            rk = tex_fmt[pf]
-        elif mtype == 1 and alpha_t is not None and pf in tex_fmt:
-            tmpl = alpha_t
-            rk = tex_fmt[pf]
-        else:
-            mtype = 0
-            tmpl = opaque_t
-            rk = tex_fmt[3]
+    if usable_places:
+        for suf, fk, rgb in (("_NormalMap", "normal", (128, 128, 255)), ("_SpecularMap", "spec", (60, 60, 60))):
+            if fk in tex_fmt:
+                tw, th, tm_ = dims_of(tex_fmt[fk])
+                sid = fresh()
+                _add_texture_record(img, plain, tex_fmt[fk], sid, "AC2Studio_Shared" + suf,
+                                    _dxt1_fill(tw, th, tm_, rgb), (tw, th, tm_))
+                shared[suf] = sid
+                new_maps.append(sid)
 
-        did = fresh()
-        _add_texture_record(img, plain, rk, did, label + "_DiffuseMap", px, (w, h, mips))
-        new_maps.append(did)
-        mat_new, set_new = fresh(), fresh()
-        repl = {tmpl["id"]: mat_new, tmpl["set_id"]: set_new, tmpl["maps"]["_DiffuseMap"][0]: did}
-        maps_used = [did]
-        for suf in ("_NormalMap", "_SpecularMap"):
-            if suf in tmpl["maps"] and suf in shared:
-                repl[tmpl["maps"][suf][0]] = shared[suf]
-                maps_used.append(shared[suf])
-
-        def renum(b):
-            for x, y in repl.items():
-                b = b.replace(struct.pack("<I", x), struct.pack("<I", y))
-            return b
-
-        mat_rows[mkey] = [
-            [mat_new, _header(ac2data.T_MATERIAL, label, mat_new, renum(tmpl["bytes"][tmpl["fields"]:]))],
-            [set_new, _header(ac2data.T_TEXTURE_SET, label + "_Set", set_new, renum(tmpl["set_bytes"][tmpl["set_fields"]:]))],
-        ]
-        mat_maps[mkey] = maps_used
-        mat_kind[mkey] = mtype
-        mat_ids[mkey] = mat_new
-        return mat_new, mtype
-
-    # Load all placed assets (cached per (folder, solid, climb_mode)) and expand multi-chunk parts
-    asset_cache = {}
-    expanded = []  # [(place_dict, part_dict, unique_name, solid, climb_mode, cell)]
-
-    def cell_of_xy(x, y):
-        ox, oy, cs, cols = grid
-        cx = int(np.floor((x - ox) / cs))
-        cy = int(np.floor((y - oy) / cs))
-        cx = max(0, min(cols - 1, cx))
-        cy = max(0, min(cols - 1, cy))
-        return cy * cols + cx
-
-    used_names = set()
-    for pi, pl in enumerate(usable_places):
-        folder = folders[pl["key"]]
-        solid = bool(pl.get("solid", True)) or (vis_t is None)
-        climb_mode = library.climb_of(pl) if solid else "none"
-        ckey = (folder, solid, climb_mode)
-        if ckey not in asset_cache:
-            asset_cache[ckey] = _load_asset_parts(folder, solid, climb_mode)
-        parts = asset_cache[ckey]
-        if not parts:
-            continue
-        M4 = np.asarray(pl["matrix"], dtype=np.float64).reshape(4, 4)
-        base_nm = _sanitize_name(pl.get("group") or parts[0]["part_name"], "AC2_Prop")
-        for k, a in enumerate(parts):
-            t_pos = M4[3, :3] - a["shift"] @ M4[:3, :3]
-            cell = cell_of_xy(float(t_pos[0]), float(t_pos[1]))
-            nm = f"{base_nm}_{pi:03d}" + (f"_p{k}" if len(parts) > 1 else "")
-            while nm in used_names:
-                nm += "x"
-            used_names.add(nm)
-            expanded.append((pl, a, nm, solid, climb_mode, cell, M4, t_pos, (ckey, k)))
-
-    if not expanded:
-        raise ValueError("No drawable geometry remained in the placed assets.")
-
-    # Enforce 14-bit climbing edge budget per cell
-    edge_sums = {}
-    for _pl, a, _nm, solid, _cm, cell, _M4, _tpos, _gk in expanded:
-        if solid and a["edges"]:
-            edge_sums[cell] = edge_sums.get(cell, 0) + len(a["edges"])
-    worst_edges = max(edge_sums.values()) if edge_sums else 0
-    if worst_edges > CELL_EDGE_BUDGET:
-        scale = CELL_EDGE_BUDGET / float(worst_edges)
-        trimmed = set()
-        for _pl, a, _nm, solid, _cm, _cell, _M4, _tpos, _gk in expanded:
-            if not solid or not a["edges"] or id(a) in trimmed:
-                continue
-            trimmed.add(id(a))
-            keep = max(1, int(len(a["edges"]) * scale))
-            a["edges"] = sorted(a["edges"], key=lambda e: -np.linalg.norm(np.asarray(e[1]) - e[0]))[:keep]
-        warnings.append(f"climbing edges capped to {CELL_EDGE_BUDGET}/cell (was {worst_edges}, AC2 14-bit limit)")
-
-    # Build instanced Mesh / MeshShape and per-placement Entity
-    per_cell, shared_geo = {}, {}
-    placed_out, created_uids = [], []
-    n_solid = 0
-
-    for pl, a, nm, solid, _cm, cell, M4, t_pos, geo_key in expanded:
-        raw_mats, mtypes, mkeys = [], [], []
-        for mk in a["keys"]:
-            mid, mt = get_material(a, mk)
-            raw_mats.append(mid)
-            mtypes.append(mt)
-            mkeys.append((a["images"].get(mk, ""), a["labels"].get(mk, mk)))
-        _, _, ordered_mats, _, _, _ = order_submeshes(a["groups"], b"", raw_mats, mtypes, shadow=True)
-
-        if geo_key not in shared_geo:
-            mesh_id = fresh()
-            mesh_b = build_mesh(
-                solid_t["mesh_bytes"], nm + "_LOD0", mesh_id, a["vb"], a["ib"],
-                len(a["V"]), len(a["Tr"]), a["groups"], raw_mats, mtypes, shadow=True,
+        def get_material(a, mk):
+            mkey = (a["images"].get(mk, ""), a["labels"].get(mk, mk))
+            if mkey in mat_ids:
+                return mat_ids[mkey], mat_kind[mkey]
+            label = a["labels"][mk]
+            mtype, pf, w, h, mips, px = _encode_texture(
+                a["images"].get(mk, ""), label, alpha_t is not None, blend_t is not None, tex_fmt,
             )
-            dep_rows = [[mesh_id, mesh_b]]
-            shape_id = None
-            if solid:
-                shape_id = fresh()
-                shape_b, _clen = build_shape(solid_t["shape_bytes"], nm + "_Shape", shape_id, a["CV"], a["CT"])
-                dep_rows.append([shape_id, shape_b])
-            shared_geo[geo_key] = (mesh_id, shape_id, dep_rows)
-        mesh_id, shape_id, _deps = shared_geo[geo_key]
+            if mtype == 2 and blend_t is not None and pf in tex_fmt:
+                tmpl = blend_t
+                rk = tex_fmt[pf]
+            elif mtype == 1 and alpha_t is not None and pf in tex_fmt:
+                tmpl = alpha_t
+                rk = tex_fmt[pf]
+            else:
+                mtype = 0
+                tmpl = opaque_t
+                rk = tex_fmt[3]
 
-        src_t = solid_t if solid else vis_t
-        ids = [fresh() for _ in src_t["old"]]
-        te = bytearray(src_t["te0"])
-        for x, y in zip(src_t["old"], ids):
-            te = bytearray(bytes(te).replace(struct.pack("<I", x), struct.pack("<I", y)))
-        te = bytearray(bytes(te).replace(struct.pack("<I", src_t["mesh"]), struct.pack("<I", mesh_id)))
-        if solid:
-            te = bytearray(bytes(te).replace(struct.pack("<I", solid_t["shape"]), struct.pack("<I", shape_id)))
-            n_solid += 1
+            did = fresh()
+            _add_texture_record(img, plain, rk, did, label + "_DiffuseMap", px, (w, h, mips))
+            new_maps.append(did)
+            mat_new, set_new = fresh(), fresh()
+            repl = {tmpl["id"]: mat_new, tmpl["set_id"]: set_new, tmpl["maps"]["_DiffuseMap"][0]: did}
+            maps_used = [did]
+            for suf in ("_NormalMap", "_SpecularMap"):
+                if suf in tmpl["maps"] and suf in shared:
+                    repl[tmpl["maps"][suf][0]] = shared[suf]
+                    maps_used.append(shared[suf])
 
-        nm_b = nm.encode("ascii")
-        te = bytearray(te[:12]) + nm_b + te[12 + struct.unpack_from("<I", te, 8)[0]:]
-        struct.pack_into("<I", te, 8, len(nm_b))
-        body = 12 + len(nm_b) + 10
+            def renum(b):
+                for x, y in repl.items():
+                    b = b.replace(struct.pack("<I", x), struct.pack("<I", y))
+                return b
 
-        m = list(struct.unpack_from("<16f", te, body))
-        m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
-        m[12], m[13], m[14] = float(t_pos[0]), float(t_pos[1]), float(t_pos[2])
-        m[3], m[7], m[11], m[15] = 0.0, 0.0, 0.0, 1.0
-        struct.pack_into("<16f", te, body, *m)
+            mat_rows[mkey] = [
+                [mat_new, _header(ac2data.T_MATERIAL, label, mat_new, renum(tmpl["bytes"][tmpl["fields"]:]))],
+                [set_new, _header(ac2data.T_TEXTURE_SET, label + "_Set", set_new,
+                                  renum(tmpl["set_bytes"][tmpl["set_fields"]:]))],
+            ]
+            mat_maps[mkey] = maps_used
+            mat_kind[mkey] = mtype
+            mat_ids[mkey] = mat_new
+            return mat_new, mtype
 
-        # Clear prebaked vertex colors in CompiledMeshInstance
-        c = te.find(templates.B_COMP_MESH_INST, body)
-        ncol = struct.unpack_from("<I", te, c + 10)[0]
-        te = te[:c + 9] + b"\x00" + struct.pack("<I", 0) + te[c + 14 + ncol:]
+        asset_cache = {}
+        expanded = []
+        for pi, pl in enumerate(usable_places):
+            folder = folders[pl["key"]]
+            solid = bool(pl.get("solid", True)) or (vis_t is None)
+            climb_mode = library.climb_of(pl) if solid else "none"
+            ckey = (folder, solid, climb_mode)
+            if ckey not in asset_cache:
+                asset_cache[ckey] = _load_asset_parts(folder, solid, climb_mode)
+            parts = asset_cache[ckey]
+            if not parts:
+                continue
+            M4 = np.asarray(pl["matrix"], dtype=np.float64).reshape(4, 4)
+            base_nm = _sanitize_name(pl.get("group") or parts[0]["part_name"], "AC2_Prop")
+            for k, a in enumerate(parts):
+                t_pos = M4[3, :3] - a["shift"] @ M4[:3, :3]
+                cell = cell_of_xy(float(t_pos[0]), float(t_pos[1]))
+                nm = f"{base_nm}_{pi:03d}" + (f"_p{k}" if len(parts) > 1 else "")
+                while nm in used_names:
+                    nm += "x"
+                used_names.add(nm)
+                expanded.append((pl, a, nm, solid, climb_mode, cell, M4, t_pos, (ckey, k)))
 
-        # Rewrite MeshInstanceMaterialInfo array to match ordered_mats
-        mi = te.find(templates.B_MAT_INFO, body) - 4
-        n_mi = struct.unpack_from("<I", te, mi - 4)[0]
-        el = bytes(te[mi:mi + 24])
-        te = (
-            te[:mi - 4] + struct.pack("<I", len(ordered_mats))
-            + b"".join(el.replace(struct.pack("<I", src_t["mat"]), struct.pack("<I", x)) for x in ordered_mats)
-            + te[mi + 24 * n_mi:]
+        n_solid_places = sum(1 for item in expanded if item[3])
+        req_merge = req.get("merge_physics")
+        merge_physics = (
+            bool(vis_t is not None)
+            and n_solid_places > 0
+            and (bool(req_merge) if req_merge is not None else (n_solid_places >= MERGE_PHYSICS_THRESHOLD))
         )
+        if merge_physics:
+            log(f"ac2 build: per-cell static physics merging enabled ({n_solid_places} solid placements)")
 
-        # Update BoundingVolume and ALWAYS clear FakeCellIndex = 0xFFFF
-        bv = te.find(ac2data.B_BOUNDING_VOL, body)
-        allp = np.vstack([a["V"], a["CV"]]) if solid else a["V"]
-        struct.pack_into("<6f", te, bv + 4, *allp.min(0), *allp.max(0))
-        struct.pack_into("<H", te, bv - 10, 0xFFFF)
+        # Enforce 14-bit climbing edge budget per cell
+        edge_sums = {}
+        for _pl, a, _nm, solid, _cm, cell, _M4, _tpos, _gk in expanded:
+            if solid and a["edges"]:
+                edge_sums[cell] = edge_sums.get(cell, 0) + len(a["edges"])
+        worst_edges = max(edge_sums.values()) if edge_sums else 0
+        if worst_edges > CELL_EDGE_BUDGET:
+            scale = CELL_EDGE_BUDGET / float(worst_edges)
+            trimmed = set()
+            for _pl, a, _nm, solid, _cm, _cell, _M4, _tpos, _gk in expanded:
+                if not solid or not a["edges"] or id(a) in trimmed:
+                    continue
+                trimmed.add(id(a))
+                keep = max(1, int(len(a["edges"]) * scale))
+                a["edges"] = sorted(a["edges"], key=lambda e: -np.linalg.norm(np.asarray(e[1]) - e[0]))[:keep]
+            warnings.append(f"climbing edges capped to {CELL_EDGE_BUDGET}/cell (was {worst_edges}, AC2 14-bit limit)")
 
-        if solid:
-            ic = te.find(ac2data.B_INERT, body)
-            te[ic + 136] = 0  # InertComponent::IsMerged = 0 so Havok always registers the RigidBody
-            te = write_guidance(te, body, a["edges"])
+        cell_col_acc = {}  # cell -> dict(verts=[], tris=[], v_count=0, edges=[])
+        cell_geos_added = {}  # cell -> set(geo_key)
+        cell_mkeys_added = {}  # cell -> set(mkey)
 
-        struct.pack_into("<I", te, 4, len(te) - len(nm_b) - 13)
+        for pl, a, nm, solid, _cm, cell, M4, t_pos, geo_key in expanded:
+            raw_mats, mtypes, mkeys = [], [], []
+            for mk in a["keys"]:
+                mid, mt = get_material(a, mk)
+                raw_mats.append(mid)
+                mtypes.append(mt)
+                mkeys.append((a["images"].get(mk, ""), a["labels"].get(mk, mk)))
+            _, _, ordered_mats, _, _, _ = order_submeshes(a["groups"], b"", raw_mats, mtypes, shadow=True)
 
-        pc = per_cell.setdefault(cell, dict(roots=[], geos=[], mkeys=[]))
-        pc["roots"].append([ids[0], te])
-        if geo_key not in pc["geos"]:
-            pc["geos"].append(geo_key)
-        for mk in mkeys:
-            if mk not in pc["mkeys"]:
-                pc["mkeys"].append(mk)
+            # When merge_physics is active, individual placements become visual-only entities and their world-space
+            # collision + climb edges are accumulated into the cell's merged static collision carrier!
+            own_physics = solid and not merge_physics
+            geo_slot = (geo_key, own_physics)
+            if geo_slot not in shared_geo:
+                mesh_id = fresh()
+                mesh_b = build_mesh(
+                    solid_t["mesh_bytes"], nm + "_LOD0", mesh_id, a["vb"], a["ib"],
+                    len(a["V"]), len(a["Tr"]), a["groups"], raw_mats, mtypes, shadow=True,
+                )
+                dep_rows = [[mesh_id, mesh_b]]
+                shape_id = None
+                if own_physics:
+                    shape_id = fresh()
+                    shape_b, _clen = build_shape(solid_t["shape_bytes"], nm + "_Shape", shape_id, a["CV"], a["CT"])
+                    dep_rows.append([shape_id, shape_b])
+                shared_geo[geo_slot] = (mesh_id, shape_id, dep_rows)
+            mesh_id, shape_id, dep_rows = shared_geo[geo_slot]
 
-        created_uids.append(struct.pack("<I", ids[0]).hex())
-        placed_out.append(dict(name=nm, matrix=m, solid=solid, cell=cell, uid=ids[0]))
+            if solid and merge_physics:
+                acc = cell_col_acc.setdefault(cell, dict(verts=[], tris=[], v_count=0, edges=[]))
+                rot = M4[:3, :3]
+                wv = a["CV"] @ rot + t_pos
+                acc["verts"].append(wv)
+                acc["tris"].append(a["CT"] + acc["v_count"])
+                acc["v_count"] += len(wv)
+                for ea, eb, en0, en1, esub in a["edges"]:
+                    rn0, rn1 = en0 @ rot, en1 @ rot
+                    ln0, ln1 = float(np.linalg.norm(rn0)), float(np.linalg.norm(rn1))
+                    if ln0 > 1e-6:
+                        rn0 = rn0 / ln0
+                    if ln1 > 1e-6:
+                        rn1 = rn1 / ln1
+                    acc["edges"].append((ea @ rot + t_pos, eb @ rot + t_pos, rn0, rn1, esub))
 
-    # Helper to create a new CellNNNNN_DataBlock when placing in an unpopulated cell
+            src_t = solid_t if own_physics else vis_t
+            ids = [fresh() for _ in src_t["old"]]
+            te = bytearray(src_t["te0"])
+            for x, y in zip(src_t["old"], ids):
+                te = bytearray(bytes(te).replace(struct.pack("<I", x), struct.pack("<I", y)))
+            te = bytearray(bytes(te).replace(struct.pack("<I", src_t["mesh"]), struct.pack("<I", mesh_id)))
+            if own_physics:
+                te = bytearray(bytes(te).replace(struct.pack("<I", solid_t["shape"]), struct.pack("<I", shape_id)))
+                n_solid_bodies += 1
+
+            nm_b = nm.encode("ascii")
+            te = bytearray(te[:12]) + nm_b + te[12 + struct.unpack_from("<I", te, 8)[0]:]
+            struct.pack_into("<I", te, 8, len(nm_b))
+            body = 12 + len(nm_b) + 10
+
+            m = list(struct.unpack_from("<16f", te, body))
+            m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
+            m[12], m[13], m[14] = float(t_pos[0]), float(t_pos[1]), float(t_pos[2])
+            m[3], m[7], m[11], m[15] = 0.0, 0.0, 0.0, 1.0
+            struct.pack_into("<16f", te, body, *m)
+
+            c = te.find(templates.B_COMP_MESH_INST, body)
+            ncol = struct.unpack_from("<I", te, c + 10)[0]
+            te = te[:c + 9] + b"\x00" + struct.pack("<I", 0) + te[c + 14 + ncol:]
+
+            mi = te.find(templates.B_MAT_INFO, body) - 4
+            n_mi = struct.unpack_from("<I", te, mi - 4)[0]
+            el = bytes(te[mi:mi + 24])
+            te = (
+                te[:mi - 4] + struct.pack("<I", len(ordered_mats))
+                + b"".join(el.replace(struct.pack("<I", src_t["mat"]), struct.pack("<I", x)) for x in ordered_mats)
+                + te[mi + 24 * n_mi:]
+            )
+
+            bv = te.find(ac2data.B_BOUNDING_VOL, body)
+            allp = np.vstack([a["V"], a["CV"]]) if own_physics else a["V"]
+            struct.pack_into("<6f", te, bv + 4, *allp.min(0), *allp.max(0))
+            struct.pack_into("<H", te, bv - 10, 0xFFFF)
+
+            if own_physics:
+                ic = te.find(ac2data.B_INERT, body)
+                te[ic + 136] = 0
+                te = write_guidance(te, body, a["edges"])
+
+            struct.pack_into("<I", te, 4, len(te) - len(nm_b) - 13)
+
+            ce = edit_of(cell)
+            ce["roots"].append([ids[0], te])
+            if geo_slot not in cell_geos_added.setdefault(cell, set()):
+                cell_geos_added[cell].add(geo_slot)
+                ce["deps"].extend(dep_rows)
+            for mk in mkeys:
+                if mk not in cell_mkeys_added.setdefault(cell, set()):
+                    cell_mkeys_added[cell].add(mk)
+                    ce["deps"].extend(mat_rows[mk])
+                    for tx in mat_maps[mk]:
+                        ce["links"].setdefault(tx, 2)
+            for ex, ek in ext_links.items():
+                ce["links"].setdefault(ex, ek)
+
+            created_uids.append(struct.pack("<I", ids[0]).hex())
+            placed_out.append(dict(name=nm, matrix=m, solid=own_physics, cell=cell, uid=ids[0]))
+
+        # Emit 1-2 static merged collision + climb carrier entities per cell when merge_physics is enabled
+        if merge_physics and cell_col_acc:
+            # Tiny 1-triangle dummy mesh (hidden via Visual enabled=0) shared by all merged collision carriers
+            dummy_v = np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0]], dtype=np.float64)
+            dummy_t = np.array([[0, 1, 2]], dtype=np.int64)
+            dummy_uv = np.zeros((3, 2), dtype=np.float64)
+            dn, dt_, dh = vertex_frames(dummy_v, dummy_t, dummy_uv)
+            dvb, _ = vertex_buffer(dummy_v, dn, dt_, dh, dummy_uv)
+            dib = dummy_t.astype("<u2").tobytes()
+            # Reuse first created material for dummy mesh so no extra material is needed
+            first_mkey = next(iter(mat_ids))
+            dummy_mat_id = mat_ids[first_mkey]
+            dummy_mesh_id = fresh()
+            dummy_mesh_b = build_mesh(
+                solid_t["mesh_bytes"], "AC2_MergedCol_Dummy_LOD0", dummy_mesh_id, dvb, dib,
+                3, 1, [(0, 3, 0, 1)], [dummy_mat_id], [0], shadow=False,
+            )
+
+            ox, oy, cs, cols = grid
+            for cell, acc in sorted(cell_col_acc.items()):
+                W_V = np.vstack(acc["verts"])
+                W_T = np.vstack(acc["tris"])
+                cx = ox + (cell % cols + 0.5) * cs
+                cy = oy + (cell // cols + 0.5) * cs
+                cz = float(W_V[:, 2].min())
+                origin = np.array([cx, cy, cz], dtype=np.float64)
+                LV = W_V - origin
+                c_chunks = _chunks(LV, W_T, COL_MERGE_VERT_BUDGET)
+                local_edges = [
+                    (ea - origin, eb - origin, en0, en1, esub)
+                    for ea, eb, en0, en1, esub in acc["edges"]
+                ]
+                ce = edit_of(cell)
+                ce["deps"].append([dummy_mesh_id, dummy_mesh_b])
+                if first_mkey not in cell_mkeys_added.setdefault(cell, set()):
+                    cell_mkeys_added[cell].add(first_mkey)
+                    ce["deps"].extend(mat_rows[first_mkey])
+                    for tx in mat_maps[first_mkey]:
+                        ce["links"].setdefault(tx, 2)
+
+                for ck, ch in enumerate(c_chunks):
+                    sub_t = W_T[ch]
+                    used_v = np.unique(sub_t)
+                    rm = np.full(len(LV), -1, np.int64)
+                    rm[used_v] = np.arange(len(used_v))
+                    cv, ct = LV[used_v], rm[sub_t]
+                    sh_id = fresh()
+                    cname = f"AC2_MergedCol_c{cell:05d}_{ck}"
+                    sh_b, _ = build_shape(solid_t["shape_bytes"], cname + "_Shape", sh_id, cv, ct)
+                    ce["deps"].append([sh_id, sh_b])
+
+                    ids = [fresh() for _ in solid_t["old"]]
+                    te = bytearray(solid_t["te0"])
+                    for x, y in zip(solid_t["old"], ids):
+                        te = bytearray(bytes(te).replace(struct.pack("<I", x), struct.pack("<I", y)))
+                    te = bytearray(bytes(te).replace(struct.pack("<I", solid_t["mesh"]), struct.pack("<I", dummy_mesh_id)))
+                    te = bytearray(bytes(te).replace(struct.pack("<I", solid_t["shape"]), struct.pack("<I", sh_id)))
+
+                    nm_b = cname.encode("ascii")
+                    te = bytearray(te[:12]) + nm_b + te[12 + struct.unpack_from("<I", te, 8)[0]:]
+                    struct.pack_into("<I", te, 8, len(nm_b))
+                    body = 12 + len(nm_b) + 10
+                    mat_id_m = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, cx, cy, cz, 1.0]
+                    struct.pack_into("<16f", te, body, *mat_id_m)
+
+                    # Disable Visual rendering on collision carrier (pure invisible physics + climb!)
+                    vp = te.find(ac2data.B_VISUAL, body)
+                    if vp >= 0:
+                        te[vp + 4] = 0
+
+                    c = te.find(templates.B_COMP_MESH_INST, body)
+                    ncol = struct.unpack_from("<I", te, c + 10)[0]
+                    te = te[:c + 9] + b"\x00" + struct.pack("<I", 0) + te[c + 14 + ncol:]
+                    mi = te.find(templates.B_MAT_INFO, body) - 4
+                    n_mi = struct.unpack_from("<I", te, mi - 4)[0]
+                    el = bytes(te[mi:mi + 24])
+                    te = (
+                        te[:mi - 4] + struct.pack("<I", 1)
+                        + el.replace(struct.pack("<I", solid_t["mat"]), struct.pack("<I", dummy_mat_id))
+                        + te[mi + 24 * n_mi:]
+                    )
+                    bv = te.find(ac2data.B_BOUNDING_VOL, body)
+                    struct.pack_into("<6f", te, bv + 4, *cv.min(0), *cv.max(0))
+                    struct.pack_into("<H", te, bv - 10, 0xFFFF)
+                    ic = te.find(ac2data.B_INERT, body)
+                    te[ic + 136] = 0
+                    te = write_guidance(te, body, local_edges if ck == 0 else [])
+                    struct.pack_into("<I", te, 4, len(te) - len(nm_b) - 13)
+
+                    ce["roots"].append([ids[0], te])
+                    n_solid_bodies += 1
+                    merged_carriers_out.append(dict(name=cname, uid=ids[0], shape_id=sh_id, cell=cell,
+                                                    tris=len(ct), matrix=mat_id_m))
+
+    # Helper to create a new CellNNNNN_DataBlock when placing/copying into an unpopulated cell
     def make_cell(cell):
         ti = info["cell_template_rec"]
         _l, t_data, t_first, _t = plain[ti]
@@ -940,7 +1362,6 @@ def build(req, log=print, out_root=None):
         key = key_t - t_cell + cell
         struct.pack_into("<I", gb, gf - 8, key)
 
-        new_rows = []
         if amb_o is not None:
             amb_id = fresh()
             ab = bytearray(t_data[amb_o[3]:amb_o[3] + amb_o[4]])
@@ -961,10 +1382,13 @@ def build(req, log=print, out_root=None):
             new_rows = [[key, bytes(gb)]]
 
         n_t = struct.unpack_from("<H", t_data, 0)[0]
+        ft_off = 2 + 10 * n_t
+        ft_len = struct.unpack_from("<I", t_data, ft_off)[0] if ft_off + 4 <= t_first else 0
+        ft_slice = t_data[ft_off:ft_off + 4 + ft_len] if ft_off + 4 + ft_len <= t_first else struct.pack("<I", 0)
         table = (
             struct.pack("<H", len(new_rows))
             + b"".join(struct.pack("<IIH", r[0], len(r[1]), 0xFFFF) for r in new_rows)
-            + t_data[2 + 10 * n_t:t_first]
+            + ft_slice
         )
         blob = b"".join(r[1] for r in new_rows)
         payload = struct.pack("<I", 0) + datafile.compress(table + blob, first_chunk=len(table), pack=True)[4:]
@@ -978,11 +1402,13 @@ def build(req, log=print, out_root=None):
         plain[ri] = (struct.pack("<I", 0), table + blob, len(table), b"")
         log(f"ac2 build: created {cname} (key 0x{key:08X})")
 
-    # Patch each touched cell
+    # 5. Apply all queued edits per cell
     cells_created = 0
+    total_unmerged = 0
     max_cell_objs = 0
     max_cell_mib = 0.0
-    for cell, pc in sorted(per_cell.items()):
+
+    for cell, ce in sorted(cell_edits.items()):
         rname = f"Cell{cell:05d}_DataBlock"
         if rname not in rec_of:
             make_cell(cell)
@@ -991,21 +1417,79 @@ def build(req, log=print, out_root=None):
         c_links, c_data, c_first, c_tail = plain[ri]
         c_objs = list(templates.raw_objects(c_data, c_first))
         rows = [[o[0], bytearray(c_data[o[3]:o[3] + o[4]])] for o in c_objs]
-        have = {o[0] for o in c_objs}
-        g_body = c_objs[0][5] - c_objs[0][3]
+
+        # Apply moves and inline moves/removes on existing rows
+        unmerge_uids = set(ce["removes"]) | set(ce["moves"])
+        for row in rows:
+            oid = row[0]
+            if oid in ce["moves"]:
+                row[1] = _set_entity_matrix_and_flags(row[1], _fields_at(row[1]), ce["moves"][oid], clear_merged=True)
+            if oid in ce["inline_moves"] or oid in ce["inline_removes"]:
+                eb = bytearray(row[1])
+                b0 = _fields_at(eb)
+                pos = b0 + 64
+                imoves = ce["inline_moves"].get(oid, {})
+                irems = ce["inline_removes"].get(oid, set())
+                while True:
+                    k = eb.find(ac2data.B_ENTITY, pos)
+                    if k < 0:
+                        break
+                    if k >= 6 and eb[k - 6:k - 4] == ac2data.UID_MARK and k + 68 <= len(eb):
+                        c_oid = struct.unpack_from("<I", eb, k - 4)[0]
+                        if c_oid in imoves:
+                            M4 = np.asarray(imoves[c_oid], dtype=np.float64).reshape(4, 4)
+                            m = list(struct.unpack_from("<16f", eb, k + 4))
+                            m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
+                            m[12], m[13], m[14] = float(M4[3, 0]), float(M4[3, 1]), float(M4[3, 2])
+                            struct.pack_into("<16f", eb, k + 4, *m)
+                            unmerge_uids.add(c_oid)
+                        elif c_oid in irems:
+                            # Hide inline EntityGroup child cleanly (disable Visual + drop below world)
+                            struct.pack_into("<f", eb, k + 4 + 56, -500.0)
+                            vp = eb.find(ac2data.B_VISUAL, k + 68)
+                            if vp >= 0:
+                                eb[vp + 4] = 0
+                            unmerge_uids.add(c_oid)
+                        pos = k + 68
+                        continue
+                    pos = k + 4
+                row[1] = eb
+
+        # Prune any moved/removed entities out of this cell's MultiInertComponent (rebuilding its MOPP)
+        empty_carriers, n_pruned = _prune_multi_inert(rows, unmerge_uids)
+        total_unmerged += n_pruned
+        drop_roots = set(ce["removes"]) | empty_carriers
+
+        # Update GridCellDataBlock (remove dropped roots, then insert new roots in sorted order)
+        g_body = _fields_at(rows[0][1])
         ob = rows[0][1]
         n = struct.unpack_from("<I", ob, g_body)[0]
         gl = [struct.unpack_from("<HI", ob, g_body + 4 + 6 * k) for k in range(n)]
         end = g_body + 4 + 6 * n
         idx, cell_no = struct.unpack_from("<II", ob, end)
+
+        if drop_roots:
+            new_gl = []
+            removed_before_idx = 0
+            for k, (fl, gid) in enumerate(gl):
+                if gid in drop_roots:
+                    if k < idx:
+                        removed_before_idx += 1
+                else:
+                    new_gl.append((fl, gid))
+            gl = new_gl
+            idx = max(0, idx - removed_before_idx)
+            rows = [rows[0]] + [r for r in rows[1:] if r[0] not in drop_roots]
+
         heads = [x for _, x in gl[:idx]]
         is_sorted = (heads == sorted(heads))
-        for rid, rb in sorted(pc["roots"]):
+        for rid, rb in sorted(ce["roots"]):
             k = bisect.bisect(heads, rid) if is_sorted else len(heads)
             heads.insert(k, rid)
             gl.insert(k, (1, rid))
             rows.insert(1 + k, [rid, rb])
             idx += 1
+
         gnl = struct.unpack_from("<I", ob, 8)[0]
         ob = (
             ob[:g_body] + struct.pack("<I", len(gl))
@@ -1015,21 +1499,21 @@ def build(req, log=print, out_root=None):
         struct.pack_into("<I", ob, 4, len(ob) - gnl - 13)
         rows[0][1] = ob
 
-        deps = []
-        for gk in pc["geos"]:
-            deps += shared_geo[gk][2]
-        for mk in pc["mkeys"]:
-            deps += mat_rows[mk]
-        deps += [r for x, r in extra_rows.items() if x not in have]
-        rows += deps
+        have = {r[0] for r in rows}
+        for dep in ce["deps"]:
+            if dep[0] not in have:
+                rows.append(dep)
+                have.add(dep[0])
+        if usable_places or ce["deps"]:
+            for x, erow in extra_rows.items():
+                if x not in have:
+                    rows.append(erow)
+                    have.add(x)
 
         nl_ = struct.unpack_from("<I", c_links, 0)[0]
         L = dict(struct.unpack_from("<II", c_links, 4 + 8 * j) for j in range(nl_))
-        for mk in pc["mkeys"]:
-            for x in mat_maps[mk]:
-                L.setdefault(x, 2)
-        for x, lkind in ext_links.items():
-            L.setdefault(x, lkind)
+        for lx, lk in ce["links"].items():
+            L.setdefault(lx, lk)
         L_sorted = sorted(L.items())
         new_links = struct.pack("<I", len(L_sorted)) + b"".join(struct.pack("<II", x, y) for x, y in L_sorted)
 
@@ -1059,12 +1543,11 @@ def build(req, log=print, out_root=None):
         warnings.append(f"largest cell has {max_cell_objs} objects (AC2 safe ceiling ~10,000)")
     if max_cell_mib > CELL_MIB_WARN:
         warnings.append(f"largest cell is {max_cell_mib:.1f} MiB decompressed (AC2 tested safe up to ~74 MiB)")
-    if n_solid > RIGID_BODY_CAP:
-        warnings.append(f"{n_solid} new solid rigid bodies exceed AC2's 14-bit hkpRigidBody cap (16,383)")
-    if len(expanded) > 1500:
+    if n_solid_bodies > RIGID_BODY_CAP:
+        warnings.append(f"{n_solid_bodies} new solid rigid bodies exceed AC2's 14-bit hkpRigidBody cap (16,383)")
+    if len(placed_out) > 1500:
         warnings.append("large placement count: keep AC2DrawDistance installed (DrawListMultiplier >= 8)")
 
-    # Write output archive into <WORK>/edits/<map_stem>_<timestamp>/<basename>
     root = out_root or os.path.join(WORK, "edits")
     stem = os.path.splitext(os.path.basename(src))[0]
     stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -1075,52 +1558,104 @@ def build(req, log=print, out_root=None):
     forge_write.write(dest, img)
 
     dt = time.time() - t0
+    parts_summary = []
+    if moved_out:
+        parts_summary.append(f"{len(moved_out)} moved")
+    if removed_out:
+        parts_summary.append(f"{len(removed_out)} removed")
+    if copied_out:
+        parts_summary.append(f"{len(copied_out)} copied")
+    if placed_out:
+        parts_summary.append(f"{len(placed_out)} placed")
     report.append(
-        f"AC2 build: {len(expanded)} placed object(s) ({len(shared_geo)} unique mesh(es), {len(mat_ids)} material(s), "
-        f"{len(new_maps)} texture(s)) across {len(per_cell)} cell(s)"
+        f"AC2 build: {', '.join(parts_summary)} across {len(cell_edits)} cell(s)"
         + (f" ({cells_created} new)" if cells_created else "")
+        + (f"; {total_unmerged} un-merged from MultiInertComponent" if total_unmerged else "")
     )
+    if merged_carriers_out:
+        report.append(
+            f"static physics merged: {len(merged_carriers_out)} carrier rigid body(ies) "
+            f"({sum(c['tris'] for c in merged_carriers_out):,} collision tris) replacing {len(placed_out)} individual bodies"
+        )
     report.append(
-        f"limits: max cell {max_cell_objs} objects / {max_cell_mib:.1f} MiB, {n_solid} new rigid bodies; "
+        f"limits: max cell {max_cell_objs} objects / {max_cell_mib:.1f} MiB, {n_solid_bodies} new rigid bodies; "
         f"output {os.path.getsize(dest) / 1e6:.1f} MB in {dt:.1f} s"
     )
+
+    new_shapes = {v[1] for v in shared_geo.values() if v[1] is not None} | {c["shape_id"] for c in merged_carriers_out}
     return dict(
         dest=dest, report=report, warnings=warnings, created=created_uids,
-        placed=placed_out, added=[p["name"] for p in placed_out],
+        placed=placed_out, added=[p["name"] for p in placed_out] + [c["name"] for c in copied_out],
         _new_mats=set(mat_ids.values()),
-        _new_shapes={v[1] for v in shared_geo.values() if v[1] is not None},
+        _new_shapes=new_shapes,
+        _ac2_moves=moved_out,
+        _ac2_removes=removed_out,
+        _ac2_copies=copied_out,
+        _ac2_carriers=merged_carriers_out,
         _carry=None, _moved=set(), _riders=None, _dropped=None, _plugs=None,
     )
 
 
-def verify(dest, placed, log=print, new_mats=None, new_shapes=None):
+def verify(dest, placed, log=print, new_mats=None, new_shapes=None,
+           moves=None, removes=None, copies=None, carriers=None):
     """Read-back verification of a built AC2 .forge archive -> (ok, [check_lines])."""
     log(f"ac2 verify: reading back {os.path.basename(dest)}...")
     md = ac2data.load(dest, use_cache=False, log=lambda *_a: None)
     by_name = {e.name: e for e in md.entities}
-    missing = []
-    bad_pos = []
-    no_mesh = []
-    for p in placed:
+    by_uid = {struct.unpack("<I", e.uid)[0]: e for e in md.entities}
+
+    missing, bad_pos, no_mesh, still_present = [], [], [], []
+    for p in (placed or ()):
         e = by_name.get(p["name"])
         if e is None:
             missing.append(p["name"])
             continue
         if e.mesh is None:
             no_mesh.append(p["name"])
-        dx = abs(e.matrix[12] - p["matrix"][12])
-        dy = abs(e.matrix[13] - p["matrix"][13])
-        dz = abs(e.matrix[14] - p["matrix"][14])
-        if max(dx, dy, dz) > 0.05:
+        if max(abs(e.matrix[12 + k] - p["matrix"][12 + k]) for k in range(3)) > 0.05:
             bad_pos.append(p["name"])
 
-    # Verify binary invariants on touched cells: FakeCellIndex == 0xFFFF, IsMerged == 0, and zero dangling refs
-    wanted_uids = {p["uid"]: p["solid"] for p in placed}
+    for cp in (copies or ()):
+        e = by_uid.get(cp["uid"])
+        if e is None:
+            missing.append(cp["name"])
+            continue
+        if max(abs(e.matrix[12 + k] - cp["matrix"][12 + k]) for k in range(3)) > 0.05:
+            bad_pos.append(cp["name"])
+
+    for mv in (moves or ()):
+        e = by_uid.get(mv["uid"])
+        if e is None:
+            missing.append(f"0x{mv['uid']:08X}")
+            continue
+        if max(abs(e.matrix[12 + k] - mv["matrix"][12 + k]) for k in range(3)) > 0.05:
+            bad_pos.append(e.name)
+
+    for rm in (removes or ()):
+        if not rm.get("inline") and rm["uid"] in by_uid:
+            still_present.append(f"0x{rm['uid']:08X}")
+
+    # Binary invariant checks on all touched cells
+    wanted_entities = {}
+    for p in (placed or ()):
+        wanted_entities[p["uid"]] = p["solid"]
+    for cp in (copies or ()):
+        wanted_entities[cp["uid"]] = None  # check IsMerged=0 if InertComponent present
+    for mv in (moves or ()):
+        if not mv.get("inline"):
+            wanted_entities[mv["uid"]] = None
+    for cr in (carriers or ()):
+        wanted_entities[cr["uid"]] = True
+
+    touched_cells = set()
+    for seq in (placed, copies, moves, removes, carriers):
+        for item in (seq or ()):
+            touched_cells.add(f"Cell{item['cell']:05d}_DataBlock")
+
     bad_fake = 0
     bad_merged = 0
     dangling_refs = []
     checked_bin = 0
-    touched_cells = {f"Cell{p['cell']:05d}_DataBlock" for p in placed}
     img = forge_write.ArchiveImage.read(dest)
     key2rec = {templates.record_key(sf): i for i, sf in enumerate(img.files)}
     for sf in img.files:
@@ -1139,13 +1674,18 @@ def verify(dest, placed, log=print, new_mats=None, new_shapes=None):
         for oid, nm, kind, at, sz, _body in c_objs:
             blob = d[at:at + sz]
             b0 = _fields_at(blob)
-            if kind == ac2data.T_ENTITY and oid in wanted_uids:
+            if kind == ac2data.T_ENTITY and oid in wanted_entities:
                 bv = blob.find(ac2data.B_BOUNDING_VOL, b0)
-                if bv < 0 or struct.unpack_from("<H", blob, bv - 10)[0] != 0xFFFF:
-                    bad_fake += 1
-                if wanted_uids[oid]:
-                    ic = blob.find(ac2data.B_INERT, b0)
+                if bv >= b0 + 10 and abs(struct.unpack_from("<f", blob, bv - 8)[0] - 1.0) < 1e-3:
+                    if struct.unpack_from("<H", blob, bv - 10)[0] != 0xFFFF:
+                        bad_fake += 1
+                ic = blob.find(ac2data.B_INERT, b0)
+                want_solid = wanted_entities[oid]
+                if want_solid is True:
                     if ic < 0 or blob[ic + 136] != 0:
+                        bad_merged += 1
+                elif ic >= 0 and bv > ic and bv - ic == 176 and blob[ic + 131] == 0x05:
+                    if blob[ic + 136] != 0:
                         bad_merged += 1
                 checked_bin += 1
             elif kind == ac2data.T_MATERIAL and (new_mats is not None and oid in new_mats):
@@ -1168,26 +1708,29 @@ def verify(dest, placed, log=print, new_mats=None, new_shapes=None):
                             cid = struct.unpack("<I", cm)[0]
                             if cid not in by_id:
                                 dangling_refs.append(f"{rn}/{nm}: missing CollisionMaterial 0x{cid:08X}")
-                # Check exact byte layout of MeshShape tail: Materials -> u32 0 -> CollisionFilterInfo -> Layer -> Min/Max AABB
                 cfi = blob.find(ac2data.B_CFI, b0)
                 if cfi < b0 + 4 or blob[cfi - 4:cfi] != b"\x00\x00\x00\x00":
                     dangling_refs.append(f"{rn}/{nm}: missing 4-byte prefix before CollisionFilterInfo")
 
-    ok = (not missing and not no_mesh and not bad_pos and bad_fake == 0 and bad_merged == 0
-          and not dangling_refs and checked_bin == len(placed))
+    ok = (not missing and not no_mesh and not bad_pos and not still_present
+          and bad_fake == 0 and bad_merged == 0 and not dangling_refs
+          and checked_bin == len(wanted_entities))
     lines = [
-        f"read-back: {len(placed) - len(missing)}/{len(placed)} placed entities found, "
-        f"{len(placed) - len(no_mesh)}/{len(placed)} with valid meshes",
-        f"AC2 invariants: {checked_bin}/{len(placed)} checked (FakeCellIndex=0xFFFF: "
+        f"read-back: {len(placed or ()) - len([x for x in missing if x in {p['name'] for p in (placed or ())}])}/{len(placed or ())} placed, "
+        f"{len(moves or ())} moved, {len(copies or ())} copied, {len(removes or ())} removed"
+        + (f", {len(carriers)} merged physics carrier(s)" if carriers else ""),
+        f"AC2 invariants: {checked_bin}/{len(wanted_entities)} checked (FakeCellIndex=0xFFFF: "
         f"{'OK' if bad_fake == 0 else f'{bad_fake} BAD'}, IsMerged=0: {'OK' if bad_merged == 0 else f'{bad_merged} BAD'}, "
         f"refs: {'OK' if not dangling_refs else f'{len(dangling_refs)} DANGLING'})",
     ]
-    if dangling_refs:
-        lines.append(f"DANGLING REFS: {dangling_refs[:5]}")
     if missing:
         lines.append(f"MISSING entities: {missing[:5]}")
     if no_mesh:
         lines.append(f"NO MESH entities: {no_mesh[:5]}")
     if bad_pos:
         lines.append(f"POSITION MISMATCH: {bad_pos[:5]}")
+    if still_present:
+        lines.append(f"STILL PRESENT after remove: {still_present[:5]}")
+    if dangling_refs:
+        lines.append(f"DANGLING REFS: {dangling_refs[:5]}")
     return ok, lines
