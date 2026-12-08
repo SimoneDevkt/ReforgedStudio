@@ -350,8 +350,48 @@ class AC3Backend(Backend):
         )
 
 
+class ACRSPBackend(Backend):
+    """Native Revelations SP viewer; editing stays disabled until validated."""
+
+    game = "ACR"
+    edition = "SP"
+    kind = "acr_sp"
+
+    def matches(self, path):
+        import acrlib
+        return acrlib.is_acr(path)
+
+    def list_maps(self, title_fn):
+        import acrlib
+        prof = self.profile()
+        return [dict(m, kind=self.kind, section=prof.title, tag=prof.short,
+                     game=self.game, edition=self.edition, library=False)
+                for m in acrlib.sp_maps()]
+
+    def open_map(self, path, title_fn, log=print):
+        import acrlib
+        import acr_sp
+        result = acr_sp.run_viewer("open", path, log=log)
+        return self.open_meta(path, acrlib.title(path), result["cache"], result["skipped"])
+
+    def climb_data(self, path, log=print):
+        import acr_sp
+        return acr_sp.run_viewer("climb", path, log=log)
+
+    def select_building(self, path, uids, current, removed, log=print):
+        import acr_sp
+        return acr_sp.run_viewer("select_building", path, log=log,
+                                 uids=uids, current=current, removed=removed)
+
+    def status(self, archive):
+        inst = self.profile().install()
+        return dict(live=archive, exists=os.path.exists(archive), original=True,
+                    release=archive, game=inst["root"], exe=inst["exe"],
+                    from_release=True, readonly=True, game_key=self.game)
+
+
 _DEFAULT = AC3Backend()
-_BACKENDS = [AC2Backend(), ACBSPBackend()]
+_BACKENDS = [ACRSPBackend(), AC2Backend(), ACBSPBackend()]
 
 
 def register(backend):

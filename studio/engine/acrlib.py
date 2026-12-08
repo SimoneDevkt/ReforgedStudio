@@ -37,9 +37,13 @@ FRIENDLY = {"ACFE_Masyaf": "Masyaf", "ACFE_Constantinople": "Constantinople", "A
 
 
 def root():
-    """Revelations' install folder (its singleplayer archives and ACRSP.exe), or None."""
+    """Revelations' SP install folder, even when multiplayer is absent."""
     try:
-        r = games.profile("ACR").install()["root"]
+        inst = games.profile("ACR", "SP").install()
+        if inst.get("found"):
+            return inst["mp_dir"]
+        # Legacy configurations may store only the multiplayer directory.
+        r = games.profile("ACR", "MP").install()["root"]
     except Exception:  # noqa: BLE001 - no profile / config: no Revelations
         return None
     return r if r and os.path.exists(os.path.join(r, EXE)) else None

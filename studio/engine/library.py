@@ -77,7 +77,8 @@ SOLID_LAYER = 1
 
 def _stamp(archive):
     st = os.stat(archive)
-    return f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}"
+    identity = hashlib.sha256(os.path.normcase(os.path.abspath(archive)).encode()).hexdigest()[:16]
+    return f"{os.path.basename(archive)}_{identity}_{st.st_size}_{st.st_mtime_ns}"
 
 
 def index_path(archive):

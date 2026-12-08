@@ -115,7 +115,8 @@ def use_schema_of(exe):
     global _SCHEMA, _TEX_TAG
     stem = os.path.splitext(os.path.basename(exe))[0]
     _SCHEMA = schema_of(exe, stem)
-    _TEX_TAG = "_" + stem           # (its textures apart: Revelations' SP and MP both have DataPC_ACFE_Constantinople)
+    st = os.stat(exe)
+    _TEX_TAG = f"_{stem}_{st.st_size}_{st.st_mtime_ns}_s{SCHEMA_VERSION}"
     return _SCHEMA
 
 
@@ -288,7 +289,9 @@ def _entity(S, name, o, group=None, record="", layer=None):
 
 def load(archive, use_cache=True, log=print):
     st = os.stat(archive)
-    key = f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_v{CACHE_VERSION}.pkl"
+    import hashlib
+    identity = hashlib.sha256(os.path.normcase(os.path.abspath(archive)).encode()).hexdigest()[:16]
+    key = f"{os.path.basename(archive)}_{identity}{_TEX_TAG}_{st.st_size}_{st.st_mtime_ns}_v{CACHE_VERSION}.pkl"
     cpath = os.path.join(CACHE, key)
     if use_cache and os.path.exists(cpath):
         with open(cpath, "rb") as f:
@@ -300,7 +303,8 @@ def load(archive, use_cache=True, log=print):
     md = MapData(os.path.abspath(archive))
     lods, raw_meshes, skipped, kinds = {}, {}, {}, {}
     mesh_mats, material_set, tex_sets, textures = {}, {}, {}, {}
-    tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0] + _TEX_TAG)
+    tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0]
+                           + _TEX_TAG + "_" + identity + f"_{st.st_size}_{st.st_mtime_ns}")
     os.makedirs(tex_dir, exist_ok=True)
 
     def skip(reason):

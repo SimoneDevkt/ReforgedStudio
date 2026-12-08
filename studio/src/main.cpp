@@ -737,7 +737,7 @@ struct App {
             from_release = r.value("from_release", true);
             game_exe = r.value("exe", std::string());
             release_file = r.value("release", std::string());
-            live_state = r.value("readonly", false) ? "Assassin's Creed II (read-only viewport mode)"
+            live_state = r.value("readonly", false) ? "Read-only viewport mode"
                          : !r.value("exists", false) ? "the game has no such file"
                          : r.value("original", false) ? "the game has the release's map (original)"
                                                        : "the game has a changed map (a test build is installed)";
