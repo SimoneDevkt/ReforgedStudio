@@ -214,6 +214,10 @@ def _detect_layout_uncached(ap):
         except Exception:  # noqa: BLE001
             pass
 
+    # AC3 multiplayer archives share the v25 texture layout with ACB SP, so the sniff below would misread them.
+    if os.path.basename(nc).startswith("datapc_ac3mp_"):
+        return None
+
     # Binary sniff: inspect TextureMap (CompiledTextureMap@78 => AC2; @82 + 61B footer => ACB SP)
     # and Entity matrix offset (fields+0 => AC2; fields+1 => ACB SP).
     try:
