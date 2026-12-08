@@ -331,10 +331,13 @@ def load(archive, use_cache=True, log=print):
         try:
             o = C.decode(body).obj
         except DecodeError:
-            if cls in ("Entity", "EntityGroup") and len(body) >= 74 and body[:2] == UID_MARK:
-                # still placed: the GlobalMatrix is the first field (body +10). Spawn points land here (their Scene
-                # component's PlayerActor uses a hand-written serializer the codec doesn't cover)
-                m = struct.unpack_from("<16f", body, 10)
+            # ACR BaseEntity has a Hierarchy pointer BEFORE GlobalMatrix. Only
+            # a null (status 3) pointer makes the +11 fallback unambiguous.
+            acr_sp = _TEX_TAG.startswith("_ACRSP_")
+            mat_off = 11 if acr_sp else 10
+            if (cls in ("Entity", "EntityGroup") and len(body) >= mat_off + 64 and body[:2] == UID_MARK
+                    and (not acr_sp or body[10] == 3)):
+                m = struct.unpack_from("<16f", body, mat_off)
                 md.entities.append(Entity(name, body[2:6], m, None, None, [], ["(not decoded)"], None, rec_name,
                                           layer))
             skip(f"{cls} not decodable")

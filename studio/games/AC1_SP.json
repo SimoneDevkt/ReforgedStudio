@@ -1,0 +1,25 @@
+{
+ "game": "AC1", "edition": "SP", "title": "Assassin's Creed (Director's Cut)", "short": "AC1",
+ "install": {
+  "guesses": ["%PF86%\\Steam\\steamapps\\common\\Assassins Creed",
+              "%PF86%\\Steam\\steamapps\\common\\Assassin's Creed",
+              "%PF86%\\Ubisoft\\Ubisoft Game Launcher\\games\\Assassin's Creed",
+              "%PF86%\\Ubisoft\\Assassin's Creed"],
+  "mp_subdir": "", "exe": "AssassinsCreed_Dx9.exe",
+  "markers": ["DataPC.forge", "AssassinsCreed_Dx9.exe"]
+ },
+ "container": {"version": 25, "compression": "lzo1x", "id_size": 4, "write": null},
+ "schema": {"from": "native", "layout": "ac1_sp"},
+ "archives": {
+  "shared": ["DataPC.forge", "DataPC_Common.forge", "DataPC_Extra.forge", "DataPC_StreamedSounds.forge"],
+  "map_prefix": "DataPC_", "map_suffix": ".forge", "map_exclude": ["DataPC_Map_Menu"]
+ },
+ "maps": {"prefixes": []},
+ "capabilities": {
+  "open": true, "source": false, "build": true, "install": true,
+  "characters": false, "sp_areas": false, "import_source": false, "import_target": false,
+  "navmesh": false, "blend": false, "gameplay": false, "map_settings": false,
+  "ground": false, "spawns": false, "live": false, "climb": true,
+  "fake_cell_min": 0, "test_hint": "{title}"
+ }
+}

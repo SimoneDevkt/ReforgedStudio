@@ -68,8 +68,9 @@ class _W:
         self.f.write(np.ascontiguousarray(a, dtype=dtype).tobytes())
 
 
-def write(archive, md=None, log=print, is_ac2=False, tag=None):
+def write(archive, md=None, log=print, is_ac2=False, tag=None, fixed_uids=None):
     """-> path of the archive's scene cache, made if missing."""
+    fixed_uids = fixed_uids or set()
     out = cache_path(archive, is_ac2=is_ac2, tag=tag)
     if os.path.exists(out):
         return out
@@ -116,8 +117,10 @@ def write(archive, md=None, log=print, is_ac2=False, tag=None):
             flags |= F_SPAWN | (F_START if sp.kind[0] == spawns.START else 0)
             note = spawns.kind_label(tuple(sp.kind)) + " - used in " + ", ".join(
                 spawns.mode_label(r) for r in sp.modes(sinfo))
-        if e.components == ["(not decoded)"]:
+        if e.components == ["(not decoded)"] or e.uid in fixed_uids:
             flags |= F_FIXED
+            if e.uid in fixed_uids and not note:
+                note = "Not eligible for the experimental ACR SP static editor"
         if per_mode:
             flags |= F_MODE
         if not e.group and e.name in heads:

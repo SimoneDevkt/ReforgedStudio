@@ -3109,6 +3109,7 @@ struct App {
     // been gone 20 s (its Uplay check exits and is relaunched twice at every start), the original goes back
     void test_in_game() {
         if (!scene || workspace) { status = "Open a map first"; return; }
+        if (!scene_caps.install) { status = "Test in game is not supported for this map yet"; return; }
         std::wstring proc = widen(scene_caps.exe_name.empty() ? "AC3MP.exe" : scene_caps.exe_name);
         std::string gname = scene_caps.game_short.empty() ? scene_caps.game : scene_caps.game_short;
         if (tg_state) { status = "Already testing - quit " + gname + " (the original comes back) or Build > Stop testing"; return; }
@@ -3195,6 +3196,8 @@ struct App {
         status = "Test in game: the game closed - the original map is back";
     }
     void install_build(bool confirmed = false) {
+        if (scene && !scene_caps.install) { status = "Install is not supported for this map yet"; return; }
+        if (scene && (scene_caps.game == "AC1" || scene_caps.game == "ACR") && !build_ok) { status = "Build a verified map first"; return; }
         if (last_dest.empty() || engine.busy()) return;
         if (!from_release && !confirmed) { ask_install = true; return; }
         engine.request("install", {{"dest", last_dest}}, [this](bool ok, const json& r, const std::string& e) {
@@ -3206,6 +3209,7 @@ struct App {
 
     void restore_original() {
         if (!scene || engine.busy()) return;
+        if (!scene_caps.install) { status = "Restore is not supported for this map yet"; return; }
         engine.request("restore", {{"archive", scene->archive}}, [this](bool ok, const json& r, const std::string& e) {
             status = ok ? "The game's map is the original again (" + base_name(r.value("original", std::string())) + ")"
                         : "Restore failed: " + e;

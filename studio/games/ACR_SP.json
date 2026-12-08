@@ -6,7 +6,7 @@
               "%PF86%\\Ubisoft\\Assassin's Creed Revelations"],
   "mp_subdir": "", "exe": "ACRSP.exe", "markers": ["DataPC.forge", "ACRSP.exe"]
  },
- "container": {"version": 25, "compression": "lzo2a", "id_size": 4, "write": null},
+ "container": {"version": 25, "compression": "lzo2a", "id_size": 4, "write": "forge25"},
  "schema": {"from": "exe", "layout": "ac3"},
  "archives": {
   "shared": ["DataPC.forge", "DataPC_extra.forge"],
@@ -14,7 +14,7 @@
  },
  "maps": {"prefixes": ["ACFE_", "LGS_", "EXO_"]},
  "capabilities": {
-  "open": true, "source": true, "build": false, "install": false,
+  "open": true, "source": true, "build": true, "install": true,
   "characters": false, "sp_areas": false, "import_target": false, "import_source": false,
   "navmesh": false, "blend": false, "gameplay": false, "map_settings": false,
   "ground": false, "spawns": false, "live": false, "climb": true,

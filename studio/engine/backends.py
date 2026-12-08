@@ -351,7 +351,7 @@ class AC3Backend(Backend):
 
 
 class ACRSPBackend(Backend):
-    """Native Revelations SP viewer; editing stays disabled until validated."""
+    """Native Revelations SP editor with verified experimental static edits."""
 
     game = "ACR"
     edition = "SP"
@@ -360,6 +360,16 @@ class ACRSPBackend(Backend):
     def matches(self, path):
         import acrlib
         return acrlib.is_acr(path)
+
+    def can(self, cap):
+        if cap in ("build", "install"):
+            return os.environ.get("REFORGED_ACR_EXPERIMENTAL", "1") != "0"
+        return super().can(cap)
+
+    def capabilities(self):
+        caps = super().capabilities()
+        caps.update(build=self.can("build"), install=self.can("install"))
+        return caps
 
     def list_maps(self, title_fn):
         import acrlib
@@ -371,8 +381,14 @@ class ACRSPBackend(Backend):
     def open_map(self, path, title_fn, log=print):
         import acrlib
         import acr_sp
+        import acr_sp_edit
+        # Like AC3/AC2, do not base an edit on a previously installed test build.
+        if not acr_sp_edit.inside(path, os.path.join(WORK, "builds", "ACR", "SP")):
+            path = os.fspath(acr_sp_edit.original_path(path))
         result = acr_sp.run_viewer("open", path, log=log)
-        return self.open_meta(path, acrlib.title(path), result["cache"], result["skipped"])
+        meta = self.open_meta(path, acrlib.title(path), result["cache"], result["skipped"])
+        meta["readonly"] = not self.can("build") or acr_sp_edit.inside(path, os.path.join(WORK, "builds", "ACR", "SP"))
+        return meta
 
     def climb_data(self, path, log=print):
         import acr_sp
@@ -383,11 +399,23 @@ class ACRSPBackend(Backend):
         return acr_sp.run_viewer("select_building", path, log=log,
                                  uids=uids, current=current, removed=removed)
 
+    def build_and_verify(self, req, log=print):
+        import acr_sp
+        if not self.can("build"):
+            raise RuntimeError("Experimental ACR SP builds are disabled")
+        return acr_sp.run_viewer("build", req["archive"], log=log, request=req)
+
+    def install(self, dest, log=print):
+        import acr_sp_edit
+        return acr_sp_edit.install_build(dest, log=log)
+
+    def restore(self, archive, log=print):
+        import acr_sp_edit
+        return acr_sp_edit.restore_original(archive)
+
     def status(self, archive):
-        inst = self.profile().install()
-        return dict(live=archive, exists=os.path.exists(archive), original=True,
-                    release=archive, game=inst["root"], exe=inst["exe"],
-                    from_release=True, readonly=True, game_key=self.game)
+        import acr_sp_edit
+        return acr_sp_edit.status(archive)
 
 
 _DEFAULT = AC3Backend()
@@ -417,6 +445,72 @@ def for_archive(path):
         if b.matches(ap):
             return b
     return _DEFAULT
+
+
+class AC1SPBackend(Backend):
+    """AC1 Director's Cut native SP editor."""
+
+    game = "AC1"
+    edition = "SP"
+    kind = "ac1_sp"
+
+    def can(self, cap):
+        if cap in ("build", "install"):
+            import ac1_sp
+            return ac1_sp.experimental()
+        return super().can(cap)
+
+    def matches(self, path):
+        import ac1_sp
+        return ac1_sp.is_ac1(path) or ac1_sp.is_build_output(path)
+
+    def list_maps(self, title_fn):
+        import ac1_sp
+        return ac1_sp.list_maps()
+
+    def open_map(self, path, title_fn, log=print):
+        import ac1_sp
+        if ac1_sp.is_build_output(path):
+            raise RuntimeError("AC1 experimental builds are offline outputs; open the original map")
+        import ac1_install
+        path = os.fspath(ac1_install.original_path(path))
+        result = ac1_sp.run_viewer("open", path, log=log)
+        log(f"AC1: {result['visible']} visible entities, {result['editable']} experimental edit targets")
+        meta = self.open_meta(path, ac1_sp.world_name(path), result["cache"], result["skipped"])
+        meta["capabilities"].update(build=ac1_sp.experimental(), install=ac1_sp.experimental())
+        meta["readonly"] = not ac1_sp.experimental()
+        return meta
+
+    def build_and_verify(self, req, log=print):
+        import ac1_sp
+        import ac1_install
+        if not ac1_sp.is_ac1(req["archive"]):
+            raise RuntimeError("Open an original AC1 map first")
+        return ac1_install.build_request(req, log=log)
+
+    def select_building(self, path, uids, current, removed, log=print):
+        # The grouped parts can be inspected, but a group is not an edit target yet.
+        return dict(uids=[u for u in uids if u not in removed], key=None)
+
+    def climb_data(self, path, log=print):
+        import ac1_sp
+        return ac1_sp.run_viewer("climb", path, log=log)
+
+    def install(self, dest, log=print):
+        import ac1_install
+        return ac1_install.install(dest, log=log)
+
+    def restore(self, archive, log=print):
+        import ac1_install
+        return ac1_install.restore(archive)
+
+    def status(self, archive):
+        import ac1_install
+        return ac1_install.status(archive)
+
+
+# AC1 must be recognized before the AC2/ACB v25 heuristic sniffers.
+_BACKENDS.insert(0, AC1SPBackend())
 
 
 def require_cap(path, cap, label):

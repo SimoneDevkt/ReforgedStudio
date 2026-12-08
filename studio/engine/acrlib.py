@@ -46,14 +46,21 @@ def root():
         r = games.profile("ACR", "MP").install()["root"]
     except Exception:  # noqa: BLE001 - no profile / config: no Revelations
         return None
-    return r if r and os.path.exists(os.path.join(r, EXE)) else None
+    return r if r and all(os.path.isfile(os.path.join(r, n)) for n in (EXE, "DataPC.forge")) else None
 
 
 def is_acr(archive):
-    """Is `archive` one of Revelations' singleplayer worlds (in its install's root, not its multi folder)?"""
+    """Only configured SP worlds, their backups, and Studio's verified SP builds."""
+    from pathlib import Path
+    from ac3editor.workspace import WORK
     r = root()
-    return bool(r and WORLD.match(os.path.basename(archive)) and
-                os.path.normcase(os.path.dirname(os.path.abspath(archive))) == os.path.normcase(os.path.abspath(r)))
+    p = Path(archive).resolve()
+    if not r or not WORLD.fullmatch(p.name) or p.name.endswith("_dlc.forge"):
+        return False
+    if p.parent == Path(r).resolve() or p.parent == (Path(WORK) / "originals" / "ACR").resolve():
+        return True
+    return ((Path(WORK) / "builds" / "ACR" / "SP").resolve() in p.parents and
+            (p.parent / "acr-sp-build.json").is_file())
 
 
 def title(archive):
@@ -69,10 +76,14 @@ def sp_maps():
     if not r:
         return []
     out = []
+    from ac3editor.workspace import WORK
     for n in sorted(os.listdir(r)):
-        if WORLD.match(n) and not n.endswith("_dlc.forge"):
+        if WORLD.fullmatch(n) and not n.endswith("_dlc.forge"):
             p = os.path.join(r, n)
-            out.append(dict(path=p, title=title(p), source="Revelations singleplayer (read from the install)", kind="sp"))
+            saved = os.path.join(WORK, "originals", "ACR", n)
+            if os.path.isfile(saved):
+                p = saved
+            out.append(dict(path=p, title=title(p), source="Revelations singleplayer (original)", kind="sp"))
     return out
 
 

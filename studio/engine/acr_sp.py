@@ -1,7 +1,9 @@
-"""Native Revelations SP reader and experimental FORGE write probe.
+"""Native Revelations SP backend: process-isolated viewer and experimental builds.
 
-The Studio runs viewer operations in a separate process because mapdata's
-schema is process-global. The probe never installs a build or overwrites a file.
+The repository's global schema is never changed in the main Studio worker.
+Use `audit` and `probe` to test an owned archive, including without a configured
+install. Editing is enabled by default; REFORGED_ACR_EXPERIMENTAL=0 disables it.
+Only validated static layouts are editable.
 """
 import argparse
 import contextlib
@@ -16,196 +18,149 @@ from pathlib import Path
 
 import acrlib
 from ac3editor import mapdata
+import acr_sp_edit as native
 
 
 def run_viewer(action, archive, log=print, **args):
     request = dict(action=action, archive=os.path.abspath(archive), **args)
     proc = subprocess.run(
-        [sys.executable, os.path.abspath(__file__), "viewer"],
-        input=json.dumps(request), capture_output=True, text=True, encoding="utf-8",
-        errors="replace", env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        [sys.executable, os.path.abspath(__file__), 'viewer'],
+        input=json.dumps(request), capture_output=True, text=True, encoding='utf-8',
+        errors='replace', env=dict(os.environ, PYTHONIOENCODING='utf-8'),
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     for line in proc.stderr.splitlines():
         log(line)
     if proc.returncode:
-        raise RuntimeError(f"ACR SP {action} failed (exit {proc.returncode})")
+        raise RuntimeError(f'ACR SP {action} failed (exit {proc.returncode}): {proc.stderr.strip()[-1000:]}')
     return json.loads(proc.stdout)
 
 
 def _viewer(req):
-    archive = req["archive"]
+    archive = req['archive']
     if not acrlib.is_acr(archive):
-        raise ValueError("Not a Revelations singleplayer world in the configured install")
-    acrlib.use_schema()
-    if req["action"] == "open":
+        raise ValueError('Not a Revelations singleplayer world in the configured install or workspace')
+    schema = native.schema_for()
+    if req['action'] == 'open':
         import scene_cache
         md = mapdata.load(archive)
         if not md.meshes:
-            raise RuntimeError("No meshes decoded with ACRSP.exe")
-        # Include archive path and executable revision in the scene cache namespace.
+            raise RuntimeError('No meshes decoded with ACRSP.exe')
         exe = os.path.join(acrlib.root(), acrlib.EXE)
         st = os.stat(exe)
-        ident = hashlib.sha256(f"{os.path.normcase(archive)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:16]
-        cache = scene_cache.write(archive, md, tag="acr_sp_" + ident)
+        ident = hashlib.sha256(f'{os.path.normcase(archive)}|{st.st_size}|{st.st_mtime_ns}'.encode()).hexdigest()[:16]
+        fixed = None
+        if native.experimental():
+            c = native.survey(archive, schema)
+            fixed = {e.uid for e in md.entities if e.uid not in c['allowed'] or e.group is not None}
+        cache = scene_cache.write(archive, md, tag='acr_sp_v3_' + ident + ('_edit' if native.experimental() else '_view'), fixed_uids=fixed)
         return dict(cache=cache, skipped=md.skipped)
-    if req["action"] == "climb":
+    if req['action'] == 'climb':
         import climbview
         return climbview.climb_data(archive)
-    if req["action"] == "select_building":
+    if req['action'] == 'select_building':
         import numpy as np
         import plan
         md = mapdata.load(archive)
-        selected = [bytes.fromhex(u) for u in req["uids"]]
-        current = {bytes.fromhex(u): np.asarray(m, dtype=np.float64).reshape(4, 4)
-                   for u, m in req["current"].items()}
-        removed = [bytes.fromhex(u) for u in req["removed"]]
+        selected = [bytes.fromhex(u) for u in req['uids']]
+        current = {bytes.fromhex(u): np.asarray(m, dtype=np.float64).reshape(4,4) for u,m in req['current'].items()}
+        removed = [bytes.fromhex(u) for u in req['removed']]
         found = plan.building_of(md, dict(spawns={}, modes={}), selected, current, removed)
         act = next((e for e in md.entities if selected and e.uid == selected[-1]), None)
         return dict(uids=[u.hex() for u in found], key=(act.group or act.name) if act else None)
-    raise ValueError("Unknown ACR viewer command")
+    if req['action'] == 'build':
+        return native.build_request(req['request'], schema)
+    raise ValueError('Unknown ACR viewer command')
 
 
-def reframe(raw, plain):
-    """Recompress preserving the exact original external-link prefix."""
-    from datafile import compress, decompress
-    from mapwalk import split_prefix, first_chunk, walk
-    pairs, _ = split_prefix(raw)
-    prefix_end = 4 + 8 * len(pairs)
-    walk(plain)
-    result = raw[:prefix_end] + compress(plain, first_chunk=first_chunk(plain), pack=True)[4:]
-    new_pairs, packed = split_prefix(result)
-    if new_pairs != pairs or decompress(packed) != plain:
-        raise ValueError("Record round-trip failed")
+def audit(archive, exe=None):
+    schema = native.schema_for(exe)
+    result = native.survey(archive, schema, full=True)
+    result['eligible'] = [dict(uid=u.hex(), record=r, name=n,
+                              position=list(struct.unpack('<16f', m)[12:15]))
+                          for u,(_,r,n,m) in result.pop('allowed').items()]
+    result['schema_classes'] = len(schema.types_by_hash)
     return result
 
 
-def translate_visual(plain, uid, delta, codec, schema):
-    """Experimental translation of exactly one top-level visual-only Entity.
-
-    No physical, mission, merged or climbing objects are accepted. This is a
-    diagnostic for the codec/writer, NOT the production map builder.
-    """
-    import math
-    from mapwalk import walk, rebuild, object_bytes, NO_FILTER
-    from transplant import object_at
-    if len(uid) != 4 or len(delta) != 3 or not all(math.isfinite(x) for x in delta):
-        raise ValueError("Invalid UID or delta")
-    if not 0 < math.sqrt(sum(x*x for x in delta)) <= 1:
-        raise ValueError("Probe requires a nonzero translation of at most 1 metre")
-    entries, table = walk(plain)
-    rows = []
-    found = 0
-    for off, size, serial, filt in entries:
-        obj = object_at(plain, off, size)
-        body = obj["body"]
-        if schema.name_of(obj["type"]) == "Entity" and body[:6] == b"\x00\x01" + uid:
-            root = codec.decode(body)
-            if codec.encode(root) != body:
-                raise ValueError("Entity is not byte-exact under the ACR codec")
-            ent = root.obj
-            comps = [mapdata._obj(c) for c in ent.fields.get("Components", [])]
-            if not comps or any(c is None or schema.name_of(c.type_hash) != "Visual" for c in comps):
-                raise ValueError("Only visual-only entities are supported by this probe")
-            old = ent.fields["GlobalMatrix"]
-            matrix = list(struct.unpack("<16f", old))
-            if not all(math.isfinite(v) for v in matrix) or abs(matrix[15]-1) > 1e-4:
-                raise ValueError("Invalid original transform")
-            for i, d in enumerate(delta):
-                matrix[12+i] += d
-            new = struct.pack("<16f", *matrix)
-            if new == old or body.count(old) != 1:
-                raise ValueError("Matrix not uniquely patchable")
-            ent.fields["GlobalMatrix"] = new
-            encoded = codec.encode(root)
-            if encoded != body.replace(old, new, 1):
-                raise ValueError("Encoder changed bytes outside the matrix")
-            if codec.decode(encoded).obj.fields["GlobalMatrix"] != new:
-                raise ValueError("Matrix verification failed")
-            raw_obj = object_bytes(obj, encoded)
-            found += 1
-        else:
-            raw_obj = plain[off:off+size]
-        rows.append((serial, raw_obj, None if filt == NO_FILTER else filt))
-    if found != 1:
-        raise ValueError(f"Expected one top-level Entity, found {found}")
-    return rebuild(rows, table)
-
-
-def probe(archive, output, record, uid=None, delta=None):
-    """Rebuild one record and verify every record payload against the source."""
+def probe(archive, output, record=None, uid=None, delta=None, exe=None):
+    """Offline round-trip test; never replaces a live archive or an existing file."""
     from datafile import decompress
     from forge import Forge
     from forge_write import ArchiveImage, set_payload, write
     from mapwalk import split_prefix
-    if not acrlib.is_acr(archive):
-        raise ValueError("Select an ACR SP world in the configured installation")
-    source = Path(archive).resolve()
-    output = Path(output).resolve()
-    if output.exists() or output == source or Path(acrlib.root()).resolve() in output.parents:
-        raise ValueError("Output must be a new file outside the game installation")
-    if output.suffix.lower() != ".forge":
-        raise ValueError("Output must end in .forge")
-    with Forge(str(source)) as f:
+    src, dest = Path(archive).resolve(), Path(output).resolve()
+    if not src.is_file() or not acrlib.WORLD.fullmatch(src.name):
+        raise ValueError('Select a Revelations SP world archive')
+    root = acrlib.root()
+    if dest.exists() or dest == src or (root and native.inside(dest, root)) or (exe and (Path(exe).parent/'DataPC.forge').is_file() and native.inside(dest, Path(exe).parent)):
+        raise ValueError('Output must be a new file outside the game installation')
+    if dest.suffix.lower() != '.forge':
+        raise ValueError('Output must end in .forge')
+    if uid is not None:
+        schema = native.schema_for(exe)
+        c = native.survey(src, schema)
+        u = bytes.fromhex(uid)
+        if u not in c['allowed']:
+            raise ValueError('UID is not eligible for experimental translation; run audit')
+        _, rec, name, old = c['allowed'][u]
+        if record and record != rec:
+            raise ValueError('UID does not belong to that record')
+        mat = list(struct.unpack('<16f', old))
+        for i,d in enumerate(delta):
+            mat[12+i] += d
+        native.translate_archive(src, dest, [dict(uid=uid, name=name, matrix=mat)], schema, census=c)
+        return
+    if not record:
+        raise ValueError('Provide --record for a no-edit round-trip')
+    with Forge(str(src)) as f:
         if f.version != 25:
-            raise ValueError(f"Unexpected FORGE version {f.version}")
+            raise ValueError('Expected FORGE v25')
         matches = [r for r in f.records if r.name == record]
-        if len(matches) != 1 or record == "GlobalMetaFile":
-            raise ValueError("Select a unique data record, not GlobalMetaFile")
+        if len(matches) != 1 or record == 'GlobalMetaFile':
+            raise ValueError('Select a unique data record')
         r = matches[0]
         raw = f.read(r)
-    plain = decompress(split_prefix(raw)[1])
-    if uid is not None:
-        if not record.startswith("Cell") or not record.endswith("_DataBlock"):
-            raise ValueError("Translation probe requires a cell record")
-        schema = acrlib.use_schema()
-        plain = translate_visual(plain, bytes.fromhex(uid), delta, mapdata.Codec(schema), schema)
-    payload = reframe(raw, plain)
-    image = ArchiveImage.read(str(source))
+    payload = native.reframe(raw, decompress(split_prefix(raw)[1]))
+    image = ArchiveImage.read(str(src))
     set_payload(image, r.index, payload)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
-        candidate = Path(temp) / output.name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        candidate = Path(tmp)/dest.name
         write(str(candidate), image)
-        with Forge(str(source)) as a, Forge(str(candidate)) as b:
-            if a.version != b.version or len(a.records) != len(b.records):
-                raise ValueError("Archive structure changed")
-            for before, after in zip(a.records, b.records):
-                if (before.index, before.name, before.uid, before.next_index, before.prev_index) != (
-                    after.index, after.name, after.uid, after.next_index, after.prev_index
-                ):
-                    raise ValueError("Archive record identity changed")
-                expected = payload if before.index == r.index else a.read(before)
-                if b.read(after) != expected:
-                    raise ValueError(f"Unexpected payload change in {after.name}")
-        # Exclusive destination creation avoids replacing an existing backup/build.
+        count = native.verify_records(src, candidate, {r.index:payload})
         import shutil
-        with candidate.open("rb") as src, output.open("xb") as dst:
-            shutil.copyfileobj(src, dst)
-    print(f"Verified payloads: {output} (not installed; in-game validation still required)")
+        with candidate.open('rb') as a, dest.open('xb') as b:
+            shutil.copyfileobj(a,b)
+    print(f'{count} record payloads verified: {dest}')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("viewer")
-    p = sub.add_parser("probe")
-    p.add_argument("archive")
-    p.add_argument("output")
-    p.add_argument("--record", required=True)
-    p.add_argument("--uid")
-    p.add_argument("--delta", nargs=3, type=float)
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('viewer')
+    a = sub.add_parser('audit')
+    a.add_argument('archive')
+    a.add_argument('--exe')
+    p = sub.add_parser('probe')
+    p.add_argument('archive'); p.add_argument('output')
+    p.add_argument('--exe'); p.add_argument('--record'); p.add_argument('--uid')
+    p.add_argument('--delta', nargs=3, type=float)
     args = parser.parse_args()
-    if args.command == "viewer":
+    if args.command == 'viewer':
         req = json.load(sys.stdin)
         with contextlib.redirect_stdout(sys.stderr):
             result = _viewer(req)
         print(json.dumps(result))
+    elif args.command == 'audit':
+        with contextlib.redirect_stdout(sys.stderr):
+            result = audit(args.archive, args.exe)
+        print(json.dumps(result, indent=2))
     else:
         if (args.uid is None) != (args.delta is None):
-            parser.error("--uid and --delta must be supplied together")
-        probe(args.archive, args.output, args.record, args.uid, args.delta)
+            parser.error('--uid and --delta must be supplied together')
+        probe(args.archive, args.output, args.record, args.uid, args.delta, args.exe)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
