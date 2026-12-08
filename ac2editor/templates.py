@@ -48,6 +48,24 @@ COMPONENT_TYPES = {
 }
 
 _CELL_RE = re.compile(r"^Cell(\d+)_DataBlock$")
+# Visual-only template (every placed model copies it when physics is merged per cell). The first physics-free Entity
+# of a map is often a special object: Frari's was a suspended rope and the placed roofs and floors didn't show in game
+# (Wetlands' first is a fake far forest). Candidates are ranked: 0 a plain door / door frame (the Duomo's
+# LGS01_Duomo_BigDoor_RightPart works), 1 a full-detail ground chunk, 2 anything not special, None never.
+_VIS_DOOR = re.compile(r"(?i)door|frame")
+_VIS_GROUND = re.compile(r"(?i)ground.*lod0.*chunk")
+_VIS_AVOID = re.compile(r"(?i)fake|lod|far|proxy|rope|chain|suspend|cloth|curtain|flag|banner|anim|cable|wire|chest|"
+                        r"treasure|loot|lever|crank|trap|decal|dirt|mud|trail|puddle|water|blood|shadow|light|glow|ray|"
+                        r"sun|fog|fx|particle|helper|glyph|symbol|whiteroom|critical|shit|stain")
+
+
+def _vis_rank(name):
+    name = name or ""
+    if _VIS_GROUND.search(name):
+        return 1
+    if _VIS_AVOID.search(name):
+        return None
+    return 0 if _VIS_DOOR.search(name) else 2
 
 
 def split_links(raw):
@@ -475,6 +493,7 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
     # Pass 2: Find clean solid_t, vis_t, mesh_vfmt3_bytes, opaque_t, alpha_t, blend_t in level-0 cells.
     solid_t = None
     vis_t = None
+    vis_rank = 99                                   # (_vis_rank of vis_t: 0 is the best)
     mesh_vfmt3_bytes = None
     opaque_t = None
     alpha_t = None
@@ -537,7 +556,7 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
                     q = hit + 57
 
         # Scan Entities for solid_t and vis_t (decoupled from vfmt=3 Mesh and opaque_t Material so free-roam dl=0 entities qualify)
-        if solid_t is None or vis_t is None:
+        if solid_t is None or vis_rank > 0:
             for o in objs:
                 if o[2] != ac2data.T_ENTITY:
                     continue
@@ -561,7 +580,9 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
                 has_rb = te.find(ac2data.B_RIGID_BODY, body0) >= 0
                 has_gs = te.find(ac2data.B_GUIDANCE, body0) >= 0
 
-                if not has_inert and not has_rb and not has_gs and vis_t is None:
+                rank = _vis_rank(o[1])
+                if not has_inert and not has_rb and not has_gs and rank is not None and rank < vis_rank:
+                    vis_rank = rank
                     vold = _owned_component_ids(te, body0, o[0], table_ids, taken)
                     vis_t = dict(te0=te, body0=body0, old=vold, mesh=mesh_id, mat=ent_mat_id, name=o[1], cell_rec=ri)
 
@@ -580,7 +601,7 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
                         cell_rec=ri, cell_links=links,
                     )
 
-        if solid_t and vis_t and mesh_vfmt3_bytes is not None and opaque_t and "_NormalMap" in opaque_t["maps"] and alpha_t and blend_t:
+        if solid_t and vis_rank == 0 and mesh_vfmt3_bytes is not None and opaque_t and "_NormalMap" in opaque_t["maps"] and alpha_t and blend_t:
             break
 
     if solid_t is None or mesh_vfmt3_bytes is None:

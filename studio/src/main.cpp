@@ -1307,11 +1307,13 @@ struct App {
             if (!scene || scene->archive != archive) return;
             for (auto& [tag, m] : at) gen_climb[tag].pending = false;
             if (!ok) { status = "Generated climbing: " + e; return; }
-            for (auto& it : r["items"]) {
-                std::string tag = it["tag"].get<std::string>();
+            // (value(), not []: a reply without a key - an engine that has nothing to preview - must not assert)
+            for (auto& it : r.value("items", json::array())) {
+                std::string tag = it.value("tag", std::string());
+                if (tag.empty()) continue;
                 GenClimb& g = gen_climb[tag];
                 AssetClimb got;
-                got.read(json{{"edges", it["edges"]}});
+                got.read(json{{"edges", it.value("edges", json::array())}});
                 g.edges = std::move(got.edges);
                 g.notes.clear();
                 for (auto& n : it.value("notes", json::array())) g.notes.push_back(n.get<std::string>());

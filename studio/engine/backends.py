@@ -71,7 +71,9 @@ class Backend:
         raise RuntimeError(f"Climbing view is not supported for {self.profile().short} maps")
 
     def climb_preview(self, path, req, targets, log=print):
-        return dict(edges={})
+        """No generated climbing to preview on this game: every target comes back with no edges (the app reads
+        "items")."""
+        return dict(items=[dict(tag=t["tag"], edges=[], notes=[], shared="") for t in targets])
 
     def select_building(self, path, uids, current, removed, log=print):
         raise NotImplementedError
@@ -161,6 +163,46 @@ class ScimitarSPBackend(Backend):
 
     def climb_data(self, path, log=print):
         return ac2data.climb_data(path, log=log, layout=self.layout)
+
+    _climb_cache = {}
+
+    def climb_preview(self, path, req, targets, log=print):
+        """The climbing the AC2 / ACB build generates for placed library models ("generated" / "outside": the build
+        treats both alike), drawn before building: ac2editor.scenebuild's own parts and edges, in world space (the
+        build's placement: t = matrix translation - shift @ rotation). Copies and map objects: no edges here."""
+        import climbview
+        import library
+        places = req.get("places") or []
+        items = []
+        for t in targets:
+            rows, notes = [], []
+            try:
+                pl = places[t["index"]] if t.get("kind") == "place" and t.get("index", -1) < len(places) else None
+                mode = library.climb_of(pl) if pl else "none"
+                if pl and pl.get("solid", True) and mode in ("generated", "outside") \
+                        and not pl["key"].startswith(("blend:", "gp:", "ground:")):
+                    folder = library.ensure([pl["key"]], log=lambda *_a: None)[pl["key"]]
+                    ck = (folder, mode)
+                    if ck not in self._climb_cache:
+                        if len(self._climb_cache) > 200:
+                            self._climb_cache.pop(next(iter(self._climb_cache)))
+                        self._climb_cache[ck] = ac2_scenebuild._load_asset_parts(folder, True, mode)
+                    parts = self._climb_cache[ck]
+                    M = np.asarray(pl["matrix"], np.float64).reshape(4, 4)
+                    R = M[:3, :3]
+                    world = []
+                    for a in parts:
+                        tp = M[3, :3] - a["shift"] @ R
+                        for ea, eb, n0, n1, sub in a["edges"]:
+                            world.append((np.asarray(ea) @ R + tp, np.asarray(eb) @ R + tp,
+                                          np.asarray(n0) @ R, np.asarray(n1) @ R, sub))
+                    rows = climbview._edge_rows(world)
+                    if len(parts) > 1:
+                        notes.append(f"Build cuts it into {len(parts)} pieces (edges along the cuts may differ)")
+            except Exception as e:  # noqa: BLE001 - one object's failure is that object's note
+                rows, notes = [], [f"{type(e).__name__}: {e}"]
+            items.append(dict(tag=t["tag"], edges=rows, notes=notes, shared=""))
+        return dict(items=items)
 
     def select_building(self, path, uids, current, removed, log=print):
         md = ac2data.load(path, log=lambda *_x: None, layout=self.layout)

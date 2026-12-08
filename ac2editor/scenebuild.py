@@ -129,6 +129,17 @@ def _set_entity_matrix_and_flags(blob, body_off, matrix, clear_merged=True, layo
 
 # ----------------------------------------------------------------------- MultiInertComponent unmerging --
 
+BOX_MIN_EXTENT = 0.5         # metres: an Entity's BoundingVolume is never thinner than this on any axis
+
+
+def _bounding_box(points):
+    """Local (lo, hi) box for an Entity's BoundingVolume, each axis at least BOX_MIN_EXTENT thick: AC2 doesn't draw
+    an object whose box is flat (a roof, floor or road plane: zero height), so it's padded around its middle."""
+    lo, hi = points.min(0).astype(np.float64), points.max(0).astype(np.float64)
+    pad = np.maximum(0.0, BOX_MIN_EXTENT - (hi - lo)) / 2.0
+    return (*(lo - pad), *(hi + pad))
+
+
 def _entity_world_aabb(ent_blob, ent_body, shape_blob=None, shape_body=None, layout="ac2"):
     """Compute world-space (lo, hi) AABB of an entity from its MeshShape (preferred) or BoundingVolume."""
     mat_off = ent_body + (1 if layout == "acb_sp" else 0)
@@ -529,8 +540,10 @@ def _dds_rgba(path):
 
 
 def _rgba_chain(rgba, pf):
+    """(h, w, 4) power-of-two RGBA -> (w, h, mips, DXT chain down to 1 x 1); pf 5 = DXT5, otherwise DXT1."""
     h, w = rgba.shape[:2]
-    levels, chain = ac3_materials.mip_chain(rgba, w, h, ac3_materials.FMT_DXT5 if pf == 5 else ac3_materials.FMT_DXT1)
+    levels = max(w, h).bit_length()
+    chain = ac3_materials.mip_chain(rgba, 5 if pf == 5 else 3, levels)
     return w, h, levels, chain
 
 
@@ -1264,7 +1277,7 @@ def build(req, log=print, out_root=None):
 
             bv = te.find(ac2data.B_BOUNDING_VOL, body)
             allp = np.vstack([a["V"], a["CV"]]) if own_physics else a["V"]
-            struct.pack_into("<6f", te, bv + 4, *allp.min(0), *allp.max(0))
+            struct.pack_into("<6f", te, bv + 4, *_bounding_box(allp))
             struct.pack_into("<H", te, bv - 10, 0xFFFF)
 
             if own_physics:
@@ -1372,7 +1385,7 @@ def build(req, log=print, out_root=None):
                         + te[mi + 24 * n_mi:]
                     )
                     bv = te.find(ac2data.B_BOUNDING_VOL, body)
-                    struct.pack_into("<6f", te, bv + 4, *cv.min(0), *cv.max(0))
+                    struct.pack_into("<6f", te, bv + 4, *_bounding_box(cv))
                     struct.pack_into("<H", te, bv - 10, 0xFFFF)
                     _clear_is_merged(te, body, layout=layout)
                     te = write_guidance(te, body, local_edges if ck == 0 else [])
