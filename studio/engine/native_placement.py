@@ -161,3 +161,39 @@ def resolve_places(places,archive,md,allowed,bounds,aliases=()):
         _,_,uid,m=min(options,key=lambda x:x[:3])
         result.append(dict(uid=uid.hex(),matrix=m.ravel().tolist(),name=spec.get('name',mesh.hex())))
     return result
+
+
+def resource_owners(archive, decoder=None):
+    """AC1: {row UID: {record names}} for every data row (read-only)."""
+    import collections, ac1_native as N
+    out = collections.defaultdict(set)
+    for rec, rr in N.read_records(archive, decoder):
+        for r in rr:
+            out[r.uid].add(rec.name)
+    return out
+
+
+def contains(outer, inner):
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and inner[2] <= outer[2] and inner[3] <= outer[3]
+
+
+def reachable(uids, owners, bounds, target_cell):
+    """Heuristic, read-only: is every resource UID held by the target cell record,
+    by a coarser measured cell whose rectangle contains the target cell, or by a
+    non-cell record? Returns (ok, missing UIDs). Unverified in game: the real
+    dependency lists (GridCell dependency IDs) are not decoded yet."""
+    rect = bounds.get(target_cell)
+    require(rect is not None, 'Unknown target cell')
+    missing = []
+    for u in uids:
+        recs = owners.get(u)
+        if not recs:
+            missing.append(u); continue    # external (shared archive) or absent
+        ok = False
+        for name in recs:
+            other = bounds.get(name)
+            if name == target_cell or other is None or contains(other, rect):
+                ok = True; break
+        if not ok:
+            missing.append(u)
+    return not missing, missing

@@ -68,3 +68,14 @@ class PlacementTests(unittest.TestCase):
             np.testing.assert_array_equal(np.frombuffer(rb['allowed'][new][3],'<f4'),m.ravel());self.assertEqual(E.digest(src),before)
 
 if __name__=='__main__':unittest.main()
+
+
+class ReachTests(unittest.TestCase):
+    def test_reachable(self):
+        import native_placement as P
+        b={'Cell00001_DataBlock':(0,0,10,10),'Cell00002_DataBlock':(10,0,20,10),'Cell00003_DataBlock':(0,0,20,20)}
+        o={b'a':{'Cell00001_DataBlock'},b'b':{'Cell00003_DataBlock'},b'c':{'World'}}
+        self.assertEqual(P.reachable([b'a',b'b',b'c'],o,b,'Cell00001_DataBlock'),(True,[]))
+        ok,miss=P.reachable([b'a',b'b'],o,b,'Cell00002_DataBlock')
+        self.assertEqual((ok,miss),(False,[b'a']))
+        self.assertFalse(P.reachable([b'x'],o,b,'Cell00001_DataBlock')[0])
