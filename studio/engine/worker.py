@@ -99,8 +99,10 @@ def cmd_library(a):
     if _indexer is None:
         _indexer = library.Indexer(log=log)
     import acrlib
+    import ac1_sp
     import splib
-    ms = [m for m in maps.known_maps() if m.get("library", m["kind"] != "AC3")] + splib.sp_maps() + acrlib.sp_maps()   # (installs' SP)
+    ac1_maps = [dict(m, kind="sp", title="AC1: " + m["title"]) for m in ac1_sp.list_maps()]
+    ms = [m for m in maps.known_maps() if m.get("library", m["kind"] != "AC3")] + splib.sp_maps() + acrlib.sp_maps() + ac1_maps
     return _indexer.state(ms, prefer=a.get("prefer"), wanted=set(a.get("sp_wanted", [])))
 
 

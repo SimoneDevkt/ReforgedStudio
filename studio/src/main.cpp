@@ -3247,6 +3247,10 @@ struct App {
         lib_asked = true;
         json args = json::object();
         if (!lib_prefer.empty()) args["prefer"] = lib_prefer;
+        if (scene && !workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR")) {
+            sp_wanted.insert(scene->archive);  // index the open native SP map automatically
+            args["prefer"] = scene_caps.game == "AC1" ? "AC1: " + scene->title : scene->title;
+        }
         args["sp_wanted"] = json(std::vector<std::string>(sp_wanted.begin(), sp_wanted.end()));
         engine.request("library", args, [this](bool ok, const json& r, const std::string& e) {
             if (!ok) { add_log("library: " + e); lib_busy = false; return; }
@@ -3378,7 +3382,35 @@ struct App {
         if (!scene || i < 0 || i >= (int)lib.size()) return -1;
         const LibEntry& L = lib[i];
         int made = -1;
-        if (L.archive == scene->archive && L.copyable) {
+        if (!workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR")) {
+            if (map_readonly() || L.archive != scene->archive || !L.copyable) {
+                status = "Native SP: select a placeable stock model from the open map (external assets not supported yet)";
+                add_log(status);
+                return -1;
+            }
+            // Preserve the template's authored scale/orientation, but emit a Library
+            // placement so the native builder can select an eligible instance in
+            // the destination streaming cell, rather than blindly copying the first.
+            auto it = edits.by_uid.find(uid_from_hex(L.rep));
+            if (it == edits.by_uid.end() || !edits.movable(it->second)) {
+                status = "Native SP: the library template is not editable in this scene";
+                add_log(status);
+                return -1;
+            }
+            int src = it->second;
+            V3 lo, hi;
+            world_box(src, lo, hi);
+            M4 m = edits.matrix(src);
+            m.set_pos(at + (m.pos() - V3((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z)));
+            int a = edits.asset_index(L.key, L.name, L.map);
+            CopyObj o{-1, m, false, a};
+            o.climb = CLIMB_NATIVE;
+            edits.cur.copies.push_back(o);
+            made = (int)scene->entities.size() + (int)edits.cur.copies.size() - 1;
+            request_assets();
+            status = L.name + ": native stock placement (authored scale and collision; existing cell template required)";
+        }
+        if (made < 0 && L.archive == scene->archive && L.copyable) {
             auto it = edits.by_uid.find(uid_from_hex(L.rep));
             if (it != edits.by_uid.end() &&
                 scene->records[scene->entities[it->second].record].name.rfind("Cell", 0) == 0) {
@@ -5468,7 +5500,8 @@ void App::ui_library() {
     if (ImGuiWindow* pw = ImGui::FindWindowByName("Project"))          // (layouts saved without the Library: dock it by Project)
         if (pw->DockId) ImGui::SetNextWindowDockID(pw->DockId, ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Library")) { ImGui::End(); return; }
-    lib_poll(!lib_asked);
+    bool native_pending = scene && !workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR") && !sp_wanted.count(scene->archive);
+    lib_poll(!lib_asked || native_pending);
     if (lib_busy || !lib_asked) lib_poll();
     if (ImGui::BeginTabBar("libtabs")) {
         if (ImGui::BeginTabItem("Models", nullptr, 0)) { lib_tab = 0; ImGui::EndTabItem(); }
@@ -5689,7 +5722,10 @@ void App::ui_library() {
                                  : L.collision == "own" ? "Collision: its map's own. Climbing: as in its map (Inspector, once placed)."
                                                         : "Collision: its visible triangles. Climbing: as in its map (Inspector, once placed).");
         ImGui::PopTextWrapPos();
-        ImGui::BeginDisabled(!scene);
+        bool native_target = scene && !workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR");
+        if (native_target) ImGui::TextWrapped(same ? "Native stock model: needs a compatible template in the destination cell."
+                                                   : "Native SP placement: this model is not a supported template in the open map.");
+        ImGui::BeginDisabled(!scene || (native_target && (map_readonly() || !same)));
         if (ImGui::Button("Place where the camera looks")) place_entry(sel, placement_point());
         ImGui::EndDisabled();
         ImGui::SameLine();

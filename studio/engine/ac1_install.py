@@ -94,9 +94,9 @@ def build_request(req, log=print):
         raise ValueError('Workspace must be outside the game installation')
     before = digest(src)
     shared = [p for p in game.glob('DataPC*.forge') if p.name.lower() in {'datapc.forge','datapc_common.forge','datapc_extra.forge'}]
-    if (req.get('copies') or req.get('removes')) and not (game/'DataPC.forge').is_file():
+    if (req.get('copies') or req.get('removes') or req.get('places')) and not (game/'DataPC.forge').is_file():
         raise ValueError('DataPC.forge is required for UID/reference census')
-    res = build(dict(req, archive=str(src)), out, log=log, shared=shared, exe=ac1_sp.executable())
+    res = build(dict(req, archive=str(src)), out, log=log, shared=shared, exe=ac1_sp.executable(), aliases=(requested,))
     dst = Path(res['dest'])
     if digest(src) != before or not res['verified']:
         raise ValueError('Source changed or build not verified')

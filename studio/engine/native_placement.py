@@ -1,0 +1,163 @@
+"""Native AC1/ACR stock model placement, without inventing asset serializers.
+
+A placement reuses a byte-exact static entity already resident in the destination
+cell. No references are transplanted across streaming cells or game editions.
+Grid layout is checked against the actual GridCellDataBlock UID, not just its name.
+"""
+from pathlib import Path
+import re
+import struct
+import numpy as np
+
+CELL = re.compile(r'^Cell(\d{5})_DataBlock$')
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def grid_bounds(layout, levels, ids):
+    size, ox, oy, width = layout
+    require(0 < size <= 4096 and 0 < width <= 1024 and 0 < levels <= 12
+            and width >> (levels-1) > 0, 'Unknown native grid dimensions')
+    require(len(ids) == sum((width >> l)**2 for l in range(levels)), 'Grid cell count mismatch')
+    out = {}; k = 0
+    for level in range(levels):
+        w = width >> level; side = size << level
+        for j in range(w*w):
+            uid = ids[k]; x = ox + j % w * side; y = oy + j // w * side
+            if uid != bytes(4):
+                out[k] = (uid, (x, y, x + side, y + side))
+            k += 1
+    return out
+
+
+def ac1_grid(archive, decoder=None):
+    import ac1_native as N
+    layouts=[]; partitions=[]; records={}
+    for rec, rr in N.read_records(archive, decoder):
+        for r in rr:
+            if r.kind == N.H('World'):
+                p=N.find_hash(r.body,'GridLayout')
+                if p>=0 and N.find_hash(r.body,'GridLayout',p+4)<0:
+                    size,x,y,_,w=struct.unpack_from('<5i',r.body,p+5)
+                    layouts.append((size,x,y,w))
+            elif r.kind == N.H('GridPartition'):
+                partitions.append(r.body)
+            elif r.kind == N.H('GridCellDataBlock') and CELL.fullmatch(rec.name):
+                require(rec.name not in records,'Ambiguous GridCellDataBlock')
+                records[rec.name]=r.uid
+    require(len(layouts)==1 and len(partitions)==1,'Missing or ambiguous AC1 world grid')
+    b=partitions[0]; levels,count=struct.unpack_from('<II',b,9);p=17;ids=[]
+    require(count <= (len(b)-17)//16,'Truncated grid partition')
+    for _ in range(count):
+        zero,kind,uid,n=struct.unpack_from('<4I',b,p)
+        require(zero==0 and kind==N.H('GridCell') and n <= (len(b)-p-16)//4,'Unknown AC1 GridCell layout')
+        ids.append(struct.pack('<I',uid));p+=16+4*n
+    require(p+4<=len(b) and p+4+N.u32(b,p)<=len(b),'Truncated grid loading map')
+    return match_records(grid_bounds(layouts[0],levels,ids),records)
+
+
+def acr_grid(archive,schema):
+    from forge import Forge
+    from datafile import decompress
+    from mapwalk import split_prefix,walk
+    from transplant import object_at
+    from ac3codec import Codec
+    C=Codec(schema); worlds=[];records={}
+    with Forge(str(archive)) as f:
+        for rec in f.records:
+            if rec.name=='GlobalMetaFile' or rec.size<=8:continue
+            plain=decompress(split_prefix(f.read(rec))[1]);rr,_=walk(plain)
+            for off,size,_,_ in rr:
+                r=object_at(plain,off,size);kind=schema.name_of(r['type'])
+                if kind not in ('World','GridCellDataBlock'):continue
+                if kind=='GridCellDataBlock' and not CELL.fullmatch(rec.name):continue
+                root=C.decode(r['body'])
+                require(C.encode(root)==r['body'],'Native world grid not byte-exact')
+                if kind=='World':worlds.append(root.obj)
+                else:
+                    require(rec.name not in records,'Ambiguous GridCellDataBlock')
+                    records[rec.name]=root.obj.id
+    require(len(worlds)==1,'Missing or ambiguous ACR World')
+    w=worlds[0].fields;g=w['GridLayout'].fields;p=w['Grid'].obj.fields
+    layout=tuple(struct.unpack('<i',g[k])[0] for k in ('CellSize','BottomLeftX','BottomLeftY','GridDimensionLevel0'))
+    levels=struct.unpack('<I',p['0x9A031B4B'])[0]
+    ids=[cell.fields['DataBlock'].id for cell in p['Cells']]
+    return match_records(grid_bounds(layout,levels,ids),records)
+
+
+def match_records(bounds,records):
+    out={}
+    for name,uid in records.items():
+        k=int(CELL.fullmatch(name)[1]);entry=bounds.get(k)
+        if entry and uid==entry[0]:out[name]=entry[1]
+    require(out,'No verified streaming cell records')
+    return out
+
+
+def within(rect,point):
+    return rect is not None and rect[0]<=point[0]<rect[2] and rect[1]<=point[1]<rect[3]
+
+
+def placement_matrix(old,requested,rect):
+    """The authored entity and its new pivot must be in the same measured cell.
+    No scale changes, reflection, or teleport to a different streaming cell.
+    """
+    a=np.asarray(old,dtype=np.float64).reshape(4,4);b=np.array(requested,dtype=np.float64,copy=True)
+    require(b.shape==(16,) and np.isfinite(b).all(),'Invalid native placement matrix')
+    b=b.reshape(4,4)
+    require(np.isfinite(a).all() and np.allclose(a[:,3],(0,0,0,1),atol=1e-6)
+            and np.allclose(b[:,3],a[:,3],atol=1e-6),'Expected affine placement matrix')
+    require(within(rect,a[3,:3]) and within(rect,b[3,:3]),
+            'Placement outside the template streaming cell: choose a native model already present in the destination cell')
+    require(abs(b[3,2]-a[3,2]) <= 32,'Native placement vertical offset exceeds 32 m')
+    rel=np.linalg.solve(a[:3,:3],b[:3,:3])
+    require(np.allclose(rel@rel.T,np.eye(3),atol=1e-5) and abs(np.linalg.det(rel)-1)<1e-5,
+            'Native placement preserves authored scale; only rigid transforms are supported')
+    b[:,3]=a[:,3]
+    # Recheck after conversion to the exact on-disk float representation.
+    b=b.astype('<f4');require(within(rect,b[3,:3]),'Placement rounds outside streaming cell')
+    return b
+
+
+def native_keys(places,archive,aliases=()):
+    """Validate frontend placement requests before any writes. Source must be
+    the very same map (or its authenticated original/live alias from the caller).
+    """
+    sources={Path(archive).resolve(),*(Path(x).resolve() for x in aliases)}
+    out=[]
+    for place in places:
+        key=place.get('key','');path,sep,model=key.rpartition('|')
+        require(sep and Path(path).resolve() in sources,
+                'Native SP placement currently reuses models of the open map only; external model import is not implemented')
+        require(re.fullmatch(r'[0-9a-fA-F]{8}(?:#[0-9a-fA-F]{8})?',model) is not None,
+                'Native SP placement requires a stock, uncut model UID')
+        require(place.get('solid',True) and place.get('climb','native')=='native' and not place.get('group') and not place.get('path'),
+                'Native placement preserves authored collision/climb data; generated guidance and custom groups are not supported')
+        mesh,_,uid=model.partition('#');out.append((place,bytes.fromhex(mesh),bytes.fromhex(uid) if uid else None))
+    return out
+
+
+def resolve_places(places,archive,md,allowed,bounds,aliases=()):
+    """Turn Library placements into actual native copy requests. A mesh UID
+    alone is not an entity UID. Select a verified template in the target cell,
+    with matching scale and authored collision mode; explicit #UID is strict.
+    """
+    result=[]
+    for spec,mesh,explicit in native_keys(places,archive,aliases):
+        requested=np.asarray(spec['matrix'],dtype=np.float64)
+        require(requested.shape==(16,) and np.isfinite(requested).all(),'Invalid placement matrix')
+        options=[]
+        for e in md.entities:
+            if e.uid not in allowed or e.group or e.mesh!=mesh or (explicit and e.uid!=explicit):continue
+            try:m=placement_matrix(e.matrix,spec['matrix'],bounds.get(e.record))
+            except (ValueError,np.linalg.LinAlgError):continue
+            # Prefer the nearest valid instance with the native collision.
+            distance=float(np.linalg.norm(m[3,:3]-np.asarray(e.matrix).reshape(4,4)[3,:3]))
+            options.append((not bool(e.shapes),distance,e.uid,m))
+        require(options,f"{spec.get('name',mesh.hex())}: no eligible native template in the destination cell with compatible scale/collision")
+        _,_,uid,m=min(options,key=lambda x:x[:3])
+        result.append(dict(uid=uid.hex(),matrix=m.ravel().tolist(),name=spec.get('name',mesh.hex())))
+    return result

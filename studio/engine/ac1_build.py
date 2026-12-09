@@ -38,7 +38,7 @@ def editable(rec, rr, row):
     return old,p
 
 
-def eligible(archive,decoder=None):
+def eligible(archive,decoder=None,known_types=None):
     counts=Counter(); good=set(); embedded=set()
     for rec,rr in N.read_records(archive,decoder):
         for row in rr:
@@ -46,22 +46,31 @@ def eligible(archive,decoder=None):
                 embedded.update(e.uid for e in N.group_members(row))
             if row.uid is not None: counts[row.uid]+=1
             if row.kind!=N.H('Entity'):continue
-            try:editable(rec,rr,row)
+            try:
+                editable(rec,rr,row)
+                if known_types is not None:
+                    from ac1_topology import identity_slots
+                    identity_slots(row,known_types)
             except (ValueError,struct.error):continue
             good.add(row.uid)
     return {u for u in good if counts[u]==1 and u not in embedded}
 
 
-def transform(rec,rr,row,requested,allow_same=False):
+def transform(rec,rr,row,requested,allow_same=False,cell=None):
     old,p=editable(rec,rr,row)
     new=np.asarray(requested,dtype='<f4')
     N.need(new.shape==(16,) and np.isfinite(new).all(),'Expected 16 finite matrix values')
     new=new.reshape(4,4)
     N.need(np.allclose(new[:,3],old[:,3],atol=1e-6),'Not an affine transform')
-    N.need(np.linalg.norm(new[3,:3]-old[3,:3])<=1.00001,'Experimental translation limit: 1 m')
+    if cell is not None:
+        from native_placement import placement_matrix
+        new=placement_matrix(old,requested,cell)
+    else:
+        N.need(np.linalg.norm(new[3,:3]-old[3,:3])<=1.00001,'Experimental translation limit: 1 m')
     relative=np.linalg.solve(old[:3,:3].astype('f8'),new[:3,:3].astype('f8'))
     angle=np.arctan2(relative[0,1],relative[0,0]); c,s=np.cos(angle),np.sin(angle)
-    N.need(abs(np.degrees(angle))<=15.0001 and np.allclose(relative,[[c,s,0],[-s,c,0],[0,0,1]],atol=1e-5),'Only rigid world-Z rotation up to 15 degrees is supported; no scale')
+    if cell is None:
+        N.need(abs(np.degrees(angle))<=15.0001 and np.allclose(relative,[[c,s,0],[-s,c,0],[0,0,1]],atol=1e-5),'Only rigid world-Z rotation up to 15 degrees is supported; no scale')
     N.need(allow_same or not np.array_equal(old,new),'No matrix change')
     # Preserve the exact original homogeneous column.
     new[:,3]=old[:,3]
@@ -76,11 +85,11 @@ def digest(path):
     return h.hexdigest()
 
 
-def build(req,out_root,log=print,decoder=None,shared=(),exe=None):
+def build(req,out_root,log=print,decoder=None,shared=(),exe=None,aliases=()):
     from forge import Forge
     src=Path(req['archive']).resolve(); root=Path(out_root).resolve()
     N.need(src.is_file() and src.parent!=root and src.parent not in root.parents,'Output must be outside source directory')
-    for k in ('places','regions','sculpts','routes','nav_areas','climbable','climbable_outside','map_settings','spawns','boundaries'):
+    for k in ('groups','regions','sculpts','routes','nav_areas','climbable','climbable_outside','map_settings','spawns','boundaries'):
         N.need(not req.get(k),f'AC1 experimental builder does not support {k}')
     moves={}
     for m in req.get('moves',[]):
@@ -89,8 +98,28 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None):
     from collections import defaultdict
     import ac1_topology as T
     copies=defaultdict(list); removes=set()
-    for item in req.get('copies',[]):
-        N.need(isinstance(item,dict) and not item.get('climb'),'Unsupported copy request')
+    # Native placements reuse an eligible authored instance in its verified cell.
+    before=digest(src)
+    allowed=eligible(src,decoder)
+    placement_specs=req.get('places') or []
+    copy_specs=list(req.get('copies') or [])
+    cells={}
+    if placement_specs or copy_specs:
+        from native_placement import ac1_grid, resolve_places, native_keys
+        cells=ac1_grid(src,decoder)
+        if placement_specs:
+            import tempfile
+            native_keys(placement_specs,src,aliases)
+            N.need(exe is not None,'AC1 executable required for native placement')
+            from ac1_reflection import scan
+            known={h:t['name'] for h,t in scan(exe)['types'].items()}
+            copy_allowed=eligible(src,decoder,known_types=known)
+            with tempfile.TemporaryDirectory() as cache:
+                md=N.load(src,cache,log=log,decoder=decoder)
+                for spec in resolve_places(placement_specs,src,md,copy_allowed,cells,aliases):
+                    copy_specs.append(dict(spec,_library_place=True))
+    for item in copy_specs:
+        N.need(isinstance(item,dict) and not item.get('climb') and not item.get('group') and not item.get('path'),'Unsupported copy request')
         uid=bytes.fromhex(item['uid']);N.need(len(uid)==4,'Invalid copy UID')
         copies[uid].append(item)
     for item in req.get('removes',[]):
@@ -99,8 +128,6 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None):
     N.need(not (set(moves)&removes or set(copies)&removes),'Conflicting edits')
     targets=set(moves)|set(copies)|removes
     N.need(targets,'No supported AC1 edits')
-    before=digest(src)
-    allowed=eligible(src,decoder)
     N.need(targets<=allowed,'Request contains an unsupported or ambiguous entity; no archive was written')
     slots={};fresh=iter(())
     if copies or removes:
@@ -108,7 +135,7 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None):
         from ac1_reflection import scan
         known_types={h:t['name'] for h,t in scan(exe)['types'].items()}
         slots,fresh=T.prepare(src,copies,removes,tuple(Path(x).resolve() for x in shared),decoder,known_types,editable)
-    changes={};found=set();hashes={};names={};entries={};created=[]
+    changes={};found=set();hashes={};names={};entries={};created=[];placed=[]
     with Forge(str(src)) as f:
         N.need(f.version==25,'Not a v25 archive')
         for rec in f.records:
@@ -124,10 +151,12 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None):
                     body=transform(rec,rr,r,moves[r.uid]) if r.uid in moves else r.body
                     parts.append(T.encode_row(r,body))
                     for item in copies.get(r.uid,()):
-                        body=transform(rec,rr,r,item['matrix'],allow_same=True)
+                        N.need(rec.name in cells,'Copy cell is not in the verified world grid')
+                        body=transform(rec,rr,r,item['matrix'],allow_same=True,cell=cells[rec.name])
                         uid,body=T.copy_body(r,body,slots[r.uid],fresh)
                         name=r.name+'_RS_'+uid.hex()
                         added.append(T.encode_row(r,body,uid,name)); local_new.append(uid); created.append(uid.hex())
+                        if item.get('_library_place'):placed.append(uid.hex())
                 else:parts.append((r.serial,r.raw))
             if touched:
                 if local_new or local_removes:
@@ -189,4 +218,4 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None):
     except BaseException:
         shutil.rmtree(folder,ignore_errors=True);raise
     log(f'AC1 build: {len(moves)} transforms, {len(created)} copies, {len(removes)} removals; {len(hashes)-len(changes)} unchanged records')
-    return dict(dest=str(dst),verified=True,runtime_verified=False,checks=[f'{len(moves)} transforms, {len(created)} copies, {len(removes)} removals verified by readback',f'{len(hashes)-len(changes)} untouched payload hashes verified','Original archive SHA-256 unchanged'],report=['AC1 experimental build: offline validation only'],warnings=['Not verified in game; no cell relocation, physics rebuild or guidance edits'],created=created,added=created,placed=[],plugs=[],changed_records=len(changes),unchanged_records=len(hashes)-len(changes))
+    return dict(dest=str(dst),verified=True,runtime_verified=False,checks=[f'{len(moves)} transforms, {len(created)} copies, {len(removes)} removals verified by readback',f'{len(hashes)-len(changes)} untouched payload hashes verified','Original archive SHA-256 unchanged'],report=['AC1 experimental build: offline validation only'],warnings=['Not verified in game; no cell relocation, physics rebuild or guidance edits'],created=created,added=created,placed=placed,plugs=[],changed_records=len(changes),unchanged_records=len(hashes)-len(changes))

@@ -89,7 +89,7 @@ class MapData:
 
 _SCHEMA = None
 _TEX_TAG = ""                       # appended to the texture cache folder's name under another game's schema
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def schema_exe():

@@ -81,14 +81,22 @@ def _stamp(archive):
     return f"{os.path.basename(archive)}_{identity}_{st.st_size}_{st.st_mtime_ns}"
 
 
+def _native_cache_version(archive, base):
+    # Cache naming only: the actual reader is selected from the configured game
+    # directory, never just from the filename. Leave AC2/ACB/AC3 caches intact.
+    import ac1_sp, acrlib
+    name = os.path.basename(archive)
+    return base + int(bool(ac1_sp.world_name(name) or acrlib.WORLD.fullmatch(name)))
+
+
 def index_path(archive):
-    return os.path.join(LIB, f"{_stamp(archive)}_l{INDEX_VERSION}.json")
+    return os.path.join(LIB, f"{_stamp(archive)}_l{_native_cache_version(archive, INDEX_VERSION)}.json")
 
 
 def asset_dir(archive, mesh_hex):
     """mesh_hex: "<mesh uid>" (the model as its first plain object has it) or "<mesh uid>#<entity uid>" (as that one
     object of the map has it: its own collision and climb data - a building's parts)."""
-    return os.path.join(ASSETS, f"{_stamp(archive)}_a{ASSET_VERSION}", mesh_hex.replace("#", "_"))
+    return os.path.join(ASSETS, f"{_stamp(archive)}_a{_native_cache_version(archive, ASSET_VERSION)}", mesh_hex.replace("#", "_"))
 
 
 def key_of(archive, mesh_hex):
@@ -145,20 +153,58 @@ def _solid_shapes(md, e, box):
     return np.vstack(vs), np.vstack(ts)
 
 
+def _native_map(archive, log=print):
+    """Called in the existing per-archive child process; never leak schemas."""
+    import ac1_sp, acrlib
+    if ac1_sp.is_ac1(archive):
+        import ac1_native
+        cache, _ = ac1_sp.scope_cache(archive, ac1_sp.executable(), 'native-library-v1')
+        return ac1_native.load(archive, cache, log=log), 'AC1'
+    if acrlib.is_acr(archive):
+        acrlib.use_schema()
+        return mapdata.load(archive, log=log), 'ACR'
+    return mapdata.load(archive, log=log), None
+
+
+def _native_templates(archive, md, game):
+    """Native library entries are placeable only if the stock entity can be
+    cloned and is resident in a measured grid cell. Keep previews for the rest."""
+    from native_placement import ac1_grid, acr_grid, within
+    if game == 'AC1':
+        import ac1_build, ac1_sp
+        from ac1_reflection import scan
+        known={h:t['name'] for h,t in scan(ac1_sp.executable())['types'].items()}
+        allowed=ac1_build.eligible(archive,known_types=known)
+        cells=ac1_grid(archive)
+    else:
+        import acr_sp_edit
+        schema=mapdata.schema()
+        allowed=acr_sp_edit.survey(archive,schema)['allowed']
+        cells=acr_grid(archive,schema)
+    return {e.uid for e in md.entities if e.uid in allowed and not e.group and
+            within(cells.get(e.record),np.asarray(e.matrix).reshape(4,4)[3,:3])}
+
+
 def build_index(archive, log=print):
     """-> the index dict of one map (and writes it)."""
     import splib
     if splib.is_sp(archive):                    # a singleplayer archive (splib.py)
         os.makedirs(LIB, exist_ok=True)
         return splib.build_index(archive, index_path(archive), log=log)
-    import acrlib
-    acr = acrlib.is_acr(archive)                # a Revelations singleplayer world (acrlib.py): its own schema
-    if acr:
-        acrlib.use_schema()
+    import acrlib, ac1_sp
     from maps import title
-    md = mapdata.load(archive, log=log)
+    md, native_game = _native_map(archive, log=log)
+    native_allowed = set()
+    if native_game:
+        try:
+            native_allowed = _native_templates(archive, md, native_game)
+        except (ValueError, KeyError, struct.error) as exc:
+            log(f"Native templates unavailable: {exc}")
     reps, uses, blend = {}, {}, set()
-    for e in _cell_objects(md):
+    entities = _cell_objects(md)
+    if native_game:
+        entities.sort(key=lambda e: e.uid not in native_allowed)
+    for e in entities:
         if is_blend_marker(e.components):
             blend.add(e.mesh)
             continue
@@ -169,7 +215,7 @@ def build_index(archive, log=print):
         name, v, t = md.meshes[mid]
         if not len(t) or not len(v):
             continue
-        if acr and splib.LEAVE.search(name):     # (fog, markers, far mattes, skies: no model to place)
+        if native_game and splib.LEAVE.search(name):     # (fog, markers, far mattes, skies: no model to place)
             continue
         uv, prim, mats = md.mesh_extra.get(mid, (None, np.zeros(len(t), np.int32), []))
         lo, hi = v.min(0).astype(np.float64), v.max(0).astype(np.float64)
@@ -185,12 +231,12 @@ def build_index(archive, log=print):
             size=[round(float(x), 2) for x in hi - lo], lo=[round(float(x), 3) for x in lo],
             uses=uses[mid], materials=names[:6], n_materials=len(names), textured=textured,
             rep=e.uid.hex(), rep_name=e.name, group=e.group or "",
-            copyable=not acr and e.components != ["(not decoded)"],
+            copyable=e.uid in native_allowed if native_game else e.components != ["(not decoded)"],
             collision="own" if col is not None else ("other" if e.shapes else "none"),
             ground="Ground" in name or "Terrain" in name))
     entries.sort(key=lambda x: x["name"].lower())
-    out = dict(version=INDEX_VERSION, archive=os.path.abspath(archive),
-               title=acrlib.title(archive) if acr else title(archive), entries=entries)
+    out = dict(version=_native_cache_version(archive, INDEX_VERSION), archive=os.path.abspath(archive),
+               title=acrlib.title(archive) if native_game == "ACR" else "AC1: " + ac1_sp.world_name(archive) if native_game == "AC1" else title(archive), entries=entries)
     os.makedirs(LIB, exist_ok=True)
     tmp = index_path(archive) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -545,13 +591,18 @@ def extract(archive, mesh_hexes, log=print):
     import splib
     if splib.is_sp(archive):                    # SP models (splib.py)
         return splib.extract(archive, mesh_hexes, lambda h: asset_dir(archive, h), ASSET_VERSION, log=log)
-    import acrlib
-    if acrlib.is_acr(archive):                  # a Revelations singleplayer world (acrlib.py): its own schema
-        acrlib.use_schema()
     from ac3editor import sceneport
-    md = mapdata.load(archive, log=log)
+    md, native_game = _native_map(archive, log=log)
     reps = {}
-    for e in _cell_objects(md):
+    entities = _cell_objects(md)
+    if native_game:
+        try:
+            allowed = _native_templates(archive, md, native_game)
+        except (ValueError, KeyError, struct.error) as exc:
+            log(f"Native templates unavailable: {exc}")
+            allowed = set()
+        entities.sort(key=lambda e: e.uid not in allowed)
+    for e in entities:
         reps.setdefault(e.mesh, e)
     by_uid = {e.uid: e for e in md.entities}
 
@@ -560,7 +611,9 @@ def extract(archive, mesh_hexes, log=print):
         e = by_uid.get(bytes.fromhex(ent)) if ent else None
         return e if e is not None and e.mesh == bytes.fromhex(m) else reps.get(bytes.fromhex(m))
     todo = [h for h in mesh_hexes if not os.path.exists(os.path.join(asset_dir(archive, h), "asset.json"))]
-    native = native_climb(md, {h: rep_for(h) for h in todo if rep_for(h) is not None and rep_for(h).mesh in md.meshes},
+    # AC1 guidance uses its own native decoder, not AC3's map_walk. Eligible
+    # AC1 stock templates have no guidance; never invent preview handholds.
+    native = {} if native_game == 'AC1' else native_climb(md, {h: rep_for(h) for h in todo if rep_for(h) is not None and rep_for(h).mesh in md.meshes},
                           archive, log=log)
     out = []
     for h in mesh_hexes:
@@ -586,16 +639,16 @@ def extract(archive, mesh_hexes, log=print):
         if col is not None and crop is not None:
             col = _cut_shape(col, e, crop)
         merged = False
-        walk = map_walk(archive)
-        col_names = shape_tri_materials(md, e.shapes, walk) if col is not None else None
-        if col is None and e is not None:
+        walk = None if native_game == 'AC1' else map_walk(archive)
+        col_names = shape_tri_materials(md, e.shapes, walk) if col is not None and walk is not None else None
+        if col is None and e is not None and walk is not None:
             col = merged_collision(md, e, walk)
             merged = col is not None
             col_names = shape_tri_materials(md, walk["members"].get(e.uid, []), walk) if merged else None
         # a building part read as ITS object, with no collision of its own: none, as in its own map - its collision
         # is elsewhere, e.g. the barracks' wall pieces are covered by piece /14's FuzzyZone shell (their visible
         # triangles as collision, on the template's climbable material, would make the whole interior climbable)
-        nocol = col is None and "#" in h and crop is None      # (a cut piece of ground: its visible triangles)
+        nocol = col is None and (native_game == "AC1" or (native_game == "ACR" and e is not None and e.uid in allowed) or "#" in h and crop is None)      # (a cut piece of ground: its visible triangles)
         tmp = folder + ".tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
@@ -633,11 +686,11 @@ def extract(archive, mesh_hexes, log=print):
             edges = [ed for ed in edges if _in_crop((((np.asarray(ed[0]) + np.asarray(ed[1])) / 2) @ M4[:3, :3] +
                                                      M4[3, :3])[None, :2], crop)[0]]
         save_edges(tmp, edges)
-        meta = dict(version=ASSET_VERSION, archive=os.path.abspath(archive), mesh=h.partition("#")[0], name=name, native_edges=len(edges),
+        meta = dict(version=_native_cache_version(archive, ASSET_VERSION), archive=os.path.abspath(archive), mesh=h.partition("#")[0], name=name, native_edges=len(edges),
                     nv=int(len(v)), nt=int(len(t)), lo=lo.tolist(), hi=hi.tolist(),
                     collision="merged" if merged else "own" if col is not None else "none" if nocol else "visible",
-                    collision_tris=int(len(col[1])) if col is not None else int(len(t)),
-                    rep=e.uid.hex() if e is not None else None, materials=mat_info)
+                    collision_tris=int(len(col[1])) if col is not None else 0 if nocol else int(len(t)),
+                    rep=e.uid.hex() if e is not None else None, materials=mat_info, native_sp=native_game)
         with open(os.path.join(tmp, "asset.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=1)
         shutil.rmtree(folder, ignore_errors=True)
@@ -939,6 +992,8 @@ def asset_scene(keys, log=print):
         meshes.append(((u ^ (u >> 32)) & 0xFFFFFFFF, metas[k]["name"], v, uv, tr, subs))   # (SP uids are 64-bit)
         if isinstance(p.get("collision"), tuple):
             cv, ct = p["collision"]
+        elif metas[k].get("native_sp") and p.get("collision") == "none":
+            cv, ct = np.empty((0,3), np.float32), np.empty((0,3), np.uint32)
         else:
             cv, ct = v, tr
         shapes.append((k, metas[k]["name"], np.asarray(cv, np.float32), np.asarray(ct, np.uint32)))
@@ -983,8 +1038,9 @@ def asset_scene(keys, log=print):
             w.str(meta["name"])
             w.arr(np.eye(4, dtype=np.float32), "<f4")
             w.i32(k)
-            w.u32(1)
-            w.i32(k)
+            w.u32(1 if len(shapes[k][3]) else 0)
+            if len(shapes[k][3]):
+                w.i32(k)
             w.i32(0, -1)
             w.str("")
             w.str("")

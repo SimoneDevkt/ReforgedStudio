@@ -262,16 +262,27 @@ def verify_records(src, dest, expected):
     return len(a.records)
 
 
-def translate_archive(src, dest, moves, schema, log=print, census=None, copies=(), removes=(), shared=(), result=None):
+def translate_archive(src, dest, moves, schema, log=print, census=None, copies=(), removes=(), shared=(), result=None, places=(), aliases=()):
     """Write verified static rigid transforms and same-cell copies/removals."""
     import acr_topology as T
     src,dest=Path(src).resolve(),Path(dest).resolve();root=acrlib.root()
     if dest.exists() or dest==src or (root and inside(dest,root)):
         raise ValueError('Output must be new and outside the game installation')
-    if not (moves or copies or removes):raise ValueError('No supported edits requested')
+    if not (moves or copies or removes or places):raise ValueError('No supported edits requested')
     before=digest(src)
     census=census or survey(src,schema)
     if not census['safe']:raise ValueError('Critical objects failed exact decoding; no build written')
+    from native_placement import acr_grid, resolve_places, placement_matrix, native_keys
+    cells=acr_grid(src,schema) if copies or places else {}
+    copies=list(copies)
+    if places:
+        native_keys(places,src,aliases)
+        # The ACR worker has already selected the ACR schema; direct callers must
+        # use schema_for(exe) as well. Never switch the main AC3 worker's schema.
+        if M.schema() is not schema:raise ValueError('ACR placement needs the active ACR schema')
+        md=M.load(str(src),log=log)
+        for spec in resolve_places(places,src,md,census['allowed'],cells,aliases):
+            copies.append(dict(spec,_library_place=True))
     changes=collections.defaultdict(dict);by_copy=collections.defaultdict(list);remove_ids=set()
     for move in moves:
         uid=bytes.fromhex(move['uid'])
@@ -280,7 +291,7 @@ def translate_archive(src, dest, moves, schema, log=print, census=None, copies=(
         if uid in changes[idx]:raise ValueError('Duplicate edit UID')
         changes[idx][uid]=new_matrix(old,move['matrix'])
     for item in copies:
-        if not isinstance(item,dict) or item.get('climb'):raise ValueError('Unsupported copy request')
+        if not isinstance(item,dict) or item.get('climb') or item.get('group') or item.get('path'):raise ValueError('Unsupported copy request')
         uid=bytes.fromhex(item['uid'])
         if uid not in census['allowed']:raise ValueError('Copy target is not an eligible static entity')
         by_copy[uid].append(item)
@@ -296,13 +307,16 @@ def translate_archive(src, dest, moves, schema, log=print, census=None, copies=(
     for u,specs in by_copy.items():copy_records[census['allowed'][u][0]][u]=specs
     for u in remove_ids:remove_records[census['allowed'][u][0]].add(u)
     affected=set(changes)|set(copy_records)|set(remove_records)
-    image=ArchiveImage.read(os.fspath(src));expected={};created=[]
+    image=ArchiveImage.read(os.fspath(src));expected={};created=[];placed=[]
     with Forge(os.fspath(src)) as f:
         for rec in f.records:
             if rec.index not in affected:continue
             raw=f.read(rec);plain=decompress(split_prefix(raw)[1])
             if rec.index in copy_records or rec.index in remove_records:
-                updated,new=T.edit_cell(plain,changes[rec.index],copy_records[rec.index],remove_records[rec.index],C,schema,fresh,new_matrix)
+                def copy_matrix(old, matrix, allow_same=False):
+                    import numpy as np
+                    return placement_matrix(np.frombuffer(old,'<f4'),matrix,cells.get(rec.name)).tobytes()
+                updated,new=T.edit_cell(plain,changes[rec.index],copy_records[rec.index],remove_records[rec.index],C,schema,fresh,copy_matrix,placed=placed)
                 created.extend(new)
             else:updated=edit_plain(plain,changes[rec.index],C,schema)
             expected[rec.index]=reframe(raw,updated);set_payload(image,rec.index,expected[rec.index])
@@ -320,7 +334,7 @@ def translate_archive(src, dest, moves, schema, log=print, census=None, copies=(
             raise ValueError('Copy/removal failed readback')
         if digest(src)!=before:raise ValueError('Source changed during build verification')
         with candidate.open('rb') as a,dest.open('xb') as b:shutil.copyfileobj(a,b)
-    if result is not None:result.update(created=created,removed=len(remove_ids))
+    if result is not None:result.update(created=created,removed=len(remove_ids),placed=placed)
     log(f'ACR SP: {len(moves)} transforms, {len(created)} copies, {len(remove_ids)} removals; {count} payloads verified')
     return count,len(expected)
 
@@ -350,10 +364,10 @@ def original_path(archive):
 def build_request(req, schema, log=print):
     if not experimental():
         raise RuntimeError('Experimental ACR SP builds are disabled')
-    unsupported = ('places','regions','sculpts','routes','nav_areas','climbable',
+    unsupported = ('regions','sculpts','routes','nav_areas','climbable',
                    'climbable_outside','spawns','map_settings','boundaries','groups')
     if any(req.get(k) for k in unsupported):
-        raise ValueError('Unsupported edit: ACR supports static move/rotate/copy/remove only')
+        raise ValueError('Unsupported edit: ACR supports native static move/rotate/copy/remove/stock placement only')
     src = original_path(req['archive'])
     requested = Path(req['archive']).resolve()
     if requested != src.resolve():
@@ -367,17 +381,17 @@ def build_request(req, schema, log=print):
     dest = out / src.name
     before=digest(src);details={}
     shared=[p for p in Path(acrlib.root()).glob('DataPC*.forge') if p.name.lower() in {'datapc.forge','datapc_extra.forge'}]
-    if (req.get('copies') or req.get('removes')) and not (Path(acrlib.root())/'DataPC.forge').is_file():
+    if (req.get('copies') or req.get('removes') or req.get('places')) and not (Path(acrlib.root())/'DataPC.forge').is_file():
         raise ValueError('DataPC.forge is required for UID/reference census')
     try:
-        count,changed=translate_archive(src,dest,req.get('moves') or [],schema,log=log,copies=req.get('copies') or [],removes=req.get('removes') or [],shared=shared,result=details)
+        count,changed=translate_archive(src,dest,req.get('moves') or [],schema,log=log,copies=req.get('copies') or [],removes=req.get('removes') or [],shared=shared,result=details,places=req.get('places') or [],aliases=(requested,))
         if digest(src)!=before:raise ValueError('Source changed during build')
     except BaseException:
         shutil.rmtree(out,ignore_errors=True);raise
     manifest = dict(game='ACR', edition='SP', name=src.name, verified=True,
                     source_sha256=before, build_sha256=digest(dest))
     (out / MANIFEST).write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-    return dict(dest=os.fspath(dest), verified=True, runtime_verified=False, created=details['created'], placed=[], added=details['created'], plugs=[],
+    return dict(dest=os.fspath(dest), verified=True, runtime_verified=False, created=details['created'], placed=details['placed'], added=details['created'], plugs=[],
                 report=[f'{len(req.get("moves",[]))} transforms, {len(details["created"])} copies, {details["removed"]} removals in {changed} record(s)'],
                 checks=[f'{count} record payloads verified; changed matrices read back'],
                 warnings=['Experimental ACR SP build: no in-game validation or cell relocation; use only for testing.'])

@@ -141,7 +141,7 @@ def prepare(archive,shared,copies,removes,C,schema,allowed):
     return iter(fresh_pool(total,scan(archive,shared)))
 
 
-def edit_cell(plain,changes,copies,removes,C,schema,fresh,transform):
+def edit_cell(plain,changes,copies,removes,C,schema,fresh,transform,placed=None):
     from mapwalk import walk,rebuild,object_bytes,NO_FILTER
     from transplant import object_at
     rows,table=walk(plain);out=[];seen=set();created=[];new_by_src=defaultdict(list);grid_slots=[]
@@ -168,6 +168,7 @@ def edit_cell(plain,changes,copies,removes,C,schema,fresh,transform):
             clone=dict(obj,name=obj['name']+'_RS_'+fresh_uid.hex())
             out.append((int.from_bytes(fresh_uid,'little'),object_bytes(clone,encoded),filt))
             created.append(fresh_uid.hex());new_by_src[uid].append(fresh_uid)
+            if placed is not None and spec.get('_library_place'):placed.append(fresh_uid.hex())
     if seen!=targets:raise ValueError('Missing edit targets')
     if copies or removes:
         if len(grid_slots)!=1:raise ValueError('Expected one GridCellDataBlock')
