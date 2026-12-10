@@ -101,7 +101,7 @@ def within(rect,point):
     return rect is not None and rect[0]<=point[0]<rect[2] and rect[1]<=point[1]<rect[3]
 
 
-def placement_matrix(old,requested,rect):
+def placement_matrix(old,requested,rect,cross=False):
     """The authored entity and its new pivot must be in the same measured cell.
     No scale changes, reflection, or teleport to a different streaming cell.
     """
@@ -110,9 +110,12 @@ def placement_matrix(old,requested,rect):
     b=b.reshape(4,4)
     require(np.isfinite(a).all() and np.allclose(a[:,3],(0,0,0,1),atol=1e-6)
             and np.allclose(b[:,3],a[:,3],atol=1e-6),'Expected affine placement matrix')
-    require(within(rect,a[3,:3]) and within(rect,b[3,:3]),
-            'Placement outside the template streaming cell: choose a native model already present in the destination cell')
-    require(abs(b[3,2]-a[3,2]) <= 32,'Native placement vertical offset exceeds 32 m')
+    if cross:
+        require(within(rect,b[3,:3]),'Placement outside the target streaming cell')
+    else:
+        require(within(rect,a[3,:3]) and within(rect,b[3,:3]),
+                'Placement outside the template streaming cell: choose a native model already present in the destination cell')
+        require(abs(b[3,2]-a[3,2]) <= 32,'Native placement vertical offset exceeds 32 m')
     rel=np.linalg.solve(a[:3,:3],b[:3,:3])
     require(np.allclose(rel@rel.T,np.eye(3),atol=1e-5) and abs(np.linalg.det(rel)-1)<1e-5,
             'Native placement preserves authored scale; only rigid transforms are supported')
@@ -140,7 +143,7 @@ def native_keys(places,archive,aliases=()):
     return out
 
 
-def resolve_places(places,archive,md,allowed,bounds,aliases=()):
+def resolve_places(places,archive,md,allowed,bounds,aliases=(),owners=None,crosscell=False):
     """Turn Library placements into actual native copy requests. A mesh UID
     alone is not an entity UID. Select a verified template in the target cell,
     with matching scale and authored collision mode; explicit #UID is strict.
@@ -157,9 +160,13 @@ def resolve_places(places,archive,md,allowed,bounds,aliases=()):
             # Prefer the nearest valid instance with the native collision.
             distance=float(np.linalg.norm(m[3,:3]-np.asarray(e.matrix).reshape(4,4)[3,:3]))
             options.append((not bool(e.shapes),distance,e.uid,m))
+        if not options and crosscell and owners is not None:
+            options=cross_options(spec,mesh,explicit,md,allowed,bounds,owners)
         require(options,f"{spec.get('name',mesh.hex())}: no eligible native template in the destination cell with compatible scale/collision")
-        _,_,uid,m=min(options,key=lambda x:x[:3])
-        result.append(dict(uid=uid.hex(),matrix=m.ravel().tolist(),name=spec.get('name',mesh.hex())))
+        opt=min(options,key=lambda x:x[:3]);_,_,uid,m=opt[:4]
+        item=dict(uid=uid.hex(),matrix=m.ravel().tolist(),name=spec.get('name',mesh.hex()))
+        if len(opt)>4:item['target_cell']=opt[4]
+        result.append(item)
     return result
 
 
@@ -197,3 +204,46 @@ def reachable(uids, owners, bounds, target_cell):
         if not ok:
             missing.append(u)
     return not missing, missing
+
+
+def target_cell(point,bounds):
+    """Smallest measured cell rectangle (finest level) holding the XY point."""
+    best=None
+    for name,r in bounds.items():
+        if within(r,point) and (best is None or (r[2]-r[0])<(bounds[best][2]-bounds[best][0])):best=name
+    return best
+
+
+def aabb_inside(entity_matrix,vertices,rect):
+    """All eight corners of the mesh's local AABB, transformed, must stay in rect."""
+    v=np.asarray(vertices,dtype=np.float64).reshape(-1,3)
+    require(len(v)>0,'Template has no geometry bounds')
+    lo,hi=v.min(0),v.max(0);m=np.asarray(entity_matrix,dtype=np.float64).reshape(4,4)
+    for k in range(8):
+        c=np.array([hi[i] if k>>i&1 else lo[i] for i in range(3)])
+        w=c@m[:3,:3]+m[3,:3]
+        if not within(rect,w):return False
+    return True
+
+
+def cross_options(spec,mesh,explicit,md,allowed,bounds,owners):
+    """Experimental cross-cell candidates: target = finest cell holding the new
+    pivot; the whole transformed AABB must fit and every resource must pass
+    `reachable`. Returns tuples (no_collision,distance,uid,matrix,target_cell)."""
+    req=np.asarray(spec['matrix'],dtype=np.float64).reshape(4,4)
+    cell=target_cell(req[3,:3],bounds)
+    if cell is None:return []
+    rect=bounds[cell];out=[]
+    for e in md.entities:
+        if e.uid not in allowed or e.group or e.mesh!=mesh or (explicit and e.uid!=explicit):continue
+        if e.record==cell:continue
+        uids=[e.mesh]+[s if isinstance(s,bytes) else s[0] for s in e.shapes if s]
+        if not reachable(uids,owners,bounds,cell)[0]:continue
+        try:
+            m=placement_matrix(e.matrix,spec['matrix'],rect,cross=True)
+            ent=md.meshes.get(e.mesh)
+            if ent is None or not aabb_inside(m,ent[1],rect):continue
+        except (ValueError,np.linalg.LinAlgError):continue
+        d=float(np.linalg.norm(m[3,:3]-np.asarray(e.matrix).reshape(4,4)[3,:3]))
+        out.append((not bool(e.shapes),d,e.uid,m,cell))
+    return out

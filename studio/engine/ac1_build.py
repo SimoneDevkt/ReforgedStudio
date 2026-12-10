@@ -56,7 +56,7 @@ def eligible(archive,decoder=None,known_types=None):
     return {u for u in good if counts[u]==1 and u not in embedded}
 
 
-def transform(rec,rr,row,requested,allow_same=False,cell=None):
+def transform(rec,rr,row,requested,allow_same=False,cell=None,cross=False):
     old,p=editable(rec,rr,row)
     new=np.asarray(requested,dtype='<f4')
     N.need(new.shape==(16,) and np.isfinite(new).all(),'Expected 16 finite matrix values')
@@ -64,7 +64,7 @@ def transform(rec,rr,row,requested,allow_same=False,cell=None):
     N.need(np.allclose(new[:,3],old[:,3],atol=1e-6),'Not an affine transform')
     if cell is not None:
         from native_placement import placement_matrix
-        new=placement_matrix(old,requested,cell)
+        new=placement_matrix(old,requested,cell,cross=cross)
     else:
         N.need(np.linalg.norm(new[3,:3]-old[3,:3])<=1.00001,'Experimental translation limit: 1 m')
     relative=np.linalg.solve(old[:3,:3].astype('f8'),new[:3,:3].astype('f8'))
@@ -116,7 +116,12 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None,aliases=()):
             copy_allowed=eligible(src,decoder,known_types=known)
             with tempfile.TemporaryDirectory() as cache:
                 md=N.load(src,cache,log=log,decoder=decoder)
-                for spec in resolve_places(placement_specs,src,md,copy_allowed,cells,aliases):
+                crosscell=os.environ.get('REFORGED_AC1_CROSSCELL')=='1'
+                owners=None
+                if crosscell:
+                    from native_placement import resource_owners
+                    owners=resource_owners(src,decoder)
+                for spec in resolve_places(placement_specs,src,md,copy_allowed,cells,aliases,owners=owners,crosscell=crosscell):
                     copy_specs.append(dict(spec,_library_place=True))
     for item in copy_specs:
         N.need(isinstance(item,dict) and not item.get('climb') and not item.get('group') and not item.get('path'),'Unsupported copy request')
@@ -136,6 +141,22 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None,aliases=()):
         known_types={h:t['name'] for h,t in scan(exe)['types'].items()}
         slots,fresh=T.prepare(src,copies,removes,tuple(Path(x).resolve() for x in shared),decoder,known_types,editable)
     changes={};found=set();hashes={};names={};entries={};created=[];placed=[]
+    # Experimental cross-cell placements: the clone lands in the target cell's
+    # record (needs REFORGED_AC1_CROSSCELL=1 plus the reachability probe).
+    cross_added=defaultdict(list)
+    cross_items={u:[i for i in v if i.get('target_cell')] for u,v in copies.items()}
+    if any(cross_items.values()):
+        with Forge(str(src)) as f0:
+            for rec in f0.records:
+                if rec.name=='GlobalMetaFile':continue
+                rr0=N.rows(N.decode_chunked(f0.read(rec),decoder))
+                for r in rr0:
+                    for item in cross_items.get(r.uid,()):
+                        tc=item['target_cell'];N.need(tc in cells,'Target cell is not in the verified world grid')
+                        body=transform(rec,rr0,r,item['matrix'],allow_same=True,cell=cells[tc],cross=True)
+                        uid,body=T.copy_body(r,body,slots[r.uid],fresh)
+                        cross_added[tc].append((T.encode_row(r,body,uid,r.name+'_RS_'+uid.hex()),uid))
+                        created.append(uid.hex());placed.append(uid.hex())
     with Forge(str(src)) as f:
         N.need(f.version==25,'Not a v25 archive')
         for rec in f.records:
@@ -151,6 +172,7 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None,aliases=()):
                     body=transform(rec,rr,r,moves[r.uid]) if r.uid in moves else r.body
                     parts.append(T.encode_row(r,body))
                     for item in copies.get(r.uid,()):
+                        if item.get('target_cell'):continue
                         N.need(rec.name in cells,'Copy cell is not in the verified world grid')
                         body=transform(rec,rr,r,item['matrix'],allow_same=True,cell=cells[rec.name])
                         uid,body=T.copy_body(r,body,slots[r.uid],fresh)
@@ -158,6 +180,8 @@ def build(req,out_root,log=print,decoder=None,shared=(),exe=None,aliases=()):
                         added.append(T.encode_row(r,body,uid,name)); local_new.append(uid); created.append(uid.hex())
                         if item.get('_library_place'):placed.append(uid.hex())
                 else:parts.append((r.serial,r.raw))
+            for row_bytes,uid in cross_added.get(rec.name,()):
+                added.append(row_bytes);local_new.append(uid);touched=True
             if touched:
                 if local_new or local_removes:
                     grids=[r for r in rr if r.kind==N.H('GridCellDataBlock')]

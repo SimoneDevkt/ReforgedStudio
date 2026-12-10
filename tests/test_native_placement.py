@@ -79,3 +79,35 @@ class ReachTests(unittest.TestCase):
         ok,miss=P.reachable([b'a',b'b'],o,b,'Cell00002_DataBlock')
         self.assertEqual((ok,miss),(False,[b'a']))
         self.assertFalse(P.reachable([b'x'],o,b,'Cell00001_DataBlock')[0])
+
+
+class CrossCellTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('AC1_PARADISE_ARCHIVE') and os.environ.get('AC1_TEST_EXE'),'AC1 fixture required')
+    def test_ac1_crosscell_experimental(self):
+        import ac1_native as N, ac1_build as B, ac1_sp
+        from ac1_reflection import scan
+        src=Path(os.environ['AC1_PARADISE_ARCHIVE']);exe=Path(os.environ['AC1_TEST_EXE']);before=B.digest(src)
+        known={h:t['name'] for h,t in scan(exe)['types'].items()}
+        allowed=B.eligible(src,known_types=known);bounds=P.ac1_grid(src);owners=P.resource_owners(src)
+        cache,_=ac1_sp.scope_cache(str(src),str(exe),'xcell-test');md=N.load(src,cache,log=lambda *a:None)
+        hit=None
+        for e in md.entities:
+            if hit or e.uid not in allowed or e.group or not e.mesh or e.record not in bounds:continue
+            for dx,dy in ((8,0),(-8,0),(0,8),(0,-8),(24,0),(-24,0),(0,24),(0,-24),(64,0),(-64,0)):
+                m=np.asarray(e.matrix,dtype=np.float64).reshape(4,4).copy();m[3,0]+=dx;m[3,1]+=dy
+                opts=P.cross_options(dict(matrix=m.ravel().tolist()),e.mesh,e.uid,md,allowed,bounds,owners)
+                if opts:hit=(e,m,opts[0][4]);break
+        self.assertIsNotNone(hit,'no reachable cross-cell candidate found')
+        e,m,cell=hit
+        with patch.dict(os.environ,{'REFORGED_AC1_CROSSCELL':'1'}),tempfile.TemporaryDirectory() as td:
+            result=B.build(dict(archive=str(src),places=[dict(key=str(src)+'|'+e.mesh.hex()+'#'+e.uid.hex(),matrix=m.ravel().tolist(),solid=True,climb='native')]),td,exe=exe)
+            self.assertTrue(result['verified']);self.assertEqual(len(result['placed']),1)
+            new=bytes.fromhex(result['placed'][0]);where=[]
+            for rec,rows in N.read_records(result['dest']):
+                for r in rows:
+                    if r.uid==new:
+                        where.append(rec.name)
+                        self.assertIn(new,N.cell_objects(next(g for g in rows if g.kind==N.H('GridCellDataBlock'))))
+            self.assertEqual(where,[cell]);self.assertNotEqual(cell,e.record)
+            print('crosscell',e.record,'->',cell)
+        self.assertEqual(B.digest(src),before)
