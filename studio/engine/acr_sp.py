@@ -53,8 +53,8 @@ def _viewer(req):
         if native.experimental():
             from ac2editor import acr
             allowed = acr.eligible(archive)
-            fixed = {e.uid for e in md.entities if e.uid not in allowed or e.group is not None}
-        cache = scene_cache.write(archive, md, tag='acr_sp_v4_' + ident + ('_edit' if native.experimental() else '_view'), fixed_uids=fixed)
+            fixed = {e.uid for e in md.entities if e.uid not in allowed}
+        cache = scene_cache.write(archive, md, tag='acr_sp_v5_' + ident + ('_edit' if native.experimental() else '_view'), fixed_uids=fixed)
         return dict(cache=cache, skipped=md.skipped)
     if req['action'] == 'climb':
         import climbview
@@ -72,6 +72,17 @@ def _viewer(req):
     if req['action'] == 'build':
         return native.build_request(req['request'], schema)
     raise ValueError('Unknown ACR viewer command')
+
+
+def write_limits(archive, path):
+    """{uid: {'remove': why it can't be removed}} of a map's objects (worker command `limits`)."""
+    from ac2editor import acr
+    allowed = acr.eligible(archive)
+    by = acr.named_by(archive, {int.from_bytes(u, 'little') for u in allowed})
+    out = {struct.pack('<I', u).hex(): {'remove': f'{sorted(n for _o, n in who)[0]} refers to it'} for u, who in by.items()}
+    tmp = Path(str(path) + '.tmp')
+    tmp.write_text(json.dumps(out), encoding='utf-8')
+    os.replace(tmp, path)
 
 
 def audit(archive, exe=None):
@@ -140,6 +151,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('viewer')
+    w = sub.add_parser('limits'); w.add_argument('archive'); w.add_argument('output')
     a = sub.add_parser('audit')
     a.add_argument('archive')
     a.add_argument('--exe')
@@ -153,6 +165,9 @@ def main():
         with contextlib.redirect_stdout(sys.stderr):
             result = _viewer(req)
         print(json.dumps(result))
+    elif args.command == 'limits':
+        with contextlib.redirect_stdout(sys.stderr):
+            write_limits(args.archive, args.output)
     elif args.command == 'audit':
         with contextlib.redirect_stdout(sys.stderr):
             result = audit(args.archive, args.exe)

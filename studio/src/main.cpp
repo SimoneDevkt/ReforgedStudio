@@ -690,7 +690,7 @@ struct App {
         gen_climb_want = json();
         cant_remove.clear();
         cant_copy.clear();
-        limits_ready = workspace || scene_caps.game != "AC1";
+        limits_ready = workspace || (scene_caps.game != "AC1" && scene_caps.game != "ACR");
         limits_next = 0;
         if (show_climb && scene_caps.climb) load_climb();
         if (map_has_blend() && show_blend) load_blend();
@@ -5372,7 +5372,7 @@ void App::ui_inspector() {
                                                                          "moving them by hand comes in a later stage."
                                                                        : "Its entity doesn't decode: it can't be edited.");
 
-    if (!placed && scene_caps.game == "AC1" && !workspace) {
+    if (!placed && (scene_caps.game == "AC1" || scene_caps.game == "ACR") && !workspace) {
         ImGui::PushTextWrapPos(0);
         auto r = cant_remove.find(e.uid), c = cant_copy.find(e.uid);
         if (r != cant_remove.end()) ImGui::TextColored(ImVec4(1, 0.7f, 0.4f, 1), "Can't be removed: %s", r->second.c_str());
@@ -5398,8 +5398,8 @@ void App::ui_inspector() {
         m.set_pos(keep);
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
-    if (scene_caps.game == "AC1" && !workspace) {
-        // (AC1's builder makes resized meshes and collision: the other games' don't)
+    if (!workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR" || (placed && scene_caps.game != "AC3"))) {
+        // (these builders make resized meshes and collision; AC2's and Brotherhood's only of library models)
         float size = std::sqrt(m.m[0] * m.m[0] + m.m[1] * m.m[1] + m.m[2] * m.m[2]), s0 = size;
         if (ImGui::DragFloat("Size", &size, 0.01f, 0.1f, 10.0f, "%.2f x", ImGuiSliderFlags_AlwaysClamp) && s0 > 1e-4f && size >= 0.1f) {
             float k = size / s0;

@@ -36,7 +36,7 @@ def stock_copies(src, log=print):
         allowed = acr.eligible(str(src))
         by_mesh = {}
         for e in md.entities:
-            if e.group is None and e.uid in allowed and e.mesh is not None:
+            if e.uid in allowed and e.mesh is not None:
                 by_mesh.setdefault(e.mesh, []).append(e)
         rest, copies = [], []
         for p in places:
@@ -53,7 +53,8 @@ def stock_copies(src, log=print):
                     old = np.asarray(e.matrix, np.float64).reshape(4, 4)
                     rel = np.linalg.inv(old[:3, :3]) @ M4[:3, :3]
                     solid = allowed[e.uid][2]
-                    if not np.allclose(rel @ rel.T, np.eye(3), atol=1e-3) or solid != bool(p.get("solid", True)) and len(options) == 1 and solid:
+                    size = float(np.cbrt(np.linalg.det(rel)))      # (evenly resized: still a copy of it)
+                    if size <= 0 or not np.allclose(rel @ rel.T, np.eye(3) * size * size, atol=2e-3 * size * size) or solid != bool(p.get("solid", True)) and len(options) == 1 and solid:
                         continue        # (another size, or collision turned off: built as a model)
                     rank = (solid != bool(p.get("solid", True)), float(np.linalg.norm(old[3, :3] - M4[3, :3])))
                     if best is None or rank < best[0]:
@@ -71,9 +72,10 @@ def build_request(req, log=print):
     from ac2editor import acr, scenebuild
     if not native.experimental():
         raise RuntimeError("Experimental ACR SP builds are disabled")
-    bad = [k for k in UNSUPPORTED if req.get(k)]
+    bad = dropped = [k for k in UNSUPPORTED if req.get(k)]
     if bad:
-        raise ValueError("Revelations: not supported yet: " + ", ".join(bad))
+        log("Revelations: not supported yet, left out: " + ", ".join(bad))
+        req = {k: v for k, v in req.items() if k not in bad}
     src = native.original_path(req["archive"])
     requested = Path(req["archive"]).resolve()
     if requested != Path(src).resolve():
@@ -99,6 +101,7 @@ def build_request(req, log=print):
     except BaseException:
         shutil.rmtree(dest.parent, ignore_errors=True)
         raise
+    res.setdefault("warnings", []).extend(f"{k.replace('_', ' ')}: not supported in Revelations, left out" for k in dropped)
     ok = ok and not bad
     for k in [k for k in res if k.startswith("_")]:
         res.pop(k)

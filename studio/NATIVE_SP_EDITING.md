@@ -52,3 +52,13 @@ Objects inside EntityGroups (`studio/engine/ac1_groups.py`) can be moved, copied
 - Generated climbing is previewed before the build. AC1 models can be placed in the other games, with their own climbing edges.
 
 Confirmed in game on Masyaf.
+
+## Revelations: groups, sizes, safe removals (2026-12-10)
+
+- Objects inside groups can be moved (the group's box grows with them), copied and removed (a group goes with its last object). Objects with sounds, effects or a moving body too, as long as none of their parts holds the object's place a second time. Editable: Masyaf 4,347 (4,106 before), Constantinople 60,441 (53,633).
+- What a mission or another object names isn't removed; Studio says so beforehand (engine `limits`).
+- What can't be done is left out with a warning; the rest is built.
+- Size: objects and copies get resized meshes, collision, climbing edges and bounds (`acr.Sizer`); library models are made that size, on AC2 and Brotherhood maps too. Not for objects inside a group, or whose model is in DataPC.forge.
+- Generated climbing is previewed. Final Temple still has no object to build outside models from.
+
+Confirmed in game on Masyaf; verified offline on Hagia Sophia and Constantinople.

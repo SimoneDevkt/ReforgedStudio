@@ -845,6 +845,26 @@ def _load_asset_parts(folder, solid, climb_mode):
     return parts
 
 
+def _even_size(M4):
+    """The size of a matrix that resizes evenly; 1.0 for any other (it stays as it is)."""
+    d = float(np.linalg.det(M4[:3, :3]))
+    if not np.isfinite(d) or d <= 0:
+        return 1.0
+    s = d ** (1.0 / 3.0)
+    if abs(s - 1.0) < 2e-3 or not np.allclose(M4[:3, :3] @ M4[:3, :3].T, np.eye(3) * s * s, atol=2e-3 * s * s):
+        return 1.0
+    return s
+
+
+def _resize_part(a, size):
+    """A part of _load_asset_parts at another size."""
+    from . import acr
+    a["vb"] = acr.scale_vertices(a["vb"], size)
+    for k in ("V", "CV", "shift"):
+        a[k] = a[k] * size
+    a["edges"] = [(x * size, y * size, n0, n1, s) for x, y, n0, n1, s in a["edges"]]
+
+
 # ------------------------------------------------------------------ cross-cell dependency closure (copies) --
 
 def _collect_entity_deps(ent_blob, ent_body, src_by_id, src_data, src_links_map):
@@ -1035,6 +1055,48 @@ def build(req, log=print, out_root=None, stock=None):
     moved_out = []
     removed_out = []
     copied_out = []
+    sizer = None
+
+    if world is not None and removes:
+        names = {oid: nm for _l, d, f0, _t in plain.values() for oid, nm, kind, *_r in templates.raw_objects(d, f0)
+                 if kind == ac2data.T_ENTITY and oid in vanilla_loc}
+        ids = {_uid_u32(h) for h in removes}
+        by = acr.named_by(src, ids, [(d, f0) for _l, d, f0, _t in plain.values()])
+        stay = {}
+        while True:                                 # (named by another object that goes: all right, unless that one stays)
+            more = {u: next(n for o, n in by[u] if o not in ids or o in stay) for u in by
+                    if u not in stay and any(o not in ids or o in stay for o, _n in by[u])}
+            if not more:
+                break
+            stay.update(more)
+        for u, n in sorted(stay.items()):
+            warnings.append(f"{names.get(u, f'0x{u:08X}')}: not removed ({n} refers to it)")
+        removes = [h for h in removes if _uid_u32(h) not in stay]
+
+    def from_world(ri, oid, parent):
+        """(name, object, its fields' offset) of an Entity of a Revelations cell; a group's member as one of its own."""
+        o = next(x for x in templates.raw_objects(plain[ri][1], plain[ri][2]) if x[0] == parent)
+        blob = bytes(plain[ri][1][o[3]:o[3] + o[4]])
+        b0 = o[5] - o[3]
+        if oid == parent:
+            return o[1], blob, b0
+        return o[1], bytes(_header(ac2data.T_ENTITY, o[1], oid, acr.member_body(blob[b0 - 10:], oid)[10:])), b0
+
+    def resized(ce_cell, blob, b0, size):
+        """An Entity object at a size, what it needs queued in its cell."""
+        nonlocal sizer
+        if size == 1.0:
+            return blob
+        sizer = sizer or acr.Sizer(world, fresh)
+        out, rows_ = sizer.entity(blob, b0, size)
+        ce = edit_of(ce_cell)
+        for did, dep, dri in rows_:
+            ce["deps"].append([did, dep])
+            deps_, links_ = world.closure(dep, dri, ce_cell)
+            ce["deps"].extend(deps_)
+            for lx, lk in links_.items():
+                ce["links"].setdefault(lx, lk)
+        return out
 
     # 1. Queue moves
     for mv in moves:
@@ -1045,19 +1107,26 @@ def build(req, log=print, out_root=None, stock=None):
             continue
         _ri, cno, is_inline, parent_oid = loc
         if world is not None:
-            o = next(x for x in templates.raw_objects(plain[_ri][1], plain[_ri][2]) if x[0] == parent_oid)
-            blob = bytes(plain[_ri][1][o[3]:o[3] + o[4]])
+            nm_ = mv["uid"]
             try:
-                if is_inline or o[2] != ac2data.T_ENTITY:
-                    raise ValueError("part of a group")
-                why = acr.plain_reason(acr.decode(blob[o[5] - o[3] - 10:]))
+                nm_, blob, b0_ = from_world(_ri, uid, parent_oid)
+                why = acr.plain_reason(acr.decode(blob[b0_ - 10:]))
                 if why:
                     raise ValueError(why)
-                new = acr.edit_blob(blob, o[5] - o[3], mv["matrix"])
-                dst = world.cell_at(acr.center(bytes(new[o[5] - o[3] - 10:])), cno)
-            except ValueError as exc:
-                raise ValueError(f"{o[1]}: can't be moved ({exc})") from exc
-            if dst != cno:                          # (it goes to the cell it is now in, with what it needs there)
+                matrix, size = acr.split_size(acr.matrix_of(blob[b0_ - 10:]), mv["matrix"])
+                if is_inline and size != 1.0:
+                    raise ValueError("an object inside a group can't be resized")
+                new = acr.edit_blob(blob, b0_, matrix)
+                dst = world.cell_at(acr.center(bytes(new[b0_ - 10:])), cno)
+                new = resized(dst, new, b0_, size)
+            except (ValueError, np.linalg.LinAlgError, struct.error) as exc:
+                warnings.append(f"{nm_}: left where it was ({exc})")
+                continue
+            if size != 1.0 and dst == cno:
+                edit_of(cno).setdefault("replaced", {})[uid] = new
+                moved_out.append(dict(uid=uid, matrix=list(mv["matrix"]), cell=cno, inline=False))
+                continue
+            if dst != cno and not is_inline:        # (it goes to the cell it is now in, with what it needs there)
                 edit_of(cno)["removes"].add(uid)
                 deps_, links_ = world.closure(blob, _ri, dst)
                 ce = edit_of(dst)
@@ -1099,29 +1168,39 @@ def build(req, log=print, out_root=None, stock=None):
             warnings.append(f"copy: entity {cp['uid']} not found in level-0 cells")
             continue
         src_ri, src_cno, is_inline, _parent_oid = loc
-        if is_inline:
+        if is_inline and world is None:
             warnings.append(f"copy: inline EntityGroup member {cp['uid']} skipped (duplicate the parent group instead)")
             continue
         s_links, s_data, s_first, _s_tail = plain[src_ri]
         s_objs = list(templates.raw_objects(s_data, s_first))
         s_by_id = {o[0]: o for o in s_objs}
         src_o = s_by_id.get(uid)
-        if src_o is None or src_o[2] != ac2data.T_ENTITY:
+        if world is not None:
+            try:
+                src_nm, src_blob, src_b0 = from_world(src_ri, uid, _parent_oid)
+            except (ValueError, struct.error) as exc:
+                warnings.append(f"copy of {cp.get('name', cp['uid'])}: left out ({exc})")
+                continue
+            src_o = (uid, src_nm)
+        elif src_o is None or src_o[2] != ac2data.T_ENTITY:
             warnings.append(f"copy: {cp['uid']} is not a plain Entity")
             continue
-
-        src_blob = bytes(s_data[src_o[3]:src_o[3] + src_o[4]])
-        src_b0 = src_o[5] - src_o[3]
+        else:
+            src_blob = bytes(s_data[src_o[3]:src_o[3] + src_o[4]])
+            src_b0 = src_o[5] - src_o[3]
         if world is not None:
             cp_name = _sanitize_name(f"{src_o[1]}_copy{ci_idx:02d}", f"ACR_Copy_{ci_idx:02d}")
             while cp_name in used_names:
                 cp_name += "x"
             used_names.add(cp_name)
             try:
-                new_id, te = acr.clone(src_blob, src_b0, cp["matrix"], cp_name, fresh)
+                matrix, size = acr.split_size(acr.matrix_of(src_blob[src_b0 - 10:]), cp["matrix"])
+                new_id, te = acr.clone(src_blob, src_b0, matrix, cp_name, fresh)
                 dst_cell = world.cell_at(acr.center(bytes(te[12 + len(cp_name):])), src_cno)
-            except ValueError as exc:
-                raise ValueError(f"{src_o[1]}: can't be copied ({exc})") from exc
+                te = resized(dst_cell, te, 12 + len(cp_name) + 10, size)
+            except (ValueError, np.linalg.LinAlgError, struct.error) as exc:
+                warnings.append(f"copy of {src_o[1]}: left out ({exc})")
+                continue
             ce = edit_of(dst_cell)
             ce["roots"].append([new_id, te])
             if dst_cell != src_cno:
@@ -1165,6 +1244,9 @@ def build(req, log=print, out_root=None, stock=None):
                 ce["links"].setdefault(lx, lk)
         created_uids.append(struct.pack("<I", new_ids[0]).hex())
         copied_out.append(dict(name=cp_name, uid=new_ids[0], matrix=list(cp["matrix"]), cell=dst_cell))
+
+    if world is not None and not cell_edits and not usable_places:
+        raise ValueError("Nothing left to build. " + "; ".join(warnings))
 
     # 4. Library placements (`places`) + optional/automatic per-cell static physics merging
     def dims_of(rec_idx):
@@ -1241,13 +1323,19 @@ def build(req, log=print, out_root=None, stock=None):
             folder = folders[pl["key"]]
             solid = bool(pl.get("solid", True)) or (vis_t is None)
             climb_mode = library.climb_of(pl) if solid else "none"
-            ckey = (folder, solid, climb_mode)
+            M4 = np.asarray(pl["matrix"], dtype=np.float64).reshape(4, 4).copy()
+            size = _even_size(M4)               # (the games' matrices don't scale: the model is made that size)
+            if size != 1.0:
+                M4[:3, :3] /= size
+            ckey = (folder, solid, climb_mode, round(size, 4))
             if ckey not in asset_cache:
                 asset_cache[ckey] = _load_asset_parts(folder, solid, climb_mode)
+                if size != 1.0:
+                    for a in asset_cache[ckey]:
+                        _resize_part(a, size)
             parts = asset_cache[ckey]
             if not parts:
                 continue
-            M4 = np.asarray(pl["matrix"], dtype=np.float64).reshape(4, 4)
             base_nm = _sanitize_name(pl.get("group") or parts[0]["part_name"], "AC2_Prop")
             for k, a in enumerate(parts):
                 t_pos = M4[3, :3] - a["shift"] @ M4[:3, :3]
@@ -1563,9 +1651,24 @@ def build(req, log=print, out_root=None, stock=None):
         rows = [[o[0], bytearray(c_data[o[3]:o[3] + o[4]])] for o in c_objs]
 
         # Apply moves and inline moves/removes on existing rows
-        unmerge_uids = set(ce["removes"]) | set(ce["moves"])
+        unmerge_uids = set(ce["removes"]) | set(ce["moves"]) | set(ce.get("replaced", ()))
+        emptied = set()
         for row in rows:
             oid = row[0]
+            if oid in ce.get("replaced", ()):
+                row[1] = bytearray(ce["replaced"][oid])
+            if world is not None:
+                imoves, irems = ce["inline_moves"].get(oid, {}), ce["inline_removes"].get(oid, set())
+                if imoves or irems:
+                    eb = acr.edit_group(bytes(row[1]), _fields_at(row[1]), imoves, irems)
+                    unmerge_uids |= set(imoves) | set(irems)
+                    if eb is None:          # (its last object: the group goes too)
+                        emptied.add(oid)
+                    else:
+                        row[1] = eb
+                if oid in ce["moves"]:
+                    row[1] = _set_entity_matrix_and_flags(row[1], _fields_at(row[1]), ce["moves"][oid], clear_merged=True, layout=layout)
+                continue
             if oid in ce["moves"]:
                 row[1] = _set_entity_matrix_and_flags(row[1], _fields_at(row[1]), ce["moves"][oid], clear_merged=True, layout=layout)
             if oid in ce["inline_moves"] or oid in ce["inline_removes"]:
@@ -1608,7 +1711,7 @@ def build(req, log=print, out_root=None, stock=None):
         # Prune any moved/removed entities out of this cell's MultiInertComponent (rebuilding its MOPP)
         empty_carriers, n_pruned = _prune_multi_inert(rows, unmerge_uids, layout=layout)
         total_unmerged += n_pruned
-        drop_roots = set(ce["removes"]) | empty_carriers
+        drop_roots = set(ce["removes"]) | empty_carriers | emptied
 
         # Update GridCellDataBlock (remove dropped roots, then insert new roots in sorted order)
         g_body = _fields_at(rows[0][1])

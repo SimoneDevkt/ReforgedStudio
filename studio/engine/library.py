@@ -86,8 +86,8 @@ def _native_cache_version(archive, base):
     # directory, never just from the filename. Leave AC2/ACB/AC3 caches intact.
     import ac1_sp, acrlib
     name = os.path.basename(archive)
-    # +6: AC1 objects with sounds around them (trees) are copyable; +5: SubMeshAOData and GuidanceSystem templates, Revelations' free placement, and AC1 ones whose pivot is off their cell, became placeable.
-    return base + 6*int(bool(ac1_sp.world_name(name) or acrlib.WORLD.fullmatch(name)))
+    # +7: more Revelations objects; +6: AC1 objects with sounds around them (trees) are copyable; +5: SubMeshAOData and GuidanceSystem templates, Revelations' free placement, and AC1 ones whose pivot is off their cell, became placeable.
+    return base + 7*int(bool(ac1_sp.world_name(name) or acrlib.WORLD.fullmatch(name)))
 
 
 def index_path(archive):

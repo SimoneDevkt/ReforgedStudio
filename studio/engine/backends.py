@@ -404,6 +404,18 @@ class ACRSPBackend(Backend):
         return acr_sp.run_viewer("select_building", path, log=log,
                                  uids=uids, current=current, removed=removed)
 
+    def limits(self, path):
+        import hashlib
+        import acrlib
+        import limits
+        exe = os.path.join(acrlib.root(), acrlib.EXE)
+        key = "v1" + "".join(f"|{p}|{os.path.getsize(p)}|{os.stat(p).st_mtime_ns}" for p in (os.path.abspath(path), exe))
+        out = os.path.join(WORK, "cache", "ACR", "limits", hashlib.sha256(key.encode()).hexdigest()[:24] + ".json")
+        return limits.ask(out, [os.path.join(HERE, "acr_sp.py"), "limits", os.path.abspath(path), out])
+
+    _climb_cache = {}
+    climb_preview = ScimitarSPBackend.climb_preview
+
     def build_and_verify(self, req, log=print):
         import acr_build
         if not self.can("build"):

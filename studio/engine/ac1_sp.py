@@ -213,24 +213,10 @@ def limits_file(archive):
     return Path(WORK) / 'cache' / 'AC1' / 'limits' / (hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:24] + '.json')
 
 
-_limits = {}        # {file: (the child process working it out, its log)}
-
-
 def limits(archive):
-    """What can't be done to the objects of a map (ac1_build.limits): {'ready': bool, 'objects': {...}}. The first time
-    takes about a minute, in a child process: ask again until it is ready."""
-    path = limits_file(archive)
-    if path.is_file():
-        return dict(ready=True, objects=json.loads(path.read_text(encoding='utf-8')))
-    p = _limits.get(path)
-    if p is None:
-        p = _limits[path] = subprocess.Popen([sys.executable, __file__, 'limits', os.path.abspath(archive)],
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8',
-                                             errors='replace', env=dict(os.environ, PYTHONIOENCODING='utf-8'),
-                                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    if p.poll() is not None and not path.is_file():
-        raise RuntimeError(f'AC1: {p.stderr.read().strip()[-400:]}')
-    return dict(ready=False)
+    """What can't be done to the objects of a map (ac1_build.limits)."""
+    import limits as job
+    return job.ask(limits_file(archive), [__file__, 'limits', os.path.abspath(archive)])
 
 
 def write_limits(archive):
