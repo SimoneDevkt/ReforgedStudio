@@ -722,7 +722,7 @@ struct App {
             }
         }
         for (size_t i = 0; i < scene->records.size(); i++)
-            if (scene->records[i].name.find(" (seen from afar)") != std::string::npos) record_hidden[i] = 1;
+            if (scene->records[i].name.find(" (seen from afar)") != std::string::npos || scene->records[i].name == "Animus effects") record_hidden[i] = 1;
         // singleplayer: the chapters' and missions' own records start hidden (their eyes in the Outliner show them), all but
         // what makes the place whole - Masyaf's yard and village ground, as Ezio finds them
         if (scene_caps.edition == "SP")

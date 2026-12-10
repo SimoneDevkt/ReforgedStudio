@@ -97,6 +97,8 @@ class Backend:
         raise RuntimeError(f"Status is not supported for {self.profile().short} maps")
 
 
+EFFECTS = "Animus effects"      # (as FAR)
+GRID = bytes.fromhex("d092f52e")    # the material of the white grid the Animus walls bring up (GFX_WhiteRoom_BlockConstruct)
 FAR = " (seen from afar)"     # (main.cpp knows it: records named so start hidden)
 
 
@@ -165,6 +167,9 @@ class ScimitarSPBackend(Backend):
         # The cell around all the others holds the low-detail stand-ins seen from afar (over the detailed cells, they
         # flicker) - and what is as large as the map: the Villa's whole ground. The stand-ins go to a record of their
         # own, which the app starts hidden.
+        for e in md.entities:
+            if e.mesh in md.mesh_extra and GRID in md.mesh_extra[e.mesh][2]:
+                e.record = EFFECTS
         qcap = ac2data.quadtree_level0_cap(path)
         if qcap > 0:
             for e in md.entities:
@@ -172,7 +177,7 @@ class ScimitarSPBackend(Backend):
                         "LargeMeshChunk (coarse)" in e.components
                         or e.mesh in md.meshes and (self._stand_in(e.name, md.meshes[e.mesh][0]) or self._bare(md, e.mesh))):
                     e.record += FAR
-        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout + "_far3")
+        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout + "_far4")
         meta = self.open_meta(path, title_fn(path), cache, md.skipped)
         meta["capabilities"]["fake_cell_min"] = 0
         return meta

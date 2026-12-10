@@ -34,7 +34,7 @@ from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 3
+AC2_CACHE_VERSION = 4
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -71,6 +71,7 @@ B_VISUAL = struct.pack("<I", T_VISUAL)
 B_INERT = struct.pack("<I", T_INERT)
 B_RIGID_BODY = struct.pack("<I", T_RIGID_BODY)
 B_GUIDANCE = struct.pack("<I", T_GUIDANCE)
+B_OUT_OF_BOUNDS = struct.pack("<I", _h("OutOfBoundsComponent"))
 B_LARGE_MESH_CHUNK = struct.pack("<I", 0x132FE22D)         # LargeMeshChunkComponent
 B_GUIDANCE_OBJ = struct.pack("<I", T_GUIDANCE_OBJ)
 B_EDGE_FILTER = struct.pack("<I", T_EDGE_FILTER)
@@ -341,6 +342,8 @@ def _parse_components(buf):
 
     if buf.find(B_GUIDANCE) >= 0:
         comps.append("GuidanceSystem")
+    if buf.find(B_OUT_OF_BOUNDS) >= 0:
+        comps.append("OutOfBoundsComponent")
     cp = buf.find(B_LARGE_MESH_CHUNK)
     if cp >= 0 and cp + 14 <= len(buf):
         # A chunk of the map merged into one mesh; with finer ones (their number at +10), the game draws it only from
