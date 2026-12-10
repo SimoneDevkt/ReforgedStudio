@@ -187,7 +187,7 @@ def viewer(req):
     cache, ident = scope_cache(archive, exe, 'native-v4')
     import ac1_native
     import scene_cache
-    md = ac1_native.load(archive, cache)
+    md = ac1_native.load(archive, cache, terrain=True)
     visible = verify_scene(md)
     tag = 'ac1_native_v4_' + ident
     editable_count = 0
@@ -198,7 +198,7 @@ def viewer(req):
             if e.uid in allowed and e.mesh in md.meshes:
                 e.components = ['AC1 experimental static']
                 editable_count += 1
-        tag += '_edit_v10'
+        tag += '_edit_v11'
     path = scene_cache.write(archive, md, tag=tag)
     return dict(cache=path, skipped=md.skipped, visible=visible, reader='native-v4', editable=editable_count)
 

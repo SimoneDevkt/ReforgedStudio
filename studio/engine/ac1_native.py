@@ -257,7 +257,7 @@ def texture_spec_target(body):
     return None
 
 
-def load(archive, cache, log=print, decoder=None):
+def load(archive, cache, log=print, decoder=None, terrain=False):
     from ac3editor.mapdata import MapData,Entity
     md=MapData(str(Path(archive).resolve()));skip=Counter();allrows=[]
     for rec, rs in read_records(archive,decoder):
@@ -331,6 +331,13 @@ def load(archive, cache, log=print, decoder=None):
         md.entities.append(Entity(r.name,r.uid,tuple(m.ravel()),mid,vis,shapes,comps,group=group,record=rec,layer=None))
     used={e.mesh for e in md.entities if e.mesh is not None}
     md.meshes={k:v for k,v in meshes.items() if k in used};md.mesh_extra={k:extra[k] for k in used}
+    if terrain:
+        import ac1_terrain
+        ground,pics=ac1_terrain.pieces(allrows,textures)
+        for u in pics:md.materials[u]=(textures[u][0],textures[u][1])
+        for uid,name,rec,v,uv,t,prim in ground:
+            md.meshes[uid]=(name,v,t);md.mesh_extra[uid]=(uv,prim,pics)
+            md.entities.append(Entity('Terrain '+name,uid,tuple(np.eye(4).ravel()),uid,uid,[],['(not decoded)'],group=None,record=rec,layer=None))
     md.skipped=dict(skip)
     log(f'AC1: {len(md.entities)} entities, {len(meshes)} decoded meshes ({len(used)} linked), {len(md.shapes)} shapes, {len(textures)} DDS')
     return md

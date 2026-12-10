@@ -721,6 +721,11 @@ struct App {
                 }
             }
         }
+        // Revelations: the chapters' and missions' own records start hidden (their eyes in the Outliner show them), all but
+        // what makes the place whole - Masyaf's yard and village ground, as Ezio finds them
+        if (scene_caps.game == "ACR")
+            for (size_t i = 0; i < scene->records.size(); i++)
+                if (!scene->records[i].label.empty() && scene->records[i].name != "DataBlock_MAS_Ezio_Props_NoSpatialSplit") record_hidden[i] = 1;
         mode_record = -1;
         for (size_t i = 0; i < scene->records.size(); i++)
             if (!scene->records[i].label.empty() && scene->records[i].label.find("Manhunt") != std::string::npos) {
@@ -794,15 +799,16 @@ struct App {
         return (edits.is_copy(id) ? "[copy] " : "") + ent(id).name;
     }
 
+    // whether an object of a game mode is shown: only the chosen mode's (Revelations' records of one chapter or mission
+    // are named as AC3's modes are, but shown and hidden like any other record)
+    bool mode_shown(const Entity& e) const { return !(e.flags & F_MODE) || scene_caps.game == "ACR" || mode_record == e.record; }
     bool visible(int id) const {
         if (edits.is_placed(id)) return !edits.removed(id) || show_removed;
         const Entity& e = scene->entities[edits.entity_of(id)];
         if (ground_only && e.name.find("Ground") == std::string::npos) return false;
         if (edits.removed(id) && !show_removed) return false;
         if (e.record >= 0 && record_hidden[e.record]) return false;
-        if (e.flags & F_MODE) {
-            if (mode_record != e.record) return false;
-        }
+        if (!mode_shown(e)) return false;
         if ((e.flags & F_VOLUME) && !show_volumes) return false;
         if (e.mesh < 0 && !show_markers) return false;
         return true;
@@ -2972,7 +2978,7 @@ struct App {
             if (!edits.is_copy(id)) {
                 const Entity& e = scene->entities[id];
                 if (e.record >= 0 && record_hidden[e.record]) continue;
-                if ((e.flags & F_MODE) && mode_record != e.record) continue;
+                if (!mode_shown(e)) continue;
             }
             collision_tris(id, [&](const V3* q, bool) {
                 V3 n = cross(q[1] - q[0], q[2] - q[0]);
@@ -5020,7 +5026,7 @@ void App::ui_outliner() {
             ImGui::TreePop();
         }
         for (int pass = 0; pass < 3; pass++) {
-            const char* head = pass == 0 ? "World and other records" : pass == 1 ? "Map cells" : "Game modes";
+            const char* head = pass == 0 ? "World and other records" : pass == 1 ? "Map cells" : scene_caps.game == "ACR" ? "Chapters and missions" : "Game modes";
             if (!ImGui::TreeNodeEx(head, pass == 1 ? ImGuiTreeNodeFlags_DefaultOpen : 0)) continue;
             for (size_t r = 0; r < scene->records.size(); r++) {
                 const Record& rc = scene->records[r];
@@ -6869,7 +6875,7 @@ void App::draw_viewport() {
             if (!edits.is_copy(id)) {
                 const Entity& e = scene->entities[id];
                 if (e.record >= 0 && record_hidden[e.record]) continue;
-                if ((e.flags & F_MODE) && mode_record != e.record) continue;
+                if (!mode_shown(e)) continue;
             }
             tmp.clear();
             climb_edges_of(id, tmp);
