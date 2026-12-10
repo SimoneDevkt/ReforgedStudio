@@ -19,7 +19,12 @@ struct Engine {
     bool running() const { return proc != nullptr; }
     int request(const std::string& cmd, json args, Reply reply);   // -> request id
     void poll();                                                    // dispatch replies and log lines
-    bool busy() const { return !pending.empty(); }
+    // (a map's climbing is worked out beside the other requests, and can take a minute: nothing waits for it)
+    bool busy() const {
+        for (auto& [id, p] : pending)
+            if (p.first != "climb") return true;
+        return false;
+    }
     std::string busy_with() const;
 
     std::vector<std::string> log;                                   // everything the engine said

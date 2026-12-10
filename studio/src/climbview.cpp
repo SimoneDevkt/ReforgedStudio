@@ -40,6 +40,18 @@ void ClimbView::read(const json& r, const Scene& s) {
         if (c.owner >= 0) by_owner[c.owner].push_back((int)edges.size());
         edges.push_back(c);
     }
+    ball.clear();
+    loose.clear();
+    for (size_t k = 0; k < edges.size(); k++)
+        if (edges[k].owner < 0) loose.push_back((int)k);
+    for (auto& [id, ks] : by_owner) {
+        V3 lo = edges[ks[0]].a, hi = lo;
+        for (int k : ks) {
+            lo = vmin(lo, vmin(edges[k].a, edges[k].b));
+            hi = vmax(hi, vmax(edges[k].a, edges[k].b));
+        }
+        ball[id] = {(lo + hi) * 0.5f, length(hi - lo) * 0.5f};
+    }
     noclimb.clear();
     const json nc = r.value("noclimb", json::object()), mem = r.value("members", json::object());
     for (auto& [h, runs] : nc.items()) {

@@ -332,6 +332,17 @@ struct App {
     std::unordered_map<std::string, GenClimb> gen_climb;   // by tag: p<copy> placed, c<copy> copy, m / o<entity>
     json gen_climb_want;
     bool gen_climb_busy = false;
+    // what the viewport leaves out to stay fast: what is farther than this (VIEW_ALL: nothing is), or less than so many
+    // pixels across (and, always, what is out of the picture)
+    static constexpr float VIEW_ALL = 3000.0f;
+    float view_dist = VIEW_ALL, view_small = 2.0f, climb_dist = 100.0f;
+    bool view_cull = true;                             // (off: --fps-test's "before")
+    int view_drawn = 0, view_total = 0;
+    std::vector<uint8_t> view_sel;
+    const Scene* out_scene = nullptr;                  // the Outliner's objects by record: made once per map
+    std::vector<std::vector<int>> out_by_rec;
+    double fps_t0 = 0, fps_draw = 0;
+    int fps_frames = 0, fps_case = 0;
     // what Build can't do to the open map's objects (engine "limits", AC1): uid -> why; worked out in the background
     std::unordered_map<uint32_t, std::string> cant_remove, cant_copy;
     bool limits_ready = true, limits_busy = false;
@@ -674,6 +685,7 @@ struct App {
         if (load_state != 3) return;
         if (loader.joinable()) loader.join();
         scene = std::move(loaded);
+        out_scene = nullptr;
         scene_caps = pending_caps;
         scene_readonly = pending_readonly;
         edits.reset(scene.get());
@@ -989,7 +1001,7 @@ struct App {
                 {"sp_wanted", std::vector<std::string>(sp_wanted.begin(), sp_wanted.end())},
                 {"scatter_r", scatter_r}, {"scatter_density", scatter_density}, {"scatter_gap", scatter_gap},
                 {"scatter_slope", scatter_slope}, {"scatter_turn", scatter_turn}, {"scatter_ground", scatter_ground},
-                {"scatter_clear", scatter_clear}};
+                {"scatter_clear", scatter_clear}, {"view_dist", view_dist}, {"view_small", view_small}, {"climb_dist", climb_dist}};
     }
     void load_settings() {
         std::string p = settings_path();
@@ -1014,6 +1026,9 @@ struct App {
         fl("scatter_r", scatter_r); fl("scatter_density", scatter_density); fl("scatter_gap", scatter_gap);
         fl("scatter_slope", scatter_slope); b("scatter_turn", scatter_turn); b("scatter_ground", scatter_ground);
         b("scatter_clear", scatter_clear);
+        fl("view_dist", view_dist); fl("view_small", view_small); fl("climb_dist", climb_dist);
+        climb_dist = std::clamp(climb_dist, 20.0f, 500.0f);
+        view_dist = std::clamp(view_dist, 30.0f, VIEW_ALL); view_small = std::clamp(view_small, 0.0f, 20.0f);
         last_map = j.value("last_map", std::string());
         for (auto& a : j.value("sp_wanted", json::array())) if (a.is_string()) sp_wanted.insert(a.get<std::string>());
         settings_saved = settings_json().dump();
@@ -4967,8 +4982,12 @@ void App::ui_outliner() {
             for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) row(hits[i]);
     } else {
         // by record: the World, the cells, each game mode; the eye hides a record
-        std::vector<std::vector<int>> by_rec(scene->records.size());
-        for (int id = 0; id < (int)scene->entities.size(); id++) by_rec[scene->entities[id].record].push_back(id);
+        if (out_scene != scene.get() || out_by_rec.size() != scene->records.size()) {
+            out_scene = scene.get();
+            out_by_rec.assign(scene->records.size(), {});
+            for (int id = 0; id < (int)scene->entities.size(); id++) out_by_rec[scene->entities[id].record].push_back(id);
+        }
+        auto& by_rec = out_by_rec;
         if (!edits.cur.copies.empty() && ImGui::TreeNodeEx("New objects (copies, library models, placed assets)", ImGuiTreeNodeFlags_DefaultOpen)) {
             // placed assets as trees (a node per child asset: click selects it, the arrow opens it), the rest flat
             std::function<void(int, const std::string&, int)> node = [&](int g, const std::string& pre, int depth) {
@@ -6206,6 +6225,17 @@ void App::ui_viewport() {
         ImGui::MenuItem("Spawn labels", nullptr, &show_labels);
         ImGui::MenuItem("Removed objects (red)", nullptr, &show_removed);
         ImGui::MenuItem("Alpha cut-outs (leaves, fences)", nullptr, &alpha_clip);
+        ImGui::Separator();
+        ImGui::SetNextItemWidth(180);
+        ImGui::SliderFloat("View distance", &view_dist, 30.0f, VIEW_ALL, view_dist >= VIEW_ALL ? "everything" : "%.0f m",
+                           ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Objects farther than this aren't drawn: less to draw on the big maps.\nOnly here - the game isn't changed.");
+        ImGui::SetNextItemWidth(180);
+        ImGui::SliderFloat("Leave out the tiny", &view_small, 0.0f, 20.0f, view_small < 0.05f ? "draw them all" : "under %.1f px", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Objects that would be fewer pixels than this on the screen aren't drawn.");
+        ImGui::SetNextItemWidth(180);
+        ImGui::SliderFloat("Climbing distance", &climb_dist, 20.0f, 500.0f, "%.0f m", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How far climb edges are drawn (the selection's always are). A city has hundreds of thousands:\ndrawing them all is slow.");
         if (navv.loaded) ImGui::TextDisabled("navmesh: %d triangles, %d waypoints, %d routes", navv.tris, (int)navv.wps.size(), (int)navv.routes.size());
         if (blendv.loaded) ImGui::TextDisabled("blend groups: %d on this map", (int)blendv.groups.size());
         ImGui::EndPopup();
@@ -6594,14 +6624,15 @@ void App::ui_viewport() {
                         : selection.size() == 1 ? label_of(selection[0]) : std::to_string(selection.size()) + " objects";
         dl->AddText(ImVec2(vp_pos.x + 10, vp_pos.y + vp_size.y - 24), IM_COL32(255, 170, 90, 255), s.c_str());
     }
-    char buf[96];
-    snprintf(buf, sizeof buf, "%.1f, %.1f, %.1f   %.0f fps", cam.pos.x, cam.pos.y, cam.pos.z, io.Framerate);
+    char buf[128];
+    snprintf(buf, sizeof buf, "%d of %d drawn   %.1f, %.1f, %.1f   %.0f fps", view_drawn, view_total, cam.pos.x, cam.pos.y, cam.pos.z, io.Framerate);
     ImVec2 ts = ImGui::CalcTextSize(buf);
     dl->AddText(ImVec2(vp_pos.x + vp_size.x - ts.x - 10, vp_pos.y + vp_size.y - 24), IM_COL32(200, 200, 200, 200), buf);
     ImGui::End();
 }
 
 void App::draw_viewport() {
+    limits_tick();
     view_m = cam.view();
     proj_m = perspective(fov * 3.14159265f / 180.0f, vp_size.x / vp_size.y, 0.25f, 6000.0f);
     renderer.begin(view_m, proj_m, cam.pos);
@@ -6613,19 +6644,59 @@ void App::draw_viewport() {
     std::vector<DrawItem> asset_items;                 // library models: drawn from the asset scene
     std::vector<int> asset_col;
     std::vector<M4> asset_col_mats;
+    // the picture's sides (a point p is inside where p . n + d >= 0), and a size in pixels from one over a distance
+    M4 vp = view_m * proj_m;
+    float side[5][4];
+    for (int k = 0; k < 5; k++) {
+        int col = k < 2 ? 0 : k < 4 ? 1 : 2;
+        float sign = k % 2 ? -1.0f : 1.0f;
+        for (int r = 0; r < 4; r++) side[k][r] = k == 4 ? vp.m[r * 4 + 2] : vp.m[r * 4 + 3] + sign * vp.m[r * 4 + col];
+        float l = std::sqrt(side[k][0] * side[k][0] + side[k][1] * side[k][1] + side[k][2] * side[k][2]);
+        for (float& v : side[k]) v /= std::max(l, 1e-12f);
+    }
+    float pixels = vp_size.y * proj_m.m[5];
+    auto seen = [&](V3 c, float r, float far_to = VIEW_ALL) {
+        for (auto& s : side)
+            if (c.x * s[0] + c.y * s[1] + c.z * s[2] + s[3] < -r) return false;
+        float d = length(c - cam.pos) - r;
+        if (d <= 0) return true;
+        far_to = std::min(far_to, view_dist);
+        return (far_to >= VIEW_ALL || d <= far_to) && 2 * r * pixels >= 2 * view_small * d;
+    };
+    auto seen_mesh = [&](const Mesh& me, const M4& m) {
+        float s = std::max({length(V3(m.m[0], m.m[1], m.m[2])), length(V3(m.m[4], m.m[5], m.m[6])), length(V3(m.m[8], m.m[9], m.m[10]))});
+        return seen(m.point((me.lo + me.hi) * 0.5f), length(me.hi - me.lo) * 0.5f * s);
+    };
+    view_sel.assign(edits.count(), 0);
+    for (int id : selection)
+        if (id >= 0 && id < (int)view_sel.size()) view_sel[id] = 1;
+    view_drawn = view_total = 0;
     for (int id = 0; id < edits.count(); id++) {
         if (!visible(id)) continue;
-        if (edits.is_placed(id)) {
+        view_total++;
+        bool placed_here = edits.is_placed(id);
+        if (view_cull && !view_sel[id]) {
+            if (placed_here) {
+                int k = asset_slot(id);
+                if (k >= 0 && !seen_mesh(assets_scene->meshes[assets_scene->entities[k].mesh], edits.matrix(id))) continue;
+            } else {
+                const Entity& ce = scene->entities[edits.entity_of(id)];
+                const M4& m = edits.matrix(id);
+                if (ce.mesh >= 0 ? !seen_mesh(scene->meshes[ce.mesh], m) : !seen(m.pos(), marker_size(ce))) continue;
+            }
+        }
+        view_drawn++;
+        if (placed_here) {
             int k = asset_slot(id);
             if (k < 0) continue;                       // (its model is still being read: the selection box shows it)
-            DrawItem it{assets_scene->entities[k].mesh, edits.matrix(id), {0, 0, 0, 0}, selected(id), false};
+            DrawItem it{assets_scene->entities[k].mesh, edits.matrix(id), {0, 0, 0, 0}, view_sel[id] != 0, false};
             if (edits.removed(id)) { it.color[0] = 0.9f; it.color[1] = 0.15f; it.color[2] = 0.1f; it.color[3] = 0.6f; }
             asset_items.push_back(it);
             if (show_collision && !edits.removed(id)) { asset_col.push_back(k); asset_col_mats.push_back(edits.matrix(id)); }
             continue;
         }
         const Entity& e = scene->entities[edits.entity_of(id)];
-        bool sel = selected(id);
+        bool sel = view_sel[id] != 0;
         DrawItem it{e.mesh, edits.matrix(id), {0, 0, 0, 0}, sel, (e.flags & F_VOLUME) != 0};
         if (edits.removed(id)) { it.color[0] = 0.9f; it.color[1] = 0.15f; it.color[2] = 0.1f; it.color[3] = 0.6f; }
         if (it.wire) { it.color[0] = 1.0f; it.color[1] = 0.6f; it.color[2] = 0.1f; it.color[3] = 1; }
@@ -6785,9 +6856,16 @@ void App::draw_viewport() {
                 cl.push_back({m + normalize(h) * 0.4f, c});
             }
         };
+        // (near the camera: a city has hundreds of thousands)
+        auto near_edge = [&](const ClimbEdge& e) { return seen((e.a + e.b) * 0.5f, length(e.b - e.a) * 0.5f + 0.5f, climb_dist); };
         std::vector<ClimbEdge> tmp;
         for (int id = 0; id < edits.count(); id++) {
             if (edits.removed(id)) continue;
+            if (!edits.is_placed(id)) {
+                auto it = climbv.ball.find(edits.entity_of(id));
+                if (it == climbv.ball.end()) continue;
+                if (!edits.is_copy(id) && !edits.moved(id) && !seen(it->second.c, it->second.r + 0.5f, climb_dist)) continue;
+            }
             if (!edits.is_copy(id)) {
                 const Entity& e = scene->entities[id];
                 if (e.record >= 0 && record_hidden[e.record]) continue;
@@ -6795,15 +6873,15 @@ void App::draw_viewport() {
             }
             tmp.clear();
             climb_edges_of(id, tmp);
-            float a = selected(id) ? 1.0f : 0.85f;
-            for (auto& e : tmp) put(e, a);
+            bool mine = view_sel[id] != 0;
+            for (auto& e : tmp)
+                if (mine || near_edge(e)) put(e, mine ? 1.0f : 0.85f);
         }
-        for (auto& e : climbv.edges)
-            if (e.owner < 0) put(e, 0.85f);
+        for (int k : climbv.loose)
+            if (near_edge(climbv.edges[k])) put(climbv.edges[k], 0.85f);
         // what Build will generate (previewed per selected object, kept for those seen before): dashed, the same
         // colours, moved with its object since it was computed
         gen_climb_tick();
-        limits_tick();
         std::unordered_set<std::string> drawn_shared;
         for (auto& [tag, g] : gen_climb) {
             if (!g.done || g.edges.empty() || gen_tag(g.id) != tag) continue;
@@ -7077,6 +7155,58 @@ void App::test_tick() {
     auto shot = [&](const char* name) { shot_path = test_dir + "\\" + name; tlog(std::string("screenshot ") + name); };
     if (test_step >= 1700 && test_step < 1900) { if (ms_test_tick()) return; }
     switch (test_step) {
+    case 4000:                                          // --fps-test: how long a frame takes, drawing all and leaving out
+        if (!engine.running() || engine.busy()) return;
+        open_map(test_archive);
+        test_step = 4001;
+        return;
+    case 4001:
+        if (load_state == 0 && !scene && !load_error.empty()) { tlog("FAIL: " + load_error); test_exit = 1; test_step = 99; return; }
+        if (!scene || load_state) return;
+        {
+            size_t tris = 0, n = 0;
+            for (auto& e : scene->entities) if (e.mesh >= 0) { tris += scene->meshes[e.mesh].nt; n++; }
+            tlog(scene->title + ": " + std::to_string(scene->entities.size()) + " objects, " + std::to_string(n) + " drawn, " +
+                 std::to_string(tris / 1000000) + " million triangles, " + std::to_string(scene->meshes.size()) + " meshes");
+        }
+        fps_case = 1;
+        fps_frames = -20;
+        test_step = 4002;
+        return;
+    case 4003:
+        if (!climbv.loaded && ImGui::GetTime() - test_t0 < 200) return;
+        tlog("climbing after " + std::to_string((int)(ImGui::GetTime() - test_t0)) + " s: " + std::to_string(climbv.edges.size()) + " edges");
+        test_step = 4002;
+        return;
+    case 4002: {
+        // case 1, 2: the whole map; 3, 4: a street; 5, 6: a street, 300 m and 100 m; odd ones of the first four: all drawn
+        if (fps_frames == -20) {
+            view_cull = fps_case == 2 || fps_case > 3;
+            view_dist = fps_case == 5 ? 300.0f : fps_case == 6 ? 100.0f : VIEW_ALL;
+            if (fps_case <= 2) frame_all();
+            else {
+                std::vector<float> x, y, z;
+                for (auto& e : scene->entities)
+                    if (e.mesh >= 0) { V3 p = e.matrix.pos(); x.push_back(p.x); y.push_back(p.y); z.push_back(p.z); }
+                auto mid = [](std::vector<float>& v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+                cam.pos = V3(mid(x), mid(y), mid(z) + 8);
+                cam.yaw = 0.6f;
+                cam.pitch = -0.1f;
+            }
+        }
+        if (fps_frames == 0) fps_t0 = ImGui::GetTime();
+        if (++fps_frames <= 40) return;
+        double ms = (ImGui::GetTime() - fps_t0) * 1000 / 40;
+        const char* names[] = {"whole map, all drawn", "whole map", "street, all drawn", "street", "street, 300 m", "street, 100 m", "street, climbing"};
+        char line[160];
+        snprintf(line, sizeof line, "%-22s %7.1f ms a frame (%.0f fps), %d of %d drawn", names[fps_case - 1], ms, 1000 / std::max(ms, 0.01), view_drawn, view_total);
+        tlog(line);
+        shot(("fps" + std::to_string(fps_case) + ".png").c_str());
+        fps_frames = -20;
+        if (fps_case == 7) { test_step = 99; return; }
+        if (++fps_case == 7) { view_dist = VIEW_ALL; show_climb = true; load_climb(); test_t0 = ImGui::GetTime(); test_step = 4003; }
+        return;
+    }
     case 3000:                                          // the setup opens by itself on a release tree's first start
         if (!setup.open) {
             if (++test_frames > 120) { tlog("FAIL: the setup didn't open (not a release tree? forgelib\\forge.py)"); test_exit = 1; test_step = 99; }
@@ -9790,6 +9920,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                 app.ba_test = true;
                 app.test_step = 0;
             }
+            else if (std::wstring(argv[i]) == L"--fps-test" && i + 2 < argc) {
+                app.test_archive = narrow(argv[i + 1]);
+                app.test_dir = narrow(argv[i + 2]);
+                make_dirs(argv[i + 2]);
+                app.test_log.open(widen(app.test_dir + "/test.txt"));
+                app.full_log.open(widen(app.test_dir + "/log.txt"));
+                app.test_step = 4000;
+            }
             else if (std::wstring(argv[i]) == L"--scatter-test" && i + 2 < argc) {
                 app.test_archive = narrow(argv[i + 1]);
                 app.test_dir = narrow(argv[i + 2]);
@@ -9987,7 +10125,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         app.ctx->ClearRenderTargetView(app.back_rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         if (!app.shot_path.empty()) { save_backbuffer(app, app.shot_path); app.shot_path.clear(); }
-        app.swap->Present(1, 0);
+        app.swap->Present(app.fps_case ? 0 : 1, 0);
     }
     if (app.loader.joinable()) app.loader.join();
     app.engine.stop();

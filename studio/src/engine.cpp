@@ -46,18 +46,21 @@ bool Engine::start(const std::string& python, const std::string& repo, std::stri
     exited = false;
     reader = std::thread([this] {
         std::string buf;
+        size_t looked = 0;                          // (no line end before this: a map's climbing is one line of 80 MB)
         char chunk[65536];
         DWORD got;
         while (ReadFile((HANDLE)out_r, chunk, sizeof chunk, &got, nullptr) && got) {
             buf.append(chunk, got);
             size_t nl;
-            while ((nl = buf.find('\n')) != std::string::npos) {
+            while ((nl = buf.find('\n', looked)) != std::string::npos) {
+                looked = 0;
                 std::string line = buf.substr(0, nl);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 buf.erase(0, nl + 1);
                 std::lock_guard<std::mutex> g(mu);
                 lines.push_back(std::move(line));
             }
+            looked = buf.size();
         }
         std::lock_guard<std::mutex> g(mu);
         exited = true;

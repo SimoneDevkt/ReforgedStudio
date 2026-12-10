@@ -32,6 +32,7 @@ class Backend:
     edition = ""
     kind = ""
     is_default = False
+    climb_aside = False
 
     def profile(self):
         return games.profile(self.game, self.edition)
@@ -361,6 +362,7 @@ class ACRSPBackend(Backend):
     game = "ACR"
     edition = "SP"
     kind = "acr_sp"
+    climb_aside = True              # (a child process reads it: the worker can answer other requests meanwhile)
 
     def matches(self, path):
         import acrlib
@@ -396,8 +398,22 @@ class ACRSPBackend(Backend):
         return meta
 
     def climb_data(self, path, log=print):
+        # (a city's takes a minute to read: kept)
+        import hashlib
+        import json
         import acr_sp
-        return acr_sp.run_viewer("climb", path, log=log)
+        st = os.stat(path)
+        key = f"v1|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}"
+        kept = os.path.join(WORK, "cache", "ACR", "climb", hashlib.sha256(key.encode()).hexdigest()[:24] + ".json")
+        if os.path.exists(kept):
+            with open(kept, encoding="utf-8") as f:
+                return json.load(f)
+        out = acr_sp.run_viewer("climb", path, log=log)
+        os.makedirs(os.path.dirname(kept), exist_ok=True)
+        with open(kept + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(out, f, separators=(",", ":"))
+        os.replace(kept + ".tmp", kept)
+        return out
 
     def select_building(self, path, uids, current, removed, log=print):
         import acr_sp
@@ -470,6 +486,7 @@ class AC1SPBackend(Backend):
     game = "AC1"
     edition = "SP"
     kind = "ac1_sp"
+    climb_aside = True
 
     def can(self, cap):
         if cap in ("build", "install"):

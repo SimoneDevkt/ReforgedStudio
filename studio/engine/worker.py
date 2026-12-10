@@ -463,6 +463,23 @@ def cmd_status(a):
 COMMANDS = {k[4:]: v for k, v in globals().items() if k.startswith("cmd_")}
 
 
+def _answer(fn, req, rid):
+    try:
+        send({"id": rid, "ok": True, "result": fn(req)})
+    except Exception as e:  # noqa: BLE001 - every failure goes back to the app
+        for tl in traceback.format_exc().rstrip().split("\n"):
+            log(tl)
+        send({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+def _aside(req):
+    """Whether a map's climbing is read by a child process: the worker goes on answering meanwhile."""
+    try:
+        return backends.for_archive(os.path.abspath(req["archive"])).climb_aside
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main():
     send({"log": f"engine ready (protocol {PROTOCOL}, Python {sys.version.split()[0]})"})
     for line in sys.stdin:
@@ -482,12 +499,10 @@ def main():
         if fn is None:
             send({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})
             continue
-        try:
-            send({"id": rid, "ok": True, "result": fn(req)})
-        except Exception as e:  # noqa: BLE001 - every failure goes back to the app
-            for tl in traceback.format_exc().rstrip().split("\n"):
-                log(tl)
-            send({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+        if cmd == "climb" and _aside(req):
+            threading.Thread(target=_answer, args=(fn, req, rid), daemon=True).start()
+        else:
+            _answer(fn, req, rid)
 
 
 if __name__ == "__main__":
