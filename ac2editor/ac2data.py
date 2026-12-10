@@ -34,7 +34,7 @@ from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 2
+AC2_CACHE_VERSION = 3
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -71,6 +71,7 @@ B_VISUAL = struct.pack("<I", T_VISUAL)
 B_INERT = struct.pack("<I", T_INERT)
 B_RIGID_BODY = struct.pack("<I", T_RIGID_BODY)
 B_GUIDANCE = struct.pack("<I", T_GUIDANCE)
+B_LARGE_MESH_CHUNK = struct.pack("<I", 0x132FE22D)         # LargeMeshChunkComponent
 B_GUIDANCE_OBJ = struct.pack("<I", T_GUIDANCE_OBJ)
 B_EDGE_FILTER = struct.pack("<I", T_EDGE_FILTER)
 B_BOUNDING_VOL = struct.pack("<I", T_BOUNDING_VOL)
@@ -340,6 +341,11 @@ def _parse_components(buf):
 
     if buf.find(B_GUIDANCE) >= 0:
         comps.append("GuidanceSystem")
+    cp = buf.find(B_LARGE_MESH_CHUNK)
+    if cp >= 0 and cp + 14 <= len(buf):
+        # A chunk of the map merged into one mesh; with finer ones (their number at +10), the game draws it only from
+        # afar, in their place (LargeMeshComponent::UpdateVisibility, 015ae0f0 in AC2)
+        comps.append("LargeMeshChunk (coarse)" if struct.unpack_from("<I", buf, cp + 10)[0] else "LargeMeshChunk")
     if buf.find(B_BOUNDING_VOL) >= 0:
         comps.append("BoundingVolume")
     if buf.find(B_ENTITY_DESC) >= 0:
@@ -657,6 +663,29 @@ def _parse_guidance_edges(buf, matrix):
         wn0 = np.asarray(n0, dtype=np.float64) @ rot
         wn1 = np.asarray(n1, dtype=np.float64) @ rot
         out.append((a, b, wn0, wn1, sub))
+    return out
+
+
+def edges_of(archive, uids, layout=None):
+    """{uid: [(a, b, n0, n1, type)]}: the climbing edges Entities of a map hold, in their own frame."""
+    ap = os.path.abspath(archive)
+    layout = layout or detect_layout(ap) or "ac2"
+    mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    out = {}
+    with Forge(ap) as f:
+        for rec in f.records:
+            if rec.name == "GlobalMetaFile" or len(out) == len(uids):
+                continue
+            d, first = decompress_record(f.read(rec))
+            if d is None:
+                continue
+            for oid, _name, kind, body in walk_record(d, first):
+                uid = _uid_bytes(oid)
+                if kind == T_ENTITY and uid in uids and uid not in out and len(body) >= mat_off + 64:
+                    edges = _parse_guidance_edges(body[mat_off + 64:], np.eye(4))
+                    if edges:
+                        n = lambda v: v / max(float(np.linalg.norm(v)), 1e-9)  # noqa: E731
+                        out[uid] = [(a, b, n(n0), n(n1), sub) for a, b, n0, n1, sub in edges]
     return out
 
 

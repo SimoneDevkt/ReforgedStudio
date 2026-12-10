@@ -721,9 +721,11 @@ struct App {
                 }
             }
         }
-        // Revelations: the chapters' and missions' own records start hidden (their eyes in the Outliner show them), all but
+        for (size_t i = 0; i < scene->records.size(); i++)
+            if (scene->records[i].name.find(" (seen from afar)") != std::string::npos) record_hidden[i] = 1;
+        // singleplayer: the chapters' and missions' own records start hidden (their eyes in the Outliner show them), all but
         // what makes the place whole - Masyaf's yard and village ground, as Ezio finds them
-        if (scene_caps.game == "ACR")
+        if (scene_caps.edition == "SP")
             for (size_t i = 0; i < scene->records.size(); i++)
                 if (!scene->records[i].label.empty() && scene->records[i].name != "DataBlock_MAS_Ezio_Props_NoSpatialSplit") record_hidden[i] = 1;
         mode_record = -1;
@@ -799,9 +801,9 @@ struct App {
         return (edits.is_copy(id) ? "[copy] " : "") + ent(id).name;
     }
 
-    // whether an object of a game mode is shown: only the chosen mode's (Revelations' records of one chapter or mission
-    // are named as AC3's modes are, but shown and hidden like any other record)
-    bool mode_shown(const Entity& e) const { return !(e.flags & F_MODE) || scene_caps.game == "ACR" || mode_record == e.record; }
+    // whether an object of a game mode is shown: only the chosen mode's (the singleplayer games' records of a chapter or
+    // mission are named as AC3's modes are, but shown and hidden like any other record)
+    bool mode_shown(const Entity& e) const { return !(e.flags & F_MODE) || scene_caps.edition == "SP" || mode_record == e.record; }
     bool visible(int id) const {
         if (edits.is_placed(id)) return !edits.removed(id) || show_removed;
         const Entity& e = scene->entities[edits.entity_of(id)];
@@ -4005,7 +4007,8 @@ struct App {
                 size_t k = L.key.rfind('|');
                 std::string mesh = L.key.substr(k + 1), ent;
                 if (size_t h = mesh.find('#'); h != std::string::npos) { ent = mesh.substr(h + 1); mesh = mesh.substr(0, h); }
-                if (L.key.substr(0, k) == scene->archive) {
+                // (the same map, though the game's copy was open then and the kept original is now)
+                if (base_name(L.key.substr(0, k)) == base_name(scene->archive)) {
                     auto it = ent.empty() ? edits.by_uid.end() : edits.by_uid.find(uid_from_hex(ent));
                     const Entity* same = it != edits.by_uid.end() ? &scene->entities[it->second] : nullptr;
                     src = same && same->mesh >= 0 && scene->meshes[same->mesh].uid == uid_from_hex(mesh) &&
@@ -5026,7 +5029,7 @@ void App::ui_outliner() {
             ImGui::TreePop();
         }
         for (int pass = 0; pass < 3; pass++) {
-            const char* head = pass == 0 ? "World and other records" : pass == 1 ? "Map cells" : scene_caps.game == "ACR" ? "Chapters and missions" : "Game modes";
+            const char* head = pass == 0 ? "World and other records" : pass == 1 ? "Map cells" : scene_caps.edition == "SP" ? "Chapters and missions" : "Game modes";
             if (!ImGui::TreeNodeEx(head, pass == 1 ? ImGuiTreeNodeFlags_DefaultOpen : 0)) continue;
             for (size_t r = 0; r < scene->records.size(); r++) {
                 const Record& rc = scene->records[r];

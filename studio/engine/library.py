@@ -164,6 +164,10 @@ def _native_map(archive, log=print):
     if acrlib.is_acr(archive):
         acrlib.use_schema()
         return mapdata.load(archive, log=log), 'ACR'
+    from ac2editor import ac2data
+    layout = ac2data.detect_layout(archive)
+    if layout in ('ac2', 'acb_sp'):             # (an asset saved from one of their maps)
+        return ac2data.load(archive, log=log, layout=layout), 'AC2' if layout == 'ac2' else 'ACB'
     return mapdata.load(archive, log=log), None
 
 
@@ -195,7 +199,7 @@ def build_index(archive, log=print):
     from maps import title
     md, native_game = _native_map(archive, log=log)
     native_allowed = set()
-    if native_game:
+    if native_game in ('AC1', 'ACR'):
         try:
             native_allowed = _native_templates(archive, md, native_game)
         except (ValueError, KeyError, struct.error) as exc:
@@ -595,7 +599,8 @@ def extract(archive, mesh_hexes, log=print):
     md, native_game = _native_map(archive, log=log)
     reps = {}
     entities = _cell_objects(md)
-    if native_game:
+    allowed = set()
+    if native_game in ('AC1', 'ACR'):
         try:
             allowed = _native_templates(archive, md, native_game)
         except (ValueError, KeyError, struct.error) as exc:
@@ -617,6 +622,11 @@ def extract(archive, mesh_hexes, log=print):
         want = {h: rep_for(h).uid for h in todo if rep_for(h) is not None}
         held = ac1_climb.edges_of(archive, set(want.values()))
         native = {h: held[u] for h, u in want.items() if u in held}
+    elif native_game in ('AC2', 'ACB'):
+        from ac2editor import ac2data
+        want = {h: rep_for(h).uid for h in todo if rep_for(h) is not None}
+        held = ac2data.edges_of(archive, set(want.values()))
+        native = {h: held[u] for h, u in want.items() if u in held}
     else:
         native = native_climb(md, {h: rep_for(h) for h in todo if rep_for(h) is not None and rep_for(h).mesh in md.meshes},
                           archive, log=log)
@@ -627,8 +637,9 @@ def extract(archive, mesh_hexes, log=print):
         if os.path.exists(os.path.join(folder, "asset.json")):
             out.append(folder)
             continue
-        if mid not in md.meshes:
-            raise ValueError(f"{os.path.basename(archive)} has no model {h}")
+        if mid not in md.meshes:                # (the others are still read: `ensure` says which are missing)
+            log(f"{os.path.basename(archive)} has no model {h}")
+            continue
         name, v, t = md.meshes[mid]
         uv, prim, mats = md.mesh_extra.get(mid, (None, np.zeros(len(t), np.int32), []))
         e = rep_for(h)
@@ -644,7 +655,7 @@ def extract(archive, mesh_hexes, log=print):
         if col is not None and crop is not None:
             col = _cut_shape(col, e, crop)
         merged = False
-        walk = None if native_game == 'AC1' else map_walk(archive)
+        walk = None if native_game in ('AC1', 'AC2', 'ACB') else map_walk(archive)
         col_names = shape_tri_materials(md, e.shapes, walk) if col is not None and walk is not None else None
         if col is None and e is not None and walk is not None:
             col = merged_collision(md, e, walk)
@@ -653,7 +664,7 @@ def extract(archive, mesh_hexes, log=print):
         # a building part read as ITS object, with no collision of its own: none, as in its own map - its collision
         # is elsewhere, e.g. the barracks' wall pieces are covered by piece /14's FuzzyZone shell (their visible
         # triangles as collision, on the template's climbable material, would make the whole interior climbable)
-        nocol = col is None and (native_game == "AC1" or (native_game == "ACR" and e is not None and e.uid in allowed) or "#" in h and crop is None)      # (a cut piece of ground: its visible triangles)
+        nocol = col is None and (native_game == "AC1" or native_game in ("AC2", "ACB") and e is not None and "InertComponent" not in e.components or (native_game == "ACR" and e is not None and e.uid in allowed) or "#" in h and crop is None)      # (a cut piece of ground: its visible triangles)
         tmp = folder + ".tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
@@ -894,9 +905,12 @@ def ground_models(key, matrix, name, solid=True):
                                name=name)
 
 
-def ensure(keys, log=print):
+_unreadable = set()         # (archive, model) that couldn't be read: not tried again by this process
+
+
+def ensure(keys, log=print, strict=True):
     """Asset folders for these keys: models extracted when missing (a child process per source map), primitives made
-    here. -> {key: folder}."""
+    here. -> {key: folder}. strict: a model that can't be read is an error; else its folder is simply not there."""
     by_map, out, prims, grounds = {}, {}, [], []
     for key in keys:
         if is_prim(key):
@@ -917,13 +931,24 @@ def ensure(keys, log=print):
             archive, h = split_key(key)
         folder = asset_dir(archive, h)
         out[key] = folder
-        if not os.path.exists(os.path.join(folder, "asset.json")):
+        if not os.path.exists(os.path.join(folder, "asset.json")) and (strict or (archive, h) not in _unreadable):
             by_map.setdefault(archive, []).append(h)
     for archive, hs in by_map.items():
+        hs = list(dict.fromkeys(hs))
         log(f"library: reading {len(hs)} model(s) from {os.path.basename(archive)}...")
-        code = _child(["extract", archive] + hs, log=log)
+        os.makedirs(ASSETS, exist_ok=True)      # (a list in a file: a big asset's is longer than a command line can be)
+        want = os.path.join(ASSETS, f"want_{os.getpid()}_{threading.get_ident()}.txt")
+        with open(want, "w", encoding="utf-8") as f:
+            f.write("\n".join(hs))
+        try:
+            _child(["extract", archive, "@" + want], log=log)
+        finally:
+            os.remove(want)
         missing = [h for h in hs if not os.path.exists(os.path.join(asset_dir(archive, h), "asset.json"))]
-        if code or missing:
+        _unreadable.update((archive, h) for h in missing)
+        if missing and not strict:
+            log(f"library: {len(missing)} of {len(hs)} model(s) of {os.path.basename(archive)} can't be read: shown as a box, and Build won't make them")
+        elif missing:
             raise RuntimeError(f"couldn't read {len(missing)} model(s) from {os.path.basename(archive)}")
     for key in prims:
         out[key] = make_prim(key, log=log)
@@ -950,12 +975,21 @@ def meta_of(folder):
 
 # -------------------------------------------------------------------------------------------- the app's view --
 
+def _box_scene():
+    """What a model that can't be read is shown as: a box of 1 m."""
+    v = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (0, 1)], np.float64)
+    t = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+    return dict(parts=dict(asset=dict(verts=v, tris=t, uv=None, tri_mat=np.zeros(12, np.int64), materials=["none"], collision="none")),
+                materials=dict(none=dict(image="", name="(can't be read)")))
+
+
 def asset_scene(keys, log=print):
     """The assets as one scene cache file (scene_cache.py's format): mesh k, shape k (its collision) and entity k
     (at the origin) = keys[k]. -> (path, [meta])."""
     from ac3editor import sceneport
     import scene_cache as SC
-    folders = ensure(keys, log=log)
+    folders = ensure(keys, log=log, strict=False)
+    bad = {k for k in keys if not k.startswith("gp:") and not os.path.exists(os.path.join(folders[k], "asset.json"))}
     h = hashlib.sha1("\n".join(os.path.relpath(folders[k], ASSETS) for k in keys).encode()).hexdigest()[:16]
     out = os.path.join(ASSETS, f"scene_{h}_s{SC.VERSION}_{ASSET_SCENE_VERSION}.ac3s")
     gp = {}                                     # (stock gameplay objects, put together from their members)
@@ -963,7 +997,8 @@ def asset_scene(keys, log=print):
         if k.startswith("gp:"):
             import gameplayview
             gp[k] = gameplayview.scene_of(k, folders)
-    metas = [gp[k][1] if k in gp else meta_of(folders[k]) for k in keys]
+    metas = [gp[k][1] if k in gp else dict(name="(can't be read)", mesh="00000000", nt=0, collision="none", error=True, materials=[]) if k in bad
+             else meta_of(folders[k]) for k in keys]
     import climbview                               # (each model's own climb edges and no-climb triangles)
     metas = [m if k in gp else dict(m, climb=climbview.asset_climb(folders[k])) for m, k in zip(metas, keys)]
     for k, key in enumerate(keys):
@@ -972,11 +1007,11 @@ def asset_scene(keys, log=print):
             th = blendview.template_of(key)
             metas[k] = dict(metas[k], blend=dict(label=blendview.label(th.name), name=th.name, map=th.map,
                                                  slots=[list(s) for s in th.slots]))
-    if os.path.exists(out):
+    if os.path.exists(out) and not bad:
         return out, metas
     textures, materials, meshes, shapes = [], [], [], []
     for k, key in enumerate(keys):
-        sc = gp[key][0] if key in gp else sceneport.load(folders[key])
+        sc = gp[key][0] if key in gp else _box_scene() if key in bad else sceneport.load(folders[key])
         p = sc["parts"]["asset"]
         mat_base = len(materials)
         for mk in p["materials"]:
@@ -1152,7 +1187,11 @@ def main(argv):
         build_index(argv[1])
         return 0
     if len(argv) >= 3 and argv[0] == "extract":
-        extract(argv[1], argv[2:])
+        want = argv[2:]
+        if len(want) == 1 and want[0].startswith("@"):
+            with open(want[0][1:], encoding="utf-8") as f:
+                want = f.read().split()
+        extract(argv[1], want)
         return 0
     if len(argv) >= 2 and argv[0] == "ground":
         with open(argv[1], encoding="utf-8") as f:

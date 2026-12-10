@@ -97,6 +97,9 @@ class Backend:
         raise RuntimeError(f"Status is not supported for {self.profile().short} maps")
 
 
+FAR = " (seen from afar)"     # (main.cpp knows it: records named so start hidden)
+
+
 class ScimitarSPBackend(Backend):
     """Native Scimitar v25 singleplayer backend (AC2, ACB, ...)."""
 
@@ -159,13 +162,33 @@ class ScimitarSPBackend(Backend):
 
     def open_map(self, path, title_fn, log=print):
         md = ac2data.load(path, log=log, layout=self.layout)
-        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout)
-        meta = self.open_meta(path, title_fn(path), cache, md.skipped)
-        # Dynamically hide far low-LOD FakeCell stand-in quadtree cells (>= level0_cap: 256 / 1024 / 4096)
+        # The cell around all the others holds the low-detail stand-ins seen from afar (over the detailed cells, they
+        # flicker) - and what is as large as the map: the Villa's whole ground. The stand-ins go to a record of their
+        # own, which the app starts hidden.
         qcap = ac2data.quadtree_level0_cap(path)
         if qcap > 0:
-            meta["capabilities"]["fake_cell_min"] = qcap
+            for e in md.entities:
+                if e.record.startswith("Cell") and e.record[4:9].isdigit() and int(e.record[4:9]) >= qcap and (
+                        "LargeMeshChunk (coarse)" in e.components
+                        or e.mesh in md.meshes and (self._stand_in(e.name, md.meshes[e.mesh][0]) or self._bare(md, e.mesh))):
+                    e.record += FAR
+        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout + "_far3")
+        meta = self.open_meta(path, title_fn(path), cache, md.skipped)
+        meta["capabilities"]["fake_cell_min"] = 0
         return meta
+
+    @staticmethod
+    def _bare(md, mesh):
+        """Whether a model is tall and without any picture: helpers the game doesn't draw (a cage 112 m high over the Villa)."""
+        pics = [md.materials.get(m, (None, None))[1] for m in md.mesh_extra[mesh][2] if m]
+        z = md.meshes[mesh][1][:, 2]
+        return not any(pics) and float(z.max() - z.min()) > 30
+
+    @staticmethod
+    def _stand_in(name, mesh):
+        """By their names (AC2's have none but for a few: its stand-ins are coarse chunks)."""
+        import re
+        return bool(re.search(r"fake|matte|nullmesh|_LOD[1-9]", f"{name} {mesh}", re.I))
 
     def climb_data(self, path, log=print):
         return ac2data.climb_data(path, log=log, layout=self.layout)
