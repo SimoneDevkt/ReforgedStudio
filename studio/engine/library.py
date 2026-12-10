@@ -86,8 +86,8 @@ def _native_cache_version(archive, base):
     # directory, never just from the filename. Leave AC2/ACB/AC3 caches intact.
     import ac1_sp, acrlib
     name = os.path.basename(archive)
-    # +5: SubMeshAOData and GuidanceSystem templates, Revelations' free placement, and AC1 ones whose pivot is off their cell, became placeable.
-    return base + 5*int(bool(ac1_sp.world_name(name) or acrlib.WORLD.fullmatch(name)))
+    # +6: AC1 objects with sounds around them (trees) are copyable; +5: SubMeshAOData and GuidanceSystem templates, Revelations' free placement, and AC1 ones whose pivot is off their cell, became placeable.
+    return base + 6*int(bool(ac1_sp.world_name(name) or acrlib.WORLD.fullmatch(name)))
 
 
 def index_path(archive):
@@ -611,9 +611,14 @@ def extract(archive, mesh_hexes, log=print):
         e = by_uid.get(bytes.fromhex(ent)) if ent else None
         return e if e is not None and e.mesh == bytes.fromhex(m) else reps.get(bytes.fromhex(m))
     todo = [h for h in mesh_hexes if not os.path.exists(os.path.join(asset_dir(archive, h), "asset.json"))]
-    # AC1 guidance uses its own native decoder, not AC3's map_walk. Eligible
-    # AC1 stock templates have no guidance; never invent preview handholds.
-    native = {} if native_game == 'AC1' else native_climb(md, {h: rep_for(h) for h in todo if rep_for(h) is not None and rep_for(h).mesh in md.meshes},
+    # AC1 guidance uses its own native decoder, not AC3's map_walk: each object holds its own.
+    if native_game == 'AC1':
+        import ac1_climb
+        want = {h: rep_for(h).uid for h in todo if rep_for(h) is not None}
+        held = ac1_climb.edges_of(archive, set(want.values()))
+        native = {h: held[u] for h, u in want.items() if u in held}
+    else:
+        native = native_climb(md, {h: rep_for(h) for h in todo if rep_for(h) is not None and rep_for(h).mesh in md.meshes},
                           archive, log=log)
     out = []
     for h in mesh_hexes:

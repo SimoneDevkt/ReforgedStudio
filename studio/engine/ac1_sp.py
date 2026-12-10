@@ -193,14 +193,55 @@ def viewer(req):
     editable_count = 0
     if experimental():
         from ac1_build import eligible
-        allowed = eligible(archive)
+        allowed = eligible(archive, member_types={h: t['name'] for h, t in read_schema(exe)['types'].items()})
         for e in md.entities:
-            if e.uid in allowed and e.mesh in md.meshes and not e.group:
+            if e.uid in allowed and e.mesh in md.meshes:
                 e.components = ['AC1 experimental static']
                 editable_count += 1
-        tag += '_edit_v8'
+        tag += '_edit_v10'
     path = scene_cache.write(archive, md, tag=tag)
     return dict(cache=path, skipped=md.skipped, visible=visible, reader='native-v4', editable=editable_count)
+
+
+def limits_file(archive):
+    """Where the answer of `limits` is kept: one per map file, game and version of this code."""
+    from ac3editor.workspace import WORK
+    parts = ['v1']
+    for p in (Path(archive).resolve(), executable(), executable().parent / 'DataPC.forge'):
+        st = p.stat()
+        parts.append(f'{p}|{st.st_size}|{st.st_mtime_ns}')
+    return Path(WORK) / 'cache' / 'AC1' / 'limits' / (hashlib.sha256('\n'.join(parts).encode()).hexdigest()[:24] + '.json')
+
+
+_limits = {}        # {file: (the child process working it out, its log)}
+
+
+def limits(archive):
+    """What can't be done to the objects of a map (ac1_build.limits): {'ready': bool, 'objects': {...}}. The first time
+    takes about a minute, in a child process: ask again until it is ready."""
+    path = limits_file(archive)
+    if path.is_file():
+        return dict(ready=True, objects=json.loads(path.read_text(encoding='utf-8')))
+    p = _limits.get(path)
+    if p is None:
+        p = _limits[path] = subprocess.Popen([sys.executable, __file__, 'limits', os.path.abspath(archive)],
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                                             errors='replace', env=dict(os.environ, PYTHONIOENCODING='utf-8'),
+                                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if p.poll() is not None and not path.is_file():
+        raise RuntimeError(f'AC1: {p.stderr.read().strip()[-400:]}')
+    return dict(ready=False)
+
+
+def write_limits(archive):
+    from ac1_build import limits as work_out
+    path = limits_file(archive); exe = executable()
+    shared = [p for p in (exe.parent / n for n in ('DataPC.forge', 'DataPC_Common.forge', 'DataPC_Extra.forge')) if p.is_file()]
+    out = work_out(archive, shared, exe)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(out), encoding='utf-8')
+    os.replace(tmp, path)
 
 
 def run_viewer(action, archive, log=print):
@@ -226,6 +267,7 @@ def main():
     a.add_argument('--max-records', type=int, default=0)
     a.add_argument('--sample-per-class', type=int, default=20, help='Deprecated compatibility option; no AC3 codec probes are run')
     sub.add_parser('viewer')
+    sub.add_parser('limits').add_argument('archive')
     m = sub.add_parser('probe-move', help='Offline only: create a separate experimental archive')
     m.add_argument('archive')
     m.add_argument('dest')
@@ -233,7 +275,11 @@ def main():
     m.add_argument('delta', nargs=3, type=float)
     m.add_argument('--yaw', type=float, default=0, help='Experimental world-Z rotation in degrees, max 15')
     args = parser.parse_args()
-    if args.command == 'viewer':
+    if args.command == 'limits':
+        with contextlib.redirect_stdout(sys.stderr):
+            write_limits(args.archive)
+        result = {}
+    elif args.command == 'viewer':
         req = json.load(sys.stdin)
         with contextlib.redirect_stdout(sys.stderr):
             result = viewer(req)

@@ -359,6 +359,12 @@ def cmd_climb(a):
     return backends.for_archive(path).climb_data(path, log=log)
 
 
+def cmd_limits(a):
+    """What can't be done to the open map's objects (asked again while it isn't ready)."""
+    path = os.path.abspath(a["archive"])
+    return backends.for_archive(path).limits(path)
+
+
 def cmd_climb_preview(a):
     """The climbing Build will generate for some objects of the request (climbpreview.py): world edges per target."""
     path = os.path.abspath(a["archive"])

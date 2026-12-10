@@ -332,6 +332,10 @@ struct App {
     std::unordered_map<std::string, GenClimb> gen_climb;   // by tag: p<copy> placed, c<copy> copy, m / o<entity>
     json gen_climb_want;
     bool gen_climb_busy = false;
+    // what Build can't do to the open map's objects (engine "limits", AC1): uid -> why; worked out in the background
+    std::unordered_map<uint32_t, std::string> cant_remove, cant_copy;
+    bool limits_ready = true, limits_busy = false;
+    double limits_next = 0;
     // box select (a drag from empty space), the self-test
     bool marquee_on = false, marquee_add = false, sa_test = false;
     // library categories (categories.h): the filter shown, the user's filing, a new category's name being typed
@@ -684,6 +688,10 @@ struct App {
         climbv = ClimbView();
         gen_climb.clear();
         gen_climb_want = json();
+        cant_remove.clear();
+        cant_copy.clear();
+        limits_ready = workspace || scene_caps.game != "AC1";
+        limits_next = 0;
         if (show_climb && scene_caps.climb) load_climb();
         if (map_has_blend() && show_blend) load_blend();
         msv = MsView();
@@ -1126,6 +1134,32 @@ struct App {
             for (int j = 0; j < 3; j++) sculpt_prev_tris.push_back({q[j], fill});
             for (int j = 0; j < 3; j++) { sculpt_prev_lines.push_back({q[j], wire}); sculpt_prev_lines.push_back({q[(j + 1) % 3], wire}); }
         }
+    }
+
+    // what can't be removed or copied, asked until the engine has worked it out (about a minute the first time)
+    void limits_tick() {
+        if (limits_ready || limits_busy || !scene || workspace || engine.busy() || ImGui::GetTime() < limits_next) return;
+        limits_busy = true;
+        limits_next = ImGui::GetTime() + 3.0;
+        std::string archive = scene->archive;
+        engine.request("limits", {{"archive", archive}}, [this, archive](bool ok, const json& r, const std::string& e) {
+            limits_busy = false;
+            if (!scene || scene->archive != archive) return;
+            if (!ok) { limits_ready = true; add_log("what can't be removed: " + e); return; }
+            if (!r.value("ready", false)) return;
+            limits_ready = true;
+            json objects = r.value("objects", json::object());
+            for (auto& [uid, why] : objects.items()) {
+                if (why.contains("remove")) cant_remove[uid_from_hex(uid)] = why["remove"].get<std::string>();
+                if (why.contains("copy")) cant_copy[uid_from_hex(uid)] = why["copy"].get<std::string>();
+            }
+            // (removed before this was known)
+            for (size_t i = 0; i < scene->entities.size() && i < edits.cur.removed.size(); i++) {
+                auto it = cant_remove.find(scene->entities[i].uid);
+                if (edits.cur.removed[i] && it != cant_remove.end())
+                    add_log(scene->entities[i].name + " can't be removed (" + it->second + "): Build will leave it");
+            }
+        });
     }
 
     // ---- climbing
@@ -1641,11 +1675,25 @@ struct App {
 
     void remove_selected() {
         if (ms_refuse(true)) return;                  // artifacts, scoring zones, Domination points: move only
-        int n = 0;
-        for (int id : selection)
-            if (edits.movable(id) && !edits.removed(id)) { edits.set_removed(id, true); n++; }
+        int n = 0, kept = 0;
+        std::string last;
+        std::vector<int> left;
+        for (int id : selection) {
+            if (!edits.movable(id) || edits.removed(id)) continue;
+            auto it = edits.is_copy(id) ? cant_remove.end() : cant_remove.find(scene->entities[id].uid);
+            if (it != cant_remove.end()) {
+                last = scene->entities[id].name + " can't be removed: " + it->second;
+                add_log(last);
+                left.push_back(id);
+                kept++;
+                continue;
+            }
+            edits.set_removed(id, true);
+            n++;
+        }
         if (n) { edits.commit(); status = std::to_string(n) + " object(s) removed (Put Back undoes it)"; }
-        selection.clear();
+        if (kept) status = n ? status + "; " + std::to_string(kept) + " can't be (see the log)" : kept == 1 ? last : std::to_string(kept) + " objects can't be removed (see the log)";
+        selection = left;
     }
 
     void put_back_selected() {
@@ -1678,9 +1726,14 @@ struct App {
                 add_log(scene->entities[src].name + ": only objects in the map cells can be copied yet");
                 continue;
             }
+            if (auto it = cant_copy.find(scene->entities[src].uid); it != cant_copy.end()) {
+                add_log(scene->entities[src].name + " can't be copied: " + it->second);
+                continue;
+            }
             edits.cur.copies.push_back({src, edits.matrix(id), false});
             made.push_back((int)scene->entities.size() + (int)edits.cur.copies.size() - 1);
         }
+        if (made.empty() && !cant_copy.empty()) { status = "Nothing to copy: these objects can't be copied yet (see the log)"; return; }
         if (made.empty()) { status = "Nothing to copy (game-mode and World objects other than spawn points can't be copied yet)"; return; }
         edits.commit();
         selection = made;
@@ -5319,6 +5372,15 @@ void App::ui_inspector() {
                                                                          "moving them by hand comes in a later stage."
                                                                        : "Its entity doesn't decode: it can't be edited.");
 
+    if (!placed && scene_caps.game == "AC1" && !workspace) {
+        ImGui::PushTextWrapPos(0);
+        auto r = cant_remove.find(e.uid), c = cant_copy.find(e.uid);
+        if (r != cant_remove.end()) ImGui::TextColored(ImVec4(1, 0.7f, 0.4f, 1), "Can't be removed: %s", r->second.c_str());
+        if (c != cant_copy.end()) ImGui::TextColored(ImVec4(1, 0.7f, 0.4f, 1), "Can't be copied: %s", c->second.c_str());
+        if (!limits_ready) ImGui::TextDisabled("Checking what can be removed...");
+        ImGui::PopTextWrapPos();
+    }
+
     ImGui::SeparatorText("Placement");
     M4& m = edits.matrix(id);
     V3 p = m.pos();
@@ -5336,6 +5398,18 @@ void App::ui_inspector() {
         m.set_pos(keep);
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+    if (scene_caps.game == "AC1" && !workspace) {
+        // (AC1's builder makes resized meshes and collision: the other games' don't)
+        float size = std::sqrt(m.m[0] * m.m[0] + m.m[1] * m.m[1] + m.m[2] * m.m[2]), s0 = size;
+        if (ImGui::DragFloat("Size", &size, 0.01f, 0.1f, 10.0f, "%.2f x", ImGuiSliderFlags_AlwaysClamp) && s0 > 1e-4f && size >= 0.1f) {
+            float k = size / s0;
+            for (int row = 0; row < 3; row++)
+                for (int col = 0; col < 3; col++) m.m[row * 4 + col] *= k;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag, or double-click to type it. 1 is the object's own size.\n"
+                                                      "Build resizes its model, collision and climb edges.");
+    }
     ImGui::EndDisabled();
     V3 lo, hi;
     world_box(id, lo, hi);
@@ -6729,6 +6803,7 @@ void App::draw_viewport() {
         // what Build will generate (previewed per selected object, kept for those seen before): dashed, the same
         // colours, moved with its object since it was computed
         gen_climb_tick();
+        limits_tick();
         std::unordered_set<std::string> drawn_shared;
         for (auto& [tag, g] : gen_climb) {
             if (!g.done || g.edges.empty() || gen_tag(g.id) != tag) continue;

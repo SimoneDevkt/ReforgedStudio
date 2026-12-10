@@ -106,6 +106,42 @@ def spec_body(tmpl, uid, texture, w, h, fresh):
     return bytes(b)
 
 
+# The shader of AC1's ordinary objects (GEN_Standard): lit per pixel, soft shadows, a picture and a normal map. The
+# single-picture ones (Env_Atlas, Env_Foliage) are lit per vertex with hard shadows: only for a map with nothing else.
+STANDARD = bytes.fromhex('d84cfe00')
+SELECT = bytes.fromhex('0d46087d')                  # TextureSelector
+PROPERTIES = {bytes.fromhex(k): bytes.fromhex(v) for k, v in {
+    '4d71451b': '0000000000000a0000000000',         # brightness: not raised
+    'a8060fb5': '0000000000000a000000803f',         # opacity: 1
+    '1f351590': '000000000000'+'0d00'+'0000803f'*3+'00000000'}.items()}       # colour: white
+SELECTORS = {bytes.fromhex('8bb034ee'): 0, bytes.fromhex('9187658c'): 1}        # picture, normal map: TextureSet slots
+
+
+def standard_kind(b):
+    """'opaque' / 'cut' for a GEN_Standard Material of plain settings, else None."""
+    if len(b) != 198 or b[9:13] != STANDARD or any(b[26:31]) or N.u32(b, 62) != 5:
+        return None
+    p, seen = 66, set()
+    while p < len(b):
+        k = b[p:p+4]; seen.add(k); p += 4
+        if k in SELECTORS:
+            if b[p:p+4] != SELECT or b[p+12:p+16] != SELECT or b[p+16:p+32] != bytes(4)+N.U32.pack(SELECTORS[k])+bytes(8):
+                return None
+            p += 32
+        elif k in PROPERTIES:
+            v = PROPERTIES[k]
+            if b[p:p+len(v)] != v:
+                return None
+            p += len(v)
+        else:
+            return None
+    if p != len(b) or len(seen) != 5:
+        return None
+    if b[31:46] == bytes(6)+b''+bytes(4)+b''+bytes(2):
+        return 'opaque'
+    return 'cut' if 0x40 <= b[35] <= 0xc8 else None
+
+
 # -------------------------------------------------------------------------------------------- objects --
 
 def headers(body, known):
@@ -118,7 +154,7 @@ def entity_template(rec, rr, row, known):
     old, _p = B.editable(rec, rr, row)
     T.identity_slots(row, known)
     f = headers(b, known); seq = [k for _, k in f]
-    if seq.count('MeshInstanceData') != 1 or seq.count('SubMeshInstanceData') != 1 or 'LODSelectorInstance' in seq:
+    if 'Ambient3dSoundComponent' in seq or seq.count('MeshInstanceData') != 1 or seq.count('SubMeshInstanceData') != 1 or 'LODSelectorInstance' in seq:
         return None
     if not np.allclose(old[:3, :3]@old[:3, :3].T, np.eye(3), atol=1e-3) or np.linalg.det(old[:3, :3]) < 0:
         return None
@@ -230,7 +266,7 @@ class Assets:
             if 'diffuse' in r.name.lower() and texture_template(r.body):
                 self.texture.setdefault({2: 3, 4: 4, 5: 5}.get(N.u32(r.body, 21)), r)
         # Materials of a single picture: opaque, and cut out by the picture's alpha.
-        self.material = {}
+        self.material, self.standard = {}, {}
         for r in sorted(kinds('Material'), key=lambda r: (len(r.body), r.uid)):
             b = r.body
             ts = by.get(b[13:17])
@@ -246,11 +282,36 @@ class Assets:
                 self.material.setdefault('opaque', (r, ts, spec))
             elif 0x40 <= alpha <= 0xc8:
                 self.material.setdefault('cut', (r, ts, spec))
+        self._find_standard(by, kinds)
         missing = [n for n, v in (('object with collision', self.solid), ('object without collision', self.bare),
                                   ('mesh', self.mesh), ('texture', self.texture.get(3)),
                                   ('material', self.material.get('opaque'))) if not v]
         if missing:
             raise ValueError('This AC1 map has no '+', '.join(missing)+' to make new models from')
+
+    def _find_standard(self, by, kinds):
+        """GEN_Standard instead of the single-picture materials, for a map that has one and a normal map to copy."""
+        self.normal = None
+
+        def texture_of(spec):
+            if spec is None or len(spec.body) != 167 or spec.body[163:167] != spec.body[95:99]:
+                return None
+            return by.get(spec.body[163:167])
+        for r in sorted(kinds('Material'), key=lambda r: r.uid):
+            kind = standard_kind(r.body)
+            ts = by.get(r.body[13:17]) if kind else None
+            if ts is None or ts.kind != N.H('TextureSet') or len(ts.body) != 45 or any(ts.body[17:41]):
+                continue
+            diffuse, normal = by.get(ts.body[9:13]), by.get(ts.body[13:17])
+            nt = texture_of(normal)
+            if texture_of(diffuse) is None or nt is None:
+                continue
+            if self.normal is None and texture_template(nt.body) and N.u32(nt.body, 21) == 2:
+                self.normal = (nt, normal)
+            if kind not in self.standard:
+                self.standard[kind] = (r, ts, diffuse)
+        if self.normal is not None:
+            self.material.update(self.standard)
 
     def _load(self):
         import library
@@ -258,25 +319,44 @@ class Assets:
         folders = library.ensure(list(dict.fromkeys(p['key'] for p in self.places)), log=self.log)
         cache, self.items = {}, []
         for p in self.places:
-            M4 = np.asarray(p['matrix'], np.float64).reshape(4, 4)
-            N.need(np.isfinite(M4).all() and abs(np.linalg.det(M4[:3, :3])) > 1e-9, 'Invalid placement matrix')
-            size = np.linalg.norm(M4[:3, :3], axis=1)
-            if np.linalg.det(M4[:3, :3]) < 0:
-                size[0] = -size[0]
-            turn = M4[:3, :3]/size[:, None]
-            N.need(np.allclose(turn@turn.T, np.eye(3), atol=1e-3), f"{p.get('name', p['key'])}: skewed placement")
-            solid = bool(p.get('solid', True)); climb = library.climb_of(p) if solid else 'none'
-            k = (folders[p['key']], solid, climb)
-            if k not in cache:
-                cache[k] = scenebuild._load_asset_parts(*k)
-            for i, part in enumerate(cache[k]):
-                m = np.eye(4); m[:3, :3] = turn
-                m[3, :3] = M4[3, :3]-part['shift']@M4[:3, :3]
-                self.items.append((p, part, (k, i, tuple(np.round(size, 5))), size, m, solid))
+            try:
+                self._load_one(p, folders, cache, scenebuild, library)
+            except ValueError as exc:
+                self.notes.append(f"{p.get('name', p['key'])}: left out ({exc})")
+        N.need(self.items, 'No Library model could be built. '+'; '.join(self.notes))
+
+    def _load_one(self, p, folders, cache, scenebuild, library):
+        M4 = np.asarray(p['matrix'], np.float64).reshape(4, 4)
+        N.need(np.isfinite(M4).all() and abs(np.linalg.det(M4[:3, :3])) > 1e-9, 'Invalid placement matrix')
+        size = np.linalg.norm(M4[:3, :3], axis=1)
+        if np.linalg.det(M4[:3, :3]) < 0:
+            size[0] = -size[0]
+        turn = M4[:3, :3]/size[:, None]
+        N.need(np.allclose(turn@turn.T, np.eye(3), atol=1e-3), f"{p.get('name', p['key'])}: skewed placement")
+        solid = bool(p.get('solid', True)); climb = library.climb_of(p) if solid else 'none'
+        k = (folders[p['key']], solid, climb)
+        if k not in cache:
+            cache[k] = scenebuild._load_asset_parts(*k)
+        for i, part in enumerate(cache[k]):
+            m = np.eye(4); m[:3, :3] = turn
+            m[3, :3] = M4[3, :3]-part['shift']@M4[:3, :3]
+            self.items.append((p, part, (k, i, tuple(np.round(size, 5))), size, m, solid))
 
     def ids_needed(self):
         per = max(len(T.identity_slots(x[2], self.known)) for x in (self.solid, self.bare))
-        return sum(len(part['groups'])*(per+10)+4 for _, part, *_ in self.items)
+        return sum(len(part['groups'])*(per+12)+4 for _, part, *_ in self.items)+8
+
+    def _flat_normal(self, fresh, made):
+        """(spec uid, rows): a flat normal map, one for the whole build."""
+        if 'normal' not in made:
+            from ac2editor import scenebuild
+            like, spec = self.normal
+            tid, sid = next(fresh), next(fresh)
+            tex = texture_body(like.body, tid, 16, 16, 5, scenebuild._dxt1_fill(16, 16, 5, (128, 128, 255)))
+            N.need(N.dds(tex) is not None, 'Bad normal map')
+            made['normal'] = (sid, [as_row(like, tex, tid, 'RS_Flat_NormalMap'),
+                                    as_row(spec, spec_body(spec.body, sid, tid, 16, 16, fresh), sid, 'RS_Flat_NormalMapSpec')])
+        return made['normal']
 
     # one material / one part, made once
     def _material(self, part, mk, fresh, made):
@@ -300,10 +380,16 @@ class Assets:
         xb = bytearray(ts.body); xb[1:5] = xid; xb[9:13] = sid
         mb = bytearray(mat.body); mb[1:5] = mid; mb[13:17] = xid
         own = [p for p, k in T.typed_headers(mat.body, self.known) if k == 'TextureSelector']
-        if own:
-            mb[own[-1]-4:own[-1]] = next(fresh)
+        extra = []
+        if mat.body[9:13] == STANDARD:
+            xb[13:17], extra = self._flat_normal(fresh, made)
+            own = own[1::2]             # (a property's type and its object's, for each of the two)
+        else:
+            own = own[-1:]
+        for p in own:
+            mb[p-4:p] = next(fresh)
         rows = [as_row(self.texture[fmt], tex, tid, name+'_DiffuseMap'), as_row(spec, sb, sid, name+'_DiffuseMapSpec'),
-                as_row(ts, bytes(xb), xid, name+'_Set'), as_row(mat, bytes(mb), mid, name)]
+                as_row(ts, bytes(xb), xid, name+'_Set'), as_row(mat, bytes(mb), mid, name), *extra]
         made[key] = (mid, rows)
         return made[key]
 
@@ -348,7 +434,8 @@ class Assets:
             N.need(len(CV) <= 65535 and len(CT), f'{name}: unusable collision')
             uid = next(fresh); b = shape_body(self.shape.body, uid, CV, CT)
             N.shape(b)
-            edges = [(np.asarray(x)*size, np.asarray(y)*size, np.asarray(n0)/size, np.asarray(n1)/size, k)
+            # (Studio's beams are 14; what AC1 has no type for holds as a ledge)
+            edges = [(np.asarray(x)*size, np.asarray(y)*size, np.asarray(n0)/size, np.asarray(n1)/size, {14: 2, 2: 2, 4: 4}.get(int(k), 1))
                      for x, y, n0, n1, k in part['edges']]
             hull = (uid, [as_row(self.shape, b, uid, name+'_Shape')], CV, edges)
         made[key] = (drawn, hull)

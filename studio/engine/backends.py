@@ -70,6 +70,11 @@ class Backend:
     def climb_data(self, path, log=print):
         raise RuntimeError(f"Climbing view is not supported for {self.profile().short} maps")
 
+    def limits(self, path):
+        """What can't be done to the map's objects, told before the build: {"ready", "objects": {uid: {"remove" / "copy":
+        why}}}."""
+        return dict(ready=True, objects={})
+
     def climb_preview(self, path, req, targets, log=print):
         """No generated climbing to preview on this game: every target comes back with no edges (the app reads
         "items")."""
@@ -489,8 +494,26 @@ class AC1SPBackend(Backend):
         return ac1_install.build_request(req, log=log)
 
     def select_building(self, path, uids, current, removed, log=print):
-        # The grouped parts can be inspected, but a group is not an edit target yet.
-        return dict(uids=[u for u in uids if u not in removed], key=None)
+        """The whole group of each selected object."""
+        import ac1_groups
+        import ac1_native
+        sel = set(uids); out = list(uids); key = None
+        for _rec, rows in ac1_native.read_records(path):
+            for r in rows:
+                if r.kind == ac1_native.H("EntityGroup"):
+                    inside = [m.uid.hex() for m in ac1_groups.members(r)]
+                    if sel & set(inside):
+                        out += [u for u in inside if u not in out]
+                        key = key or r.name
+        return dict(uids=[u for u in out if u not in removed], key=key)
+
+    def limits(self, path):
+        import ac1_sp
+        return ac1_sp.limits(path)
+
+    # (the build makes Library models the same way: ac2editor.scenebuild's parts and edges)
+    _climb_cache = {}
+    climb_preview = ScimitarSPBackend.climb_preview
 
     def climb_data(self, path, log=print):
         import ac1_sp

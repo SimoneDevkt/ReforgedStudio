@@ -6,15 +6,17 @@ are rejected; no opaque group, script, shared resource or collision is deleted.
 import struct
 import numpy as np
 import ac1_native as N
-from sp_edit_ids import fresh_pool, hits
+from sp_edit_ids import fresh_pool
 
 
 # Measured embedded object headers in AC1 static props. The no-ID classes are
 # permitted only with zero UID. No guessed component ids are rewritten.
 NESTED = ('Visual','LODSelectorInstance','MeshInstanceData','SubMeshInstanceData','SubMeshAOData',
           'CompiledMeshInstance','GuidanceSystem','GuidanceObject','EdgeFilter','Partitioner','PartNode','InertComponent','RigidBody','CollisionFilterInfo',
-          'BoundingVolume','EntityDescriptor','GameStateData')
-ZERO_IDS = {'GuidanceObject','PartNode','CompiledMeshInstance','CollisionFilterInfo','EntityDescriptor'}
+          'BoundingVolume','EntityDescriptor','GameStateData',
+          # a sound around the object: wholly its own, placed relative to it (290 of 290 in Masyaf)
+          'Ambient3dSoundComponent','TriggerComponentSettings','Ambient3dSoundAudioEventSeed','AudioEvent','SoundDescriptor','TriggerZone')
+ZERO_IDS = {'AudioEvent','SoundDescriptor','GuidanceObject','PartNode','CompiledMeshInstance','CollisionFilterInfo','EntityDescriptor'}
 REF_CLASS = b'\x8a\x1a\xc8\xcf'
 ENTITY_REF_CLASS = b'\xde\x09\x93\x29'
 
@@ -69,7 +71,7 @@ def identity_slots(row, known_types):
     N.need(found and found[0]==(5,'Entity') and all(k in NESTED for _,k in found[1:]), 'Unrecognized inline object type')
     seq = [k for _,k in found]
     N.need(seq.count('Entity')==1 and seq.count('Visual')==1 and seq.count('BoundingVolume')==1 and
-           seq.count('EntityDescriptor')==1 and seq.count('GameStateData')==1 and
+           seq.count('EntityDescriptor')==1+seq.count('Ambient3dSoundComponent') and seq.count('GameStateData')==1 and
            seq.count('MeshInstanceData')>=1 and seq.count('SubMeshInstanceData')>=1,
            'Unrecognized static Entity object sequence')
     N.need(seq[-3:]==['BoundingVolume','EntityDescriptor','GameStateData'], 'Unrecognized static tail')
@@ -90,7 +92,7 @@ def identity_slots(row, known_types):
             continue
         N.need(uid!=bytes(4) and uid not in slots, f'Ambiguous inline {k} UID')
         slots[uid]=[p-4]
-        if k in ('Visual','GuidanceSystem','InertComponent'):components.append(uid)
+        if k in ('Visual','Ambient3dSoundComponent','GuidanceSystem','InertComponent'):components.append(uid)
     g=found[-1][0]
     n=N.u32(b,g+4)
     N.need(n==1+len(components) and N.u32(b,g+8)==4+10*n and N.u32(b,g+12)==1, 'Unknown GameStateData reference list')
@@ -104,10 +106,29 @@ def identity_slots(row, known_types):
     if guides and bodies:
         uid=b[guides[0]-4:guides[0]]
         if b[bodies[0]+109:bodies[0]+113]==uid:slots[uid].append(bodies[0]+109)
+    # (a sound's parts name each other)
+    sound={b[p-4:p] for p,k in found if k in ('Ambient3dSoundComponent','TriggerComponentSettings','Ambient3dSoundAudioEventSeed','TriggerZone')}
     for uid, offsets in slots.items():
         actual=occurrences(b,uid)
+        if uid in sound:
+            slots[uid]=offsets=sorted(set(offsets)|set(actual))
+            N.need(len(offsets)<=4,'Ambiguous embedded identity/reference bytes')
         N.need(sorted(offsets)==actual, 'Ambiguous embedded identity/reference bytes')
     return slots
+
+
+def owned(row, known_types):
+    """{UID: ...} of an object and its parts, as identity_slots; for one with parts it doesn't know (sounds, moving
+    bodies), the object and the components its saved state lists."""
+    try:
+        return identity_slots(row,known_types)
+    except (ValueError,struct.error):
+        b=row.body; out={row.uid:[1]}
+        g=b.rfind(N.U32.pack(N.H('GameStateData')))
+        n=N.u32(b,g+4) if 73<g<=len(b)-16 else 0
+        if 0<n<64 and N.u32(b,g+8)==4+10*n and g+16+10*n<=len(b):
+            out.update((b[g+18+10*i:g+22+10*i],[]) for i in range(n))
+        return out
 
 
 def copy_body(row, body, slots, fresh):
@@ -158,28 +179,96 @@ def scan_blobs(archive, shared, decoder, exclude=None):
                         if b is not None:yield b
 
 
+# Rows that can't name a map's object: sounds, pictures, geometry, animations (any four bytes turn up in them).
+BULK = {N.H(k) for k in ('SoundBao','TextureMap','Mesh','MeshShape','Animation','Skeleton','RagdollNew','MaterialTemplate')}
+
+
+def _finder(ids):
+    """f(bytes) -> the members of `ids` (4 bytes each) in it, at any alignment."""
+    want=np.array(sorted(N.u32(x,0) for x in ids),'<u4')
+    top=np.zeros(1<<24,bool); top[want>>8]=True
+    def find(b):
+        out=set()
+        for k in range(min(4,max(0,len(b)-3))):
+            a=np.frombuffer(b,'<u4',(len(b)-k)//4,k)
+            a=a[top[a>>8]]
+            if len(a):out.update(N.U32.pack(int(x)) for x in a[want[np.minimum(np.searchsorted(want,a),len(want)-1)]==a])
+        return out
+    return find
+
+
+def removal_census(archive, shared, decoder, locations, slots, removes, alone=False):
+    """What else names the objects to remove -> ({uid: why it must stay}, {uids a navigation mesh names}).
+    The navigation meshes only note which object an area lies on: they name objects of other cells, which may not be
+    loaded, and the game never loads one for them (ac1_cells.load_order).
+    alone: as if each were the only one to go."""
+    from forge import Forge
+    owner={}
+    for uid in removes:
+        for x in slots[uid]:owner.setdefault(x,set()).add(uid)
+    from ac1_groups import members, without
+    find=_finder(owner); why={}; nav=set(); from_removed=[]
+    for path in (archive,*shared):
+        with Forge(str(path)) as f:
+            for rec in f.records:
+                raw=f.read(rec)
+                if rec.name=='GlobalMetaFile':
+                    for x in find(raw):
+                        for uid in owner[x]:why.setdefault(uid,'the map index names it')
+                    continue
+                for row in N.rows(N.decode_chunked(raw,decoder)):
+                    if row.kind in BULK:continue
+                    b=row.raw
+                    if path==archive and row.kind==N.H('GridCellDataBlock'):
+                        b=row.body[:13]+b''.join(u for u in N.cell_objects(row) if u not in removes or locations[u]!=rec.index)
+                    if path==archive and row.kind==N.H('EntityGroup'):
+                        mine={m.uid for m in members(row)}&set(removes)
+                        if mine:b=without(row,mine)
+                    own=row.uid if path==archive and row.uid in removes and locations[row.uid]==rec.index else None
+                    for x in find(b):
+                        for uid in owner[x]:
+                            if uid==own:continue
+                            if own is not None:from_removed.append((own,uid,row.name))
+                            elif row.kind==N.H('NavMeshManager'):nav.add(uid)
+                            else:why.setdefault(uid,f'{row.name} refers to it')
+    # (named by another object to remove: all right, unless that one stays)
+    while True:
+        more=[(uid,name) for own,uid,name in from_removed if (alone or own in why) and uid not in why]
+        if not more:return why,nav
+        for uid,name in more:why[uid]=f'{name} refers to it'
+
+
 def prepare(archive, copies, removes, shared, decoder, known_types, editable):
-    targets=set(copies)|set(removes); slots={}; locations={}
+    """-> (slots, fresh UIDs, {uid: why it can't be removed or copied}, {removable uids a navigation mesh names})"""
+    from ac1_groups import expand, uids
+    emptied={}                  # {group: its objects}, where every one of them is to go
+    targets=set(copies)|set(removes); slots={}; locations={}; why={}
     for rec,rr in N.read_records(archive,decoder):
         for row in rr:
+            if row.kind!=N.H('EntityGroup') or not rec.name.startswith('Cell'):continue
+            try:mine=uids(row.body)
+            except (ValueError,struct.error):continue
+            if mine<=set(removes):emptied[row.uid]=mine;locations[row.uid]=rec.index
+        for row in expand(rr):
             if row.uid not in targets or row.kind!=N.H('Entity'):continue
             N.need(row.uid not in slots,'Ambiguous topology target')
-            editable(rec,rr,row)
-            slots[row.uid]=identity_slots(row,known_types);locations[row.uid]=rec.index
-    N.need(set(slots)==targets,'Missing topology target')
-    # Refuse removal if even a possible reference to any owned identity is
-    # found outside its own row or the one cell membership entry.
-    doomed={x for uid in removes for x in slots[uid]}
-    if doomed:
-        def excluded(path,rec,row):
-            if path==archive and row.uid in removes and rec.index==locations[row.uid]:return None
-            if path==archive and row.kind==N.H('GridCellDataBlock'):
-                ids=N.cell_objects(row)
-                local={u for u in removes if locations[u]==rec.index}
-                return row.body[:13]+b''.join(u for u in ids if u not in local)
-            return row.raw
-        for blob in scan_blobs(archive,shared,decoder,excluded):
-            N.need(not hits(blob,doomed),'Another object may reference the removal target; refusing removal')
-    total=sum(len(slots[uid])*len(specs) for uid,specs in copies.items())
+            try:
+                editable(rec,rr,row)
+                slots[row.uid]=identity_slots(row,known_types) if row.uid in copies else owned(row,known_types)
+                locations[row.uid]=rec.index
+            except (ValueError,struct.error) as exc:
+                why[row.uid]=str(exc)
+    N.need(set(slots)|set(why)==targets,'Missing topology target')
+    nav=set(); left={u for u in removes if u not in why}
+    if left:
+        for g,mine in emptied.items():
+            if mine<=left:slots[g]={g:[1]};left.add(g)
+        more,nav=removal_census(archive,shared,decoder,locations,slots,left)
+        for g in emptied:
+            if g in more:
+                reason=more.pop(g)
+                for uid in emptied[g]:more.setdefault(uid,reason)
+        why.update(more); nav-=set(why)
+    total=sum(len(slots[uid])*len(specs) for uid,specs in copies.items() if uid in slots)
     fresh=iter(fresh_pool(total,scan_blobs(archive,shared,decoder)))
-    return slots,fresh
+    return slots,fresh,why,nav

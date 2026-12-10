@@ -56,6 +56,10 @@ class AssetTests(unittest.TestCase):
                     mesh = by[r.body[d['Visual']+5:d['Visual']+9]]
                     v = N.mesh(mesh.body)[0]
                     mat = by[N.mesh(mesh.body)[4][0]]
+                    self.assertEqual(mat.body[9:13], A.STANDARD)        # (lit per pixel, with a normal map)
+                    self.assertIsNotNone(A.standard_kind(mat.body))
+                    normal = by[by[mat.body[13:17]].body[13:17]]
+                    self.assertIsNotNone(N.dds(by[normal.body[163:167]].body))
                     spec = by[by[mat.body[13:17]].body[9:13]]
                     self.assertIsNotNone(N.dds(by[spec.body[163:167]].body))
                     self.assertEqual(out.closure(r, rec.name), [])     # everything it names is there

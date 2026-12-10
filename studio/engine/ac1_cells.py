@@ -20,6 +20,7 @@ import native_placement as P
 RESOURCES = ('Mesh', 'LODSelector', 'Material', 'TextureSet', 'TextureMapSpec', 'TextureMap', 'TextureSelector',
              'MeshShape', 'BoxShape', 'BarrelShape', 'CapsuleShape', 'ListShape', 'CollisionMaterial')
 KINDS = {N.H(k) for k in RESOURCES}
+NOISE = {N.H(k) for k in ('GridCellDataBlock', 'SoundBao', 'Animation')}       # (a UID in these is a list entry, or a coincidence)
 LEAVES = {N.H('TextureMap')}    # no references, and large
 
 
@@ -167,6 +168,120 @@ class Catalog:
                 out[u] = r = self.row(u)
                 queue.append(r)
         return list(out.values())
+
+
+def rescue(catalog, gone, arrivals, resources, replace, shared=(), shrunk=()):
+    """A cell whose objects leave loses the resources only they asked for, and other cells may count on those: adds
+    them to `resources` of the cells that do. -> {uid: the mission record that does}: objects that can't leave (what
+    such a record loads, and when, isn't known). The world's own record is always loaded, so it counts on no cell;
+    nothing is lost of what DataPC.forge (in `shared`) has too. shrunk: groups (in `replace`) some objects leave."""
+    import ac1_topology as T
+    archive, decoder, bounds = catalog.archive, catalog.decoder, catalog.bounds
+    lost, home, needs = {}, defaultdict(set), {}    # rows by UID, the cells losing them, what each object reaches
+    for rec, rr in N.read_records(archive, decoder):
+        out = {r.uid for r in rr if r.uid in gone}
+        less = {r.uid for r in rr if r.uid in shrunk}-out
+        if not (out or less) or rec.name not in bounds:
+            continue
+        kept = {s for s, _ in edit_rows(rr, out, arrivals.get(rec.name, ()), resources.get(rec.name, ()), replace)}
+        rows = {r.uid: r for r in rr if r.uid is not None and r.uid not in out and r.serial not in kept}
+        uids = np.array(sorted(N.u32(u, 0) for u in rows), np.uint32)
+        for r in rr:
+            if r.uid in out or r.uid in less:
+                queue, reach = [r], set()
+                while queue:
+                    for u in references(queue.pop(), uids):
+                        if u not in reach:
+                            reach.add(u); queue.append(rows[u])
+                needs[r.uid] = reach
+        for u, r in rows.items():
+            lost[u] = r; home[u].add(rec.name)
+    stuck = {}
+    if not lost:
+        return stuck
+    uids = np.array(sorted(N.u32(u, 0) for u in lost), np.uint32); common = None
+    for rec, rr in N.read_records(archive, decoder):
+        if rec.name in catalog.world:
+            continue
+        stays = [r for r in rr if r.uid not in gone and rec.name not in home.get(r.uid, ())]
+        have = {r.uid for r in stays}
+        coming = arrivals.get(rec.name)
+        new = N.rows(T.frame([(s, raw) for s, raw, _ in coming])) if coming else []
+        wanted = set()
+        for r in (*stays, *new, *resources.get(rec.name, ())):
+            if r.kind not in NOISE:
+                wanted.update(u for u in references(r, uids) if u not in have and rec.name not in home[u])
+        if not wanted:
+            continue
+        if rec.name in bounds:
+            queue, add = list(wanted), {}
+            while queue:
+                u = queue.pop()
+                if u not in add:
+                    add[u] = lost[u]; queue.extend(references(lost[u], uids))
+                    for r in catalog.closure(lost[u], rec.name):        # (what it names may not be in reach here)
+                        add.setdefault(r.uid, r); queue.extend(references(r, uids))
+            resources[rec.name].extend(add.values())
+        else:
+            if common is None:
+                common = {r.uid for path in shared if path.name.lower() == 'datapc.forge'
+                          for _, x in N.read_records(path, decoder) for r in x}
+            wanted -= common
+            for uid, reach in needs.items():
+                if reach & wanted:
+                    stuck.setdefault(uid, rec.name)
+    return stuck
+
+
+def stuck_alone(catalog, allowed, shared=()):
+    """{uid: the mission record that counts on a resource only this object brings into its cell}, each object taken as
+    the only one to leave (rescue, for all of them at once)."""
+    import ac1_groups as G
+    archive, decoder, bounds = catalog.archive, catalog.decoder, catalog.bounds
+    wanted = {}
+    for rec, rr in N.read_records(archive, decoder):
+        if rec.name in bounds or rec.name in catalog.world:
+            continue
+        have = {r.uid for r in rr}
+        for r in rr:
+            if r.kind not in NOISE:
+                for u in references(r, catalog.uids):
+                    if u not in have:
+                        wanted.setdefault(u, rec.name)
+    for path in shared:
+        if path.name.lower() == 'datapc.forge':
+            for _, rr in N.read_records(path, decoder):
+                for r in rr:
+                    wanted.pop(r.uid, None)
+    out = {}
+    for rec, rr in N.read_records(archive, decoder):
+        here = {r.uid for r in rr if r.uid in wanted}
+        if rec.name not in bounds or not here:
+            continue
+        grid = next(r for r in rr if r.kind == N.H('GridCellDataBlock'))
+        listed = set(N.cell_objects(grid))
+        rows = [r for r in rr if r is not grid]
+        members = {m.uid: m for r in rr for m in G.members(r)}
+        uids = np.array(sorted(r.serial for r in rows), np.uint32)
+        users = defaultdict(set)                    # resource -> who asks for it (a group's objects on their own)
+        for r in rows:
+            for u in references(r, uids):
+                users[u].add(r.uid)
+        for m in members.values():
+            for u in references(m, uids):
+                users[u].discard(m.group); users[u].add(m.uid)
+        for u in here:
+            owners, queue, seen = set(), [u], set()
+            while queue:
+                x = queue.pop()
+                for w in users.get(x, ()):
+                    if w in listed or w in members:
+                        owners.add(w)
+                    elif w not in seen:
+                        seen.add(w); queue.append(w)
+            if u not in listed and len(owners) == 1 and owners <= allowed:
+                out.setdefault(owners.pop(), wanted[u])
+    return out
 
 
 def edit_rows(rr, remove=(), add=(), resources=(), replace=None):

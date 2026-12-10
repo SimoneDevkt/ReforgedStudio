@@ -32,6 +32,21 @@ def guidance(body):
     return [(kind,pts[a],pts[b],n) for enabled,kind,a,b,n in edges if active and enabled and kind]
 
 
+STUDIO = {1: 1, 2: 14, 4: 4}        # ledge, beam, pole: the types the other games have too
+
+
+def edges_of(archive,uids,decoder=None):
+    """{uid: [(a, b, normal, normal, Studio's type)]}: the climbing edges objects of a map hold, in their own frame."""
+    from ac1_groups import expand
+    out={}
+    for rec,rr in N.read_records(archive,decoder):
+        for r in expand(rr):
+            if r.uid in uids and r.uid not in out and r.kind==N.H('Entity') and N.find_hash(r.body,'GuidanceSystem',73)>=0:
+                try:out[r.uid]=[(a,b,n[0],n[1],STUDIO[k]) for k,a,b,n in guidance(r.body) if k in STUDIO]
+                except (ValueError,struct.error):continue
+    return out
+
+
 def climb_data(archive,decoder=None):
     rows=[(rec.name,r) for rec,rr in N.read_records(archive,decoder) for r in rr]
     skipped=Counter();rows=N.unique_rows(rows,skipped)

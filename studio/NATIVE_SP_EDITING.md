@@ -34,3 +34,21 @@ Revelations SP builds now go through `ac2editor/scenebuild.py` (layout `acr_sp`)
 ## Models from anywhere in AC1 (2026-12-10)
 
 Library models of other maps and games, and primitives, are built into AC1 maps (`studio/engine/ac1_assets.py`): mesh, colour texture, Havok collision and generated climbing. A model of several materials becomes several objects at the same place. No normal maps. Confirmed in game on Masyaf with an AC3 house. Two rules it depends on: the rows of a cell must be in the order the game asks for them (`ac1_cells.load_order`), and AC1 has its own collision-tree code (`ac1_mopp.py`).
+
+## AC1 materials and removals (2026-12-10)
+
+Outside models use the map's GEN_Standard shader (lit per pixel, soft shadows) with a flat normal map; confirmed in game.
+
+Removals: the search for references skips sounds, pictures, geometry and animations, where four equal bytes mean nothing; in Masyaf 3,210 of 3,304 objects can be removed (about 45% before). An object that can't be removed is left in place with a warning, and the rest is built. Resources that only a removed (or moved away) object kept in its cell are added to the other cells that use them; if a mission record uses them, the object stays. Removing confirmed in game (a carpet, walls); doors a mission uses stay, as they should.
+
+Objects inside EntityGroups (`studio/engine/ac1_groups.py`) can be moved, copied (as objects of their own) and removed when they are plain static ones: 342 in Masyaf, 2,295 in Damascus. Groups inside groups and dynamic parts are not editable. A group goes with its last object. Not tested in game yet.
+
+## AC1: sizes, more objects, earlier warnings (2026-12-10)
+
+- Size: an object, a copy or a Library model can be resized evenly (Inspector, "Size"). No stock object has a scaled matrix, so `ac1_scale.py` makes resized copies of its meshes (every level of detail), collision, climbing edges and bounds.
+- Objects with sounds around them (trees) can be moved, copied and removed; those with a moving body moved and removed. Groups inside groups are read. Objects with behaviour (ladders, benches, kiosks, breakable structures) are left alone on purpose.
+- What an AC1 build cannot do is left out with a warning; the rest is built.
+- About a minute after a map is first opened, Studio knows which objects cannot be removed or copied and says why (engine `limits`, cached).
+- Generated climbing is previewed before the build. AC1 models can be placed in the other games, with their own climbing edges.
+
+Confirmed in game on Masyaf.
