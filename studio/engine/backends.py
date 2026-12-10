@@ -98,6 +98,7 @@ class Backend:
 
 
 EFFECTS = "Animus effects"      # (as FAR)
+OFF = "Switched off"            # (as FAR) what the game doesn't draw at first: flags of shops not yet bought, blockers of light
 GRID = bytes.fromhex("d092f52e")    # the material of the white grid the Animus walls bring up (GFX_WhiteRoom_BlockConstruct)
 FAR = " (seen from afar)"     # (main.cpp knows it: records named so start hidden)
 
@@ -168,6 +169,11 @@ class ScimitarSPBackend(Backend):
         # flicker) - and what is as large as the map: the Villa's whole ground. The stand-ins go to a record of their
         # own, which the app starts hidden.
         for e in md.entities:
+            if "VisualOff" in e.components and e.mesh is not None:
+                if e.shapes:            # (only its collision is there: the Apennines' roads, drawn, floated over the real ones)
+                    e.mesh = None
+                else:
+                    e.record = OFF
             if e.mesh in md.mesh_extra and GRID in md.mesh_extra[e.mesh][2]:
                 e.record = EFFECTS
         qcap = ac2data.quadtree_level0_cap(path)
@@ -177,7 +183,7 @@ class ScimitarSPBackend(Backend):
                         "LargeMeshChunk (coarse)" in e.components
                         or e.mesh in md.meshes and (self._stand_in(e.name, md.meshes[e.mesh][0]) or self._bare(md, e.mesh))):
                     e.record += FAR
-        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout + "_far4")
+        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout + "_far5")
         meta = self.open_meta(path, title_fn(path), cache, md.skipped)
         meta["capabilities"]["fake_cell_min"] = 0
         return meta

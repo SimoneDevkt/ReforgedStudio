@@ -34,7 +34,7 @@ from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 4
+AC2_CACHE_VERSION = 5
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -323,6 +323,8 @@ def _parse_components(buf):
     vp = buf.find(B_VISUAL)
     if vp >= 0:
         comps.append("Visual")
+        if vp + 5 <= len(buf) and buf[vp + 4] == 0:
+            comps.append("VisualOff")               # (its Active: not drawn, at least at first)
         if vp + 11 <= len(buf) and buf[vp + 5] == 1:
             oid = struct.unpack_from("<I", buf, vp + 7)[0]
             if oid:
