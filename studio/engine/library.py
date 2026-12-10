@@ -86,7 +86,8 @@ def _native_cache_version(archive, base):
     # directory, never just from the filename. Leave AC2/ACB/AC3 caches intact.
     import ac1_sp, acrlib
     name = os.path.basename(archive)
-    return base + int(bool(ac1_sp.world_name(name) or acrlib.WORLD.fullmatch(name)))
+    # +5: SubMeshAOData and GuidanceSystem templates, Revelations' free placement, and AC1 ones whose pivot is off their cell, became placeable.
+    return base + 5*int(bool(ac1_sp.world_name(name) or acrlib.WORLD.fullmatch(name)))
 
 
 def index_path(archive):
@@ -169,7 +170,7 @@ def _native_map(archive, log=print):
 def _native_templates(archive, md, game):
     """Native library entries are placeable only if the stock entity can be
     cloned and is resident in a measured grid cell. Keep previews for the rest."""
-    from native_placement import ac1_grid, acr_grid, within
+    from native_placement import ac1_grid, acr_grid
     if game == 'AC1':
         import ac1_build, ac1_sp
         from ac1_reflection import scan
@@ -177,12 +178,11 @@ def _native_templates(archive, md, game):
         allowed=ac1_build.eligible(archive,known_types=known)
         cells=ac1_grid(archive)
     else:
-        import acr_sp_edit
-        schema=mapdata.schema()
-        allowed=acr_sp_edit.survey(archive,schema)['allowed']
-        cells=acr_grid(archive,schema)
+        from ac2editor import acr
+        allowed=acr.eligible(archive)
+        cells=acr_grid(archive,mapdata.schema())
     return {e.uid for e in md.entities if e.uid in allowed and not e.group and
-            within(cells.get(e.record),np.asarray(e.matrix).reshape(4,4)[3,:3])}
+            e.record in cells}
 
 
 def build_index(archive, log=print):

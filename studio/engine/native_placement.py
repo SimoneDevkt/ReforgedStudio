@@ -59,7 +59,7 @@ def ac1_grid(archive, decoder=None):
     return match_records(grid_bounds(layouts[0],levels,ids),records)
 
 
-def acr_grid(archive,schema):
+def acr_grid(archive,schema,want_layout=False):
     from forge import Forge
     from datafile import decompress
     from mapwalk import split_prefix,walk
@@ -85,7 +85,8 @@ def acr_grid(archive,schema):
     layout=tuple(struct.unpack('<i',g[k])[0] for k in ('CellSize','BottomLeftX','BottomLeftY','GridDimensionLevel0'))
     levels=struct.unpack('<I',p['0x9A031B4B'])[0]
     ids=[cell.fields['DataBlock'].id for cell in p['Cells']]
-    return match_records(grid_bounds(layout,levels,ids),records)
+    out=match_records(grid_bounds(layout,levels,ids),records)
+    return (layout,out) if want_layout else out
 
 
 def match_records(bounds,records):
@@ -102,8 +103,8 @@ def within(rect,point):
 
 
 def placement_matrix(old,requested,rect,cross=False):
-    """The authored entity and its new pivot must be in the same measured cell.
-    No scale changes, reflection, or teleport to a different streaming cell.
+    """Validated float32 matrix of a rigid transform (the authored scale stays). Same-cell (ACR): old and new pivot
+    in `rect`. cross (AC1): only the new pivot; rect None leaves the cell choice to the caller.
     """
     a=np.asarray(old,dtype=np.float64).reshape(4,4);b=np.array(requested,dtype=np.float64,copy=True)
     require(b.shape==(16,) and np.isfinite(b).all(),'Invalid native placement matrix')
@@ -111,7 +112,7 @@ def placement_matrix(old,requested,rect,cross=False):
     require(np.isfinite(a).all() and np.allclose(a[:,3],(0,0,0,1),atol=1e-6)
             and np.allclose(b[:,3],a[:,3],atol=1e-6),'Expected affine placement matrix')
     if cross:
-        require(within(rect,b[3,:3]),'Placement outside the target streaming cell')
+        require(rect is None or within(rect,b[3,:3]),'Placement outside the target streaming cell')
     else:
         require(within(rect,a[3,:3]) and within(rect,b[3,:3]),
                 'Placement outside the template streaming cell: choose a native model already present in the destination cell')
@@ -121,7 +122,7 @@ def placement_matrix(old,requested,rect,cross=False):
             'Native placement preserves authored scale; only rigid transforms are supported')
     b[:,3]=a[:,3]
     # Recheck after conversion to the exact on-disk float representation.
-    b=b.astype('<f4');require(within(rect,b[3,:3]),'Placement rounds outside streaming cell')
+    b=b.astype('<f4');require((cross and rect is None) or within(rect,b[3,:3]),'Placement rounds outside streaming cell')
     return b
 
 
@@ -143,10 +144,12 @@ def native_keys(places,archive,aliases=()):
     return out
 
 
-def resolve_places(places,archive,md,allowed,bounds,aliases=(),owners=None,crosscell=False):
+def resolve_places(places,archive,md,allowed,bounds,aliases=(),free=False):
     """Turn Library placements into actual native copy requests. A mesh UID
     alone is not an entity UID. Select a verified template in the target cell,
     with matching scale and authored collision mode; explicit #UID is strict.
+    free (AC1): the template may be anywhere on the map, the nearest preferred; the builder puts the copy in its
+    own cell with the resources it needs.
     """
     result=[]
     for spec,mesh,explicit in native_keys(places,archive,aliases):
@@ -155,95 +158,18 @@ def resolve_places(places,archive,md,allowed,bounds,aliases=(),owners=None,cross
         options=[]
         for e in md.entities:
             if e.uid not in allowed or e.group or e.mesh!=mesh or (explicit and e.uid!=explicit):continue
-            try:m=placement_matrix(e.matrix,spec['matrix'],bounds.get(e.record))
+            if free and e.record not in bounds:continue
+            try:m=placement_matrix(e.matrix,spec['matrix'],None if free else bounds.get(e.record),cross=free)
             except (ValueError,np.linalg.LinAlgError):continue
             # Prefer the nearest valid instance with the native collision.
             distance=float(np.linalg.norm(m[3,:3]-np.asarray(e.matrix).reshape(4,4)[3,:3]))
             options.append((not bool(e.shapes),distance,e.uid,m))
-        if not options and crosscell and owners is not None:
-            options=cross_options(spec,mesh,explicit,md,allowed,bounds,owners)
-        require(options,f"{spec.get('name',mesh.hex())}: no eligible native template in the destination cell with compatible scale/collision")
-        opt=min(options,key=lambda x:x[:3]);_,_,uid,m=opt[:4]
-        item=dict(uid=uid.hex(),matrix=m.ravel().tolist(),name=spec.get('name',mesh.hex()))
-        if len(opt)>4:item['target_cell']=opt[4]
-        result.append(item)
+        require(options,f"{spec.get('name',mesh.hex())}: no eligible native template "
+                f"{'on this map' if free else 'in the destination cell'} with compatible scale/collision")
+        _,_,uid,m=min(options,key=lambda x:x[:3])
+        result.append(dict(uid=uid.hex(),matrix=m.ravel().tolist(),name=spec.get('name',mesh.hex())))
     return result
-
-
-def resource_owners(archive, decoder=None):
-    """AC1: {row UID: {record names}} for every data row (read-only)."""
-    import collections, ac1_native as N
-    out = collections.defaultdict(set)
-    for rec, rr in N.read_records(archive, decoder):
-        for r in rr:
-            out[r.uid].add(rec.name)
-    return out
 
 
 def contains(outer, inner):
     return outer[0] <= inner[0] and outer[1] <= inner[1] and inner[2] <= outer[2] and inner[3] <= outer[3]
-
-
-def reachable(uids, owners, bounds, target_cell):
-    """Heuristic, read-only: is every resource UID held by the target cell record,
-    by a coarser measured cell whose rectangle contains the target cell, or by a
-    non-cell record? Returns (ok, missing UIDs). Unverified in game: the real
-    dependency lists (GridCell dependency IDs) are not decoded yet."""
-    rect = bounds.get(target_cell)
-    require(rect is not None, 'Unknown target cell')
-    missing = []
-    for u in uids:
-        recs = owners.get(u)
-        if not recs:
-            missing.append(u); continue    # external (shared archive) or absent
-        ok = False
-        for name in recs:
-            other = bounds.get(name)
-            if name == target_cell or other is None or contains(other, rect):
-                ok = True; break
-        if not ok:
-            missing.append(u)
-    return not missing, missing
-
-
-def target_cell(point,bounds):
-    """Smallest measured cell rectangle (finest level) holding the XY point."""
-    best=None
-    for name,r in bounds.items():
-        if within(r,point) and (best is None or (r[2]-r[0])<(bounds[best][2]-bounds[best][0])):best=name
-    return best
-
-
-def aabb_inside(entity_matrix,vertices,rect):
-    """All eight corners of the mesh's local AABB, transformed, must stay in rect."""
-    v=np.asarray(vertices,dtype=np.float64).reshape(-1,3)
-    require(len(v)>0,'Template has no geometry bounds')
-    lo,hi=v.min(0),v.max(0);m=np.asarray(entity_matrix,dtype=np.float64).reshape(4,4)
-    for k in range(8):
-        c=np.array([hi[i] if k>>i&1 else lo[i] for i in range(3)])
-        w=c@m[:3,:3]+m[3,:3]
-        if not within(rect,w):return False
-    return True
-
-
-def cross_options(spec,mesh,explicit,md,allowed,bounds,owners):
-    """Experimental cross-cell candidates: target = finest cell holding the new
-    pivot; the whole transformed AABB must fit and every resource must pass
-    `reachable`. Returns tuples (no_collision,distance,uid,matrix,target_cell)."""
-    req=np.asarray(spec['matrix'],dtype=np.float64).reshape(4,4)
-    cell=target_cell(req[3,:3],bounds)
-    if cell is None:return []
-    rect=bounds[cell];out=[]
-    for e in md.entities:
-        if e.uid not in allowed or e.group or e.mesh!=mesh or (explicit and e.uid!=explicit):continue
-        if e.record==cell:continue
-        uids=[e.mesh]+[s if isinstance(s,bytes) else s[0] for s in e.shapes if s]
-        if not reachable(uids,owners,bounds,cell)[0]:continue
-        try:
-            m=placement_matrix(e.matrix,spec['matrix'],rect,cross=True)
-            ent=md.meshes.get(e.mesh)
-            if ent is None or not aabb_inside(m,ent[1],rect):continue
-        except (ValueError,np.linalg.LinAlgError):continue
-        d=float(np.linalg.norm(m[3,:3]-np.asarray(e.matrix).reshape(4,4)[3,:3]))
-        out.append((not bool(e.shapes),d,e.uid,m,cell))
-    return out

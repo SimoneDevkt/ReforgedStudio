@@ -51,9 +51,10 @@ def _viewer(req):
         ident = hashlib.sha256(f'{os.path.normcase(archive)}|{st.st_size}|{st.st_mtime_ns}'.encode()).hexdigest()[:16]
         fixed = None
         if native.experimental():
-            c = native.survey(archive, schema)
-            fixed = {e.uid for e in md.entities if e.uid not in c['allowed'] or e.group is not None}
-        cache = scene_cache.write(archive, md, tag='acr_sp_v3_' + ident + ('_edit' if native.experimental() else '_view'), fixed_uids=fixed)
+            from ac2editor import acr
+            allowed = acr.eligible(archive)
+            fixed = {e.uid for e in md.entities if e.uid not in allowed or e.group is not None}
+        cache = scene_cache.write(archive, md, tag='acr_sp_v4_' + ident + ('_edit' if native.experimental() else '_view'), fixed_uids=fixed)
         return dict(cache=cache, skipped=md.skipped)
     if req['action'] == 'climb':
         import climbview

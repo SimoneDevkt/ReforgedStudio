@@ -3382,7 +3382,9 @@ struct App {
         if (!scene || i < 0 || i >= (int)lib.size()) return -1;
         const LibEntry& L = lib[i];
         int made = -1;
-        if (!workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR")) {
+        // AC1, Revelations: the map's own models as copies of their objects, any other is built into it.
+        if (!workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR") &&
+            L.archive == scene->archive && L.copyable) {
             if (map_readonly() || L.archive != scene->archive || !L.copyable) {
                 status = "Native SP: select a placeable stock model from the open map (external assets not supported yet)";
                 add_log(status);
@@ -3408,7 +3410,7 @@ struct App {
             edits.cur.copies.push_back(o);
             made = (int)scene->entities.size() + (int)edits.cur.copies.size() - 1;
             request_assets();
-            status = L.name + ": native stock placement (authored scale and collision; existing cell template required)";
+            status = L.name + ": native stock placement (authored scale and collision)";
         }
         if (made < 0 && L.archive == scene->archive && L.copyable) {
             auto it = edits.by_uid.find(uid_from_hex(L.rep));
@@ -5722,10 +5724,7 @@ void App::ui_library() {
                                  : L.collision == "own" ? "Collision: its map's own. Climbing: as in its map (Inspector, once placed)."
                                                         : "Collision: its visible triangles. Climbing: as in its map (Inspector, once placed).");
         ImGui::PopTextWrapPos();
-        bool native_target = scene && !workspace && (scene_caps.game == "AC1" || scene_caps.game == "ACR");
-        if (native_target) ImGui::TextWrapped(same ? "Native stock model: needs a compatible template in the destination cell."
-                                                   : "Native SP placement: this model is not a supported template in the open map.");
-        ImGui::BeginDisabled(!scene || (native_target && (map_readonly() || !same)));
+        ImGui::BeginDisabled(!scene);
         if (ImGui::Button("Place where the camera looks")) place_entry(sel, placement_point());
         ImGui::EndDisabled();
         ImGui::SameLine();

@@ -4,18 +4,54 @@ reflection metadata and the original Paradise static props. Unknown layouts
 are rejected; no opaque group, script, shared resource or collision is deleted.
 """
 import struct
+import numpy as np
 import ac1_native as N
 from sp_edit_ids import fresh_pool, hits
 
 
 # Measured embedded object headers in AC1 static props. The no-ID classes are
 # permitted only with zero UID. No guessed component ids are rewritten.
-NESTED = ('Visual','LODSelectorInstance','MeshInstanceData','SubMeshInstanceData',
-          'CompiledMeshInstance','InertComponent','RigidBody','CollisionFilterInfo',
+NESTED = ('Visual','LODSelectorInstance','MeshInstanceData','SubMeshInstanceData','SubMeshAOData',
+          'CompiledMeshInstance','GuidanceSystem','GuidanceObject','EdgeFilter','Partitioner','PartNode','InertComponent','RigidBody','CollisionFilterInfo',
           'BoundingVolume','EntityDescriptor','GameStateData')
-ZERO_IDS = {'CompiledMeshInstance','CollisionFilterInfo','EntityDescriptor'}
+ZERO_IDS = {'GuidanceObject','PartNode','CompiledMeshInstance','CollisionFilterInfo','EntityDescriptor'}
 REF_CLASS = b'\x8a\x1a\xc8\xcf'
 ENTITY_REF_CLASS = b'\xde\x09\x93\x29'
+
+
+def typed_headers(b, known_types):
+    """[(offset, class name)] of every known class hash in b, at any alignment, from byte 5."""
+    a=np.frombuffer(b,np.uint8)[5:].astype(np.uint32)
+    if len(a)<4:return []
+    v=a[:-3]|a[1:-2]<<8|a[2:-1]<<16|a[3:]<<24
+    keys=np.sort(np.fromiter(known_types,np.uint32,len(known_types)))
+    at=np.minimum(np.searchsorted(keys,v),len(keys)-1)
+    return [(int(p)+5,known_types[int(v[p])]) for p in np.flatnonzero(keys[at]==v)]
+
+
+def occurrences(b, pattern):
+    out=[]; p=b.find(pattern)
+    while p>=0:
+        out.append(p); p=b.find(pattern,p+1)
+    return out
+
+
+def drop_ao_payload(b, found):
+    """SubMeshAOData: UID, class, u32 n, n ambient-occlusion bytes, then one byte and a UID of the next
+    object (4,954/4,954 in Masyaf). It is owned by the SubMeshInstanceData right before it. The bytes are
+    opaque: a class hash that appears inside them is not an object."""
+    out=[]; skip=0
+    for p,k in found:
+        if p<skip:continue
+        if k=='SubMeshAOData':
+            N.need(out and out[-1][1]=='SubMeshInstanceData' and b[p-5]==0 and p+8<=len(b),'Unknown SubMeshAOData owner')
+            skip=p+8+N.u32(b,p+4)
+            N.need(skip+9<=len(b),'Truncated SubMeshAOData')
+        out.append((p,k))
+    for (p,k),(q,kk) in zip(out,out[1:]):
+        if k=='SubMeshAOData':
+            N.need(q==p+8+N.u32(b,p+4)+5 and kk in ('CompiledMeshInstance','SubMeshInstanceData'),'Unknown SubMeshAOData layout')
+    return out
 
 
 def identity_slots(row, known_types):
@@ -28,8 +64,8 @@ def identity_slots(row, known_types):
     b = row.body
     N.need(row.uid and row.serial == int.from_bytes(row.uid,'little'), 'Unknown Entity serial/identity layout')
     N.need(b[73:74] == b'\x03', 'Non-null AC1 hierarchy')
-    types = {N.U32.pack(k): v for k,v in known_types.items()}
-    found = [(p,types[b[p:p+4]]) for p in range(5,len(b)-3) if b[p:p+4] in types]
+    found = typed_headers(b,known_types)
+    found = drop_ao_payload(b,found)
     N.need(found and found[0]==(5,'Entity') and all(k in NESTED for _,k in found[1:]), 'Unrecognized inline object type')
     seq = [k for _,k in found]
     N.need(seq.count('Entity')==1 and seq.count('Visual')==1 and seq.count('BoundingVolume')==1 and
@@ -38,6 +74,14 @@ def identity_slots(row, known_types):
            'Unrecognized static Entity object sequence')
     N.need(seq[-3:]==['BoundingVolume','EntityDescriptor','GameStateData'], 'Unrecognized static tail')
     N.need(seq.count('InertComponent')==seq.count('RigidBody') and seq.count('InertComponent')<=1,'Unrecognized physics layout')
+    guides=[p for p,k in found if k=='GuidanceSystem']
+    N.need(len(guides)<=1 and all(seq.count(k)==len(guides) for k in ('EdgeFilter','Partitioner')),'Unrecognized climbing layout')
+    objects=[p for p,k in found if k=='GuidanceObject']
+    if guides:
+        p=guides[0]
+        N.need(objects==[p+13+53*i for i in range(N.u32(b,p+5))],'Unrecognized climbing edges')
+    else:
+        N.need(not objects and 'PartNode' not in seq,'Climbing edges without a GuidanceSystem')
     slots={}; components=[]
     for p,k in found:
         uid=b[p-4:p]
@@ -46,7 +90,7 @@ def identity_slots(row, known_types):
             continue
         N.need(uid!=bytes(4) and uid not in slots, f'Ambiguous inline {k} UID')
         slots[uid]=[p-4]
-        if k in ('Visual','InertComponent'):components.append(uid)
+        if k in ('Visual','GuidanceSystem','InertComponent'):components.append(uid)
     g=found[-1][0]
     n=N.u32(b,g+4)
     N.need(n==1+len(components) and N.u32(b,g+8)==4+10*n and N.u32(b,g+12)==1, 'Unknown GameStateData reference list')
@@ -55,8 +99,13 @@ def identity_slots(row, known_types):
         N.need(b[p:p+2]==(b'\x01\x41' if i==0 else b'\x01\x01') and b[p+2:p+6]==uid and
                b[p+6:p+10]==(ENTITY_REF_CLASS if i==0 else REF_CLASS), 'Unknown GameStateData link')
         slots[uid].append(p+2)
+    # The rigid body names the GuidanceSystem of its entity.
+    bodies=[p for p,k in found if k=='RigidBody']
+    if guides and bodies:
+        uid=b[guides[0]-4:guides[0]]
+        if b[bodies[0]+109:bodies[0]+113]==uid:slots[uid].append(bodies[0]+109)
     for uid, offsets in slots.items():
-        actual=[p for p in range(len(b)-3) if b[p:p+4]==uid]
+        actual=occurrences(b,uid)
         N.need(sorted(offsets)==actual, 'Ambiguous embedded identity/reference bytes')
     return slots
 
@@ -80,7 +129,8 @@ def encode_row(row, body, uid=None, name=None):
 def grid_row(row, removes, copies):
     ids=N.cell_objects(row)
     N.need(all(ids.count(u)==1 for u in removes), 'Invalid removal membership')
-    ids=[u for u in ids if u not in removes]+list(copies)
+    # Every stock list is in ascending UID order (Paradise, Masyaf, Acre).
+    ids=sorted([u for u in ids if u not in removes]+list(copies),key=lambda u:N.u32(u,0))
     N.need(len(ids)==len(set(ids)), 'Ambiguous cell membership')
     return encode_row(row,row.body[:9]+N.U32.pack(len(ids))+b''.join(ids))
 

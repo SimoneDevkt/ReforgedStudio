@@ -400,10 +400,10 @@ class ACRSPBackend(Backend):
                                  uids=uids, current=current, removed=removed)
 
     def build_and_verify(self, req, log=print):
-        import acr_sp
+        import acr_build
         if not self.can("build"):
             raise RuntimeError("Experimental ACR SP builds are disabled")
-        return acr_sp.run_viewer("build", req["archive"], log=log, request=req)
+        return acr_build.build_request(req, log=log)
 
     def install(self, dest, log=print):
         import acr_sp_edit

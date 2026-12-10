@@ -198,7 +198,7 @@ def viewer(req):
             if e.uid in allowed and e.mesh in md.meshes and not e.group:
                 e.components = ['AC1 experimental static']
                 editable_count += 1
-        tag += '_edit_v7'
+        tag += '_edit_v8'
     path = scene_cache.write(archive, md, tag=tag)
     return dict(cache=path, skipped=md.skipped, visible=visible, reader='native-v4', editable=editable_count)
 

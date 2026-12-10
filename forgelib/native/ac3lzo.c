@@ -180,6 +180,13 @@ static int lzo1x_block(const uint8_t *src, int64_t n, uint8_t *out, int64_t raw,
 #undef LONGLEN
 }
 
+/* One bare LZO1X block (AC1's framing is not the payload one): 0 = exactly `raw` bytes decoded, *consumed input bytes. */
+EXPORT int ac3lzo_lzo1x_block(const uint8_t *src, int64_t n, uint8_t *out, int64_t raw, int64_t *consumed)
+{
+    if (n <= 0 || raw <= 0) return -1;
+    return lzo1x_block(src, n, out, raw, consumed);
+}
+
 /* The payload's decoded size from its block tables (the sum of every block's raw size), or -1 when its chunk layout
    is anything but the plain one (the Python then decodes it). */
 EXPORT int64_t ac3lzo_payload_size(const uint8_t *p, int64_t n)

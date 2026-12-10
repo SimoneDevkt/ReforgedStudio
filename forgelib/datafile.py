@@ -447,6 +447,19 @@ def _native():
             except (OSError, AttributeError):
                 pass
     return _NATIVE or None
+
+def lzo1x_block(src, raw):
+    """lzo1x.decompress(src, raw) -> (bytes, consumed), through the native codec when it has the export.
+    Anything the C refuses goes to Python, which gives the reference result or error."""
+    lib = _native()
+    fn = getattr(lib, 'ac3lzo_lzo1x_block', None) if lib is not None else None
+    if fn is not None and raw > 0:
+        src = bytes(src)
+        buf = bytearray(raw)
+        used = ctypes.c_int64(0)
+        if fn(src, ctypes.c_int64(len(src)), (ctypes.c_char * raw).from_buffer(buf), ctypes.c_int64(raw), ctypes.byref(used)) == 0:
+            return (bytes(buf), used.value)
+    return lzo1x.decompress(src, raw)
 DECOMP_CACHE = __import__('os').path.join(__import__('os').path.dirname(__import__('os').path.abspath(__file__)), 'out', 'cache', 'decomp')
 COMP_CACHE = __import__('os').path.join(__import__('os').path.dirname(DECOMP_CACHE), 'comp')
 CACHE_MIN_PAYLOAD = 16 * 1024

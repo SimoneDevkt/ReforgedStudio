@@ -28,7 +28,7 @@ def need(ok, message):
 def decode_chunked(raw, decoder=None):
     """AC1 has no external-link count before its LZO1X chunks."""
     if decoder is None:
-        from lzo1x import decompress as decoder
+        from datafile import lzo1x_block as decoder
     p = 0
     chunks = []
     while p < len(raw):

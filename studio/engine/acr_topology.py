@@ -39,6 +39,14 @@ def clone_body(C, root, matrix, fresh):
     for v in visit(r.obj):
         if isinstance(v,(Obj,Ref,Handle)) and v.id in mapping:v.id=mapping[v.id]
         if isinstance(v,Ptr) and v.link in mapping:v.link=mapping[v.link]
+    # ResetData (the saved state's links to the Entity and its components) is stored as single bytes.
+    reset=r.obj.fields.get('ResetData')
+    if isinstance(reset,Ptr) and reset.obj is not None:
+        for k,x in reset.obj.fields.items():
+            if isinstance(x,list) and x and all(isinstance(i,bytes) and len(i)==1 for i in x):
+                data=b''.join(x)
+                for uid,new in mapping.items():data=data.replace(uid,new)
+                reset.obj.fields[k]=[data[i:i+1] for i in range(len(data))]
     result=C.encode(r)
     # All occurrences must be accounted for by typed identity/reference changes.
     expected=bytearray(base)

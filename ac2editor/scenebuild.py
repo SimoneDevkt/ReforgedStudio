@@ -84,6 +84,9 @@ def _clear_is_merged(buf, body_off, layout="ac2"):
     if layout == "acb_sp":
         if (bv - ic) in (187, 191) and bv >= body_off + 41:
             buf[bv - 41] = 0
+    elif layout == "acr_sp":
+        if (bv - ic) in (189, 193):
+            buf[bv - 42] = 0
     else:
         if bv - ic == 176 and buf[ic + 131] == 0x05:
             buf[ic + 136] = 0
@@ -98,23 +101,51 @@ def _is_merged_flag_ok(blob, b0, layout="ac2", want_solid=None):
             return False
         if layout == "acb_sp":
             return (bv - ic) in (187, 191) and blob[bv - 41] == 0
+        if layout == "acr_sp":
+            return (bv - ic) in (189, 193) and blob[bv - 42] == 0
         return bv - ic == 176 and blob[ic + 136] == 0
     if ic >= 0 and bv > ic:
         if layout == "acb_sp":
             if (bv - ic) in (187, 191):
                 return blob[bv - 41] == 0
+        elif layout == "acr_sp":
+            if (bv - ic) in (189, 193):
+                return blob[bv - 42] == 0
         else:
             if bv - ic == 176 and blob[ic + 131] == 0x05:
                 return blob[ic + 136] == 0
     return True
 
 
+def _turn_box(buf, start, end, old, new):
+    """Turn an Entity's BoundingVolume (inside buf[start:end]) from matrix `old` to `new`: the game adds the pivot to
+    the box but doesn't turn it, so the file holds the turned model's (the games' own objects do). Left alone, the
+    object is hidden by a box that is somewhere else."""
+    turn = np.linalg.inv(np.asarray(old, np.float64).reshape(4, 4)[:3, :3]) @ np.asarray(new, np.float64).reshape(4, 4)[:3, :3]
+    if not np.isfinite(turn).all() or np.allclose(turn, np.eye(3), atol=1e-5):
+        return
+    p = end
+    while True:                                     # its own: the last one right before an EntityDescriptor
+        p = buf.rfind(ac2data.B_BOUNDING_VOL, start, p)
+        if p < 0:
+            return
+        if buf[p + 36:p + 40] == ac2data.B_ENTITY_DESC:
+            break
+    v = np.array(struct.unpack_from("<6f", buf, p + 4), np.float64).reshape(2, 3)
+    box = np.array([[v[i >> k & 1, k] for k in range(3)] for i in range(8)]) @ turn
+    struct.pack_into("<6f", buf, p + 4, *box.min(0), *box.max(0))
+
+
 def _set_entity_matrix_and_flags(blob, body_off, matrix, clear_merged=True, layout="ac2"):
     """Update an Entity's GlobalMatrix, FakeCellIndex = 0xFFFF, and optionally InertComponent::IsMerged = 0."""
+    if layout == "acr_sp":
+        from . import acr
+        return acr.edit_blob(blob, body_off, matrix)
     out = bytearray(blob)
     mat_off = body_off + (1 if layout == "acb_sp" else 0)
     M4 = np.asarray(matrix, dtype=np.float64).reshape(4, 4)
     m = list(struct.unpack_from("<16f", out, mat_off))
+    _turn_box(out, body_off, len(out), m, M4)
     m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
     m[12], m[13], m[14] = float(M4[3, 0]), float(M4[3, 1]), float(M4[3, 2])
     m[3], m[7], m[11], m[15] = 0.0, 0.0, 0.0, 1.0
@@ -142,7 +173,7 @@ def _bounding_box(points):
 
 def _entity_world_aabb(ent_blob, ent_body, shape_blob=None, shape_body=None, layout="ac2"):
     """Compute world-space (lo, hi) AABB of an entity from its MeshShape (preferred) or BoundingVolume."""
-    mat_off = ent_body + (1 if layout == "acb_sp" else 0)
+    mat_off = ent_body + (1 if layout in ("acb_sp", "acr_sp") else 0)
     m = np.asarray(struct.unpack_from("<16f", ent_blob, mat_off), dtype=np.float64).reshape(4, 4)
     lo = hi = None
     if shape_blob is not None and shape_body is not None and len(shape_blob) >= shape_body + 32:
@@ -153,8 +184,8 @@ def _entity_world_aabb(ent_blob, ent_body, shape_blob=None, shape_body=None, lay
         bv = ent_blob.find(ac2data.B_BOUNDING_VOL, ent_body)
         if bv >= 0 and bv + 28 <= len(ent_blob):
             vals = struct.unpack_from("<6f", ent_blob, bv + 4)
-            lo = np.asarray(vals[:3], dtype=np.float64)
-            hi = np.asarray(vals[3:], dtype=np.float64)
+            # (the box is already turned: only moved)
+            return m[3, :3] + np.asarray(vals[:3], dtype=np.float64), m[3, :3] + np.asarray(vals[3:], dtype=np.float64)
     if lo is None:
         p = m[3, :3]
         return p - 0.5, p + 0.5
@@ -730,7 +761,7 @@ def _load_asset_parts(folder, solid, climb_mode):
             return []
 
     col = part.get("collision")
-    own = bool(col) and solid
+    own = isinstance(col, (list, tuple)) and len(col) > 0 and solid      # ("none": a native model without any)
     if own:
         CV0, CT0 = A[col[0]].astype(np.float64), A[col[1]].astype(np.int64)
 
@@ -843,15 +874,16 @@ def _collect_entity_deps(ent_blob, ent_body, src_by_id, src_data, src_links_map)
 
 # -------------------------------------------------------------------------------------- main build API --
 
-def build(req, log=print, out_root=None):
+def build(req, log=print, out_root=None, stock=None):
     """Build a modified AC2 .forge archive from a Reforged Studio edit request (`moves`, `removes`, `copies`, `places`)."""
     import library
 
+    # stock(places, report) -> (places left to make, [copies]): the models of the map itself, as copies of their objects
     t0 = time.time()
     src = os.path.abspath(req["archive"])
     layout = ac2data.detect_layout(src) or "ac2"
-    game_key = "ACB" if layout == "acb_sp" else "AC2"
-    mat_shift = 1 if layout == "acb_sp" else 0
+    game_key = {"acb_sp": "ACB", "acr_sp": "ACR"}.get(layout, "AC2")
+    mat_shift = 1 if layout in ("acb_sp", "acr_sp") else 0
     moves = list(req.get("moves") or [])
     removes = list(req.get("removes") or [])
     copies = list(req.get("copies") or [])
@@ -869,6 +901,10 @@ def build(req, log=print, out_root=None):
             warnings.append(f"skipped AC3-only item {key[:32]}")
             continue
         usable_places.append(pl)
+
+    if stock is not None and usable_places:
+        usable_places, more = stock(usable_places)
+        copies = copies + more
 
     if not moves and not removes and not copies and not usable_places:
         raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
@@ -896,7 +932,16 @@ def build(req, log=print, out_root=None):
             pass
 
     taken = templates.shared_ids(game_key, log=log)
-    info = templates.discover_world(img, plain, taken, log=log, layout=layout)
+    world = None
+    if layout == "acr_sp":
+        from . import acr
+        world = acr.World(src, img, plain)
+    if world is not None and not usable_places:    # (no new object: no template needed)
+        info = dict.fromkeys(("solid_t", "vis_t", "opaque_t", "alpha_t", "blend_t", "tex_fmt", "cell_template_rec"))
+        info.update(grid=world.grid(), extra_rows={}, ext_links={},
+                    rec_of={templates.record_name(sf): i for i, sf in enumerate(img.files)})
+    else:
+        info = templates.discover_world(img, plain, taken, log=log, layout=layout, grid=world.grid() if world else None)
     grid = info["grid"]
     solid_t = info["solid_t"]
     vis_t = info["vis_t"]
@@ -932,6 +977,8 @@ def build(req, log=print, out_root=None):
                 return c_
 
     def cell_of_xy(x, y):
+        if world is not None:
+            return world.cell_at((x, y))
         ox, oy, cs, cols = grid
         cx = max(0, min(cols - 1, int(np.floor((x - ox) / cs))))
         cy = max(0, min(cols - 1, int(np.floor((y - oy) / cs))))
@@ -953,7 +1000,7 @@ def build(req, log=print, out_root=None):
             if not mc:
                 continue
             cno = int(mc.group(1))
-            if cno >= max_l0:
+            if cno >= max_l0 and world is None:
                 continue
             for oid, _nm, kind, at, sz, body in templates.raw_objects(d, f0):
                 if kind in (ac2data.T_ENTITY, ac2data.T_ENTITY_GROUP) and oid in wanted_v:
@@ -997,6 +1044,29 @@ def build(req, log=print, out_root=None):
             warnings.append(f"move: entity {mv['uid']} not found in level-0 cells")
             continue
         _ri, cno, is_inline, parent_oid = loc
+        if world is not None:
+            o = next(x for x in templates.raw_objects(plain[_ri][1], plain[_ri][2]) if x[0] == parent_oid)
+            blob = bytes(plain[_ri][1][o[3]:o[3] + o[4]])
+            try:
+                if is_inline or o[2] != ac2data.T_ENTITY:
+                    raise ValueError("part of a group")
+                why = acr.plain_reason(acr.decode(blob[o[5] - o[3] - 10:]))
+                if why:
+                    raise ValueError(why)
+                new = acr.edit_blob(blob, o[5] - o[3], mv["matrix"])
+                dst = world.cell_at(acr.center(bytes(new[o[5] - o[3] - 10:])), cno)
+            except ValueError as exc:
+                raise ValueError(f"{o[1]}: can't be moved ({exc})") from exc
+            if dst != cno:                          # (it goes to the cell it is now in, with what it needs there)
+                edit_of(cno)["removes"].add(uid)
+                deps_, links_ = world.closure(blob, _ri, dst)
+                ce = edit_of(dst)
+                ce["roots"].append([uid, new])
+                ce["deps"].extend(deps_)
+                for lx, lk in links_.items():
+                    ce["links"].setdefault(lx, lk)
+                moved_out.append(dict(uid=uid, matrix=list(mv["matrix"]), cell=dst, inline=False))
+                continue
         ce = edit_of(cno)
         if is_inline:
             ce["inline_moves"].setdefault(parent_oid, {})[uid] = mv["matrix"]
@@ -1042,6 +1112,28 @@ def build(req, log=print, out_root=None):
 
         src_blob = bytes(s_data[src_o[3]:src_o[3] + src_o[4]])
         src_b0 = src_o[5] - src_o[3]
+        if world is not None:
+            cp_name = _sanitize_name(f"{src_o[1]}_copy{ci_idx:02d}", f"ACR_Copy_{ci_idx:02d}")
+            while cp_name in used_names:
+                cp_name += "x"
+            used_names.add(cp_name)
+            try:
+                new_id, te = acr.clone(src_blob, src_b0, cp["matrix"], cp_name, fresh)
+                dst_cell = world.cell_at(acr.center(bytes(te[12 + len(cp_name):])), src_cno)
+            except ValueError as exc:
+                raise ValueError(f"{src_o[1]}: can't be copied ({exc})") from exc
+            ce = edit_of(dst_cell)
+            ce["roots"].append([new_id, te])
+            if dst_cell != src_cno:
+                deps_, links_ = world.closure(src_blob, src_ri, dst_cell)
+                ce["deps"].extend(deps_)
+                for lx, lk in links_.items():
+                    ce["links"].setdefault(lx, lk)
+            created_uids.append(struct.pack("<I", new_id).hex())
+            copied_out.append(dict(name=cp_name, uid=new_id, matrix=list(cp["matrix"]), cell=dst_cell))
+            if ac2data.B_INERT not in src_blob:
+                warnings.append(f"{src_o[1]}: no collision of its own")
+            continue
         old_ids = templates._owned_component_ids(src_blob, src_b0, uid, set(s_by_id), taken)
         new_ids = [fresh() for _ in old_ids]
         te = src_blob
@@ -1277,6 +1369,7 @@ def build(req, log=print, out_root=None):
 
             bv = te.find(ac2data.B_BOUNDING_VOL, body)
             allp = np.vstack([a["V"], a["CV"]]) if own_physics else a["V"]
+            allp = allp @ M4[:3, :3]                # (the game doesn't turn the box: it is the turned model's)
             struct.pack_into("<6f", te, bv + 4, *_bounding_box(allp))
             struct.pack_into("<H", te, bv - 10, 0xFFFF)
 
@@ -1490,6 +1583,12 @@ def build(req, log=print, out_root=None):
                         if c_oid in imoves:
                             M4 = np.asarray(imoves[c_oid], dtype=np.float64).reshape(4, 4)
                             m = list(struct.unpack_from("<16f", eb, k + 4 + mat_shift))
+                            nxt = eb.find(ac2data.B_ENTITY, k + 68 + mat_shift)
+                            while nxt >= 0 and eb[nxt - 6:nxt - 4] != ac2data.UID_MARK:
+                                nxt = eb.find(ac2data.B_ENTITY, nxt + 4)
+                            # (after the last child comes the group's own box: not told apart, left alone)
+                            if nxt >= 0:
+                                _turn_box(eb, k, nxt, m, M4)
                             m[0:3], m[4:7], m[8:11] = list(M4[0, :3]), list(M4[1, :3]), list(M4[2, :3])
                             m[12], m[13], m[14] = float(M4[3, 0]), float(M4[3, 1]), float(M4[3, 2])
                             struct.pack_into("<16f", eb, k + 4 + mat_shift, *m)
@@ -1569,6 +1668,12 @@ def build(req, log=print, out_root=None):
         new_links = struct.pack("<I", len(L_sorted)) + b"".join(struct.pack("<II", x, y) for x, y in L_sorted)
 
         n_obj = struct.unpack_from("<H", c_data, 0)[0]
+        # Revelations: an object's load filter (it exists in some missions only) stays.
+        filt = {}
+        if world is not None:
+            for k in range(n_obj):
+                fo, _fs, ff = struct.unpack_from("<IIH", c_data, 2 + 10 * k)
+                filt[fo] = ff
         if len(rows) >= 65536:
             raise ValueError(f"{rname}: object count {len(rows)} exceeds 16-bit table limit")
         ft_off = 2 + 10 * n_obj
@@ -1576,7 +1681,7 @@ def build(req, log=print, out_root=None):
         ft_slice = c_data[ft_off:ft_off + 4 + ft_len] if ft_off + 4 + ft_len <= c_first else struct.pack("<I", 0)
         table = (
             struct.pack("<H", len(rows))
-            + b"".join(struct.pack("<IIH", r[0], len(r[1]), 0xFFFF) for r in rows)
+            + b"".join(struct.pack("<IIH", r[0], len(r[1]), filt.get(r[0], 0xFFFF)) for r in rows)
             + ft_slice
         )
         blob = b"".join(bytes(r[1]) for r in rows)
@@ -1648,10 +1753,10 @@ def build(req, log=print, out_root=None):
 
 
 def verify(dest, placed, log=print, new_mats=None, new_shapes=None,
-           moves=None, removes=None, copies=None, carriers=None):
+           moves=None, removes=None, copies=None, carriers=None, layout=None):
     """Read-back verification of a built AC2 / ACB SP .forge archive -> (ok, [check_lines])."""
-    layout = ac2data.detect_layout(dest) or "ac2"
-    game_key = "ACB" if layout == "acb_sp" else "AC2"
+    layout = layout or ac2data.detect_layout(dest) or "ac2"
+    game_key = {"acb_sp": "ACB", "acr_sp": "ACR"}.get(layout, "AC2")
     log(f"{layout} verify: reading back {os.path.basename(dest)}...")
     md = ac2data.load(dest, use_cache=False, log=lambda *_a: None, layout=layout)
     by_name = {e.name: e for e in md.entities}

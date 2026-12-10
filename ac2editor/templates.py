@@ -56,7 +56,7 @@ _VIS_DOOR = re.compile(r"(?i)door|frame")
 _VIS_GROUND = re.compile(r"(?i)ground.*lod0.*chunk")
 _VIS_AVOID = re.compile(r"(?i)fake|lod|far|proxy|rope|chain|suspend|cloth|curtain|flag|banner|anim|cable|wire|chest|"
                         r"treasure|loot|lever|crank|trap|decal|dirt|mud|trail|puddle|water|blood|shadow|light|glow|ray|"
-                        r"sun|fog|fx|particle|helper|glyph|symbol|whiteroom|critical|shit|stain")
+                        r"reflect|sun|fog|fx|particle|helper|glyph|symbol|whiteroom|critical|shit|stain")
 
 
 def _vis_rank(name):
@@ -311,6 +311,9 @@ def _entity_has_clean_physics(te, body0, bv, cell_objs, layout="ac2"):
     if layout == "acb_sp":
         if (bv - ic) not in (187, 191) or te[ic + 145] not in (0x03, 0x05):
             return None
+    elif layout == "acr_sp":
+        if (bv - ic) not in (189, 193):
+            return None
     else:
         if bv - ic != 176 or te[ic + 131] != 0x05:
             return None
@@ -378,7 +381,7 @@ def _infer_grid(cell_bounds, entity_samples=()):
     return (-128.0, -96.0, 32.0, 8)
 
 
-def discover_world(img, plain, taken, log=print, layout="ac2"):
+def discover_world(img, plain, taken, log=print, layout="ac2", grid=None):
     """Auto-discover grid parameters and binary templates from an AC2 / ACB SP ArchiveImage + decompressed `plain` map.
 
     `plain`: {rec_index: (links, data, first, tail)}.
@@ -397,7 +400,7 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
     key2rec = {record_key(sf): i for i, sf in enumerate(img.files)}
     rec_of = {record_name(sf): i for i, sf in enumerate(img.files)}
 
-    mat_shift = 1 if layout == "acb_sp" else 0
+    mat_shift = 1 if layout in ("acb_sp", "acr_sp") else 0
     cell_bounds = []
     entity_samples = []
     l0_cell_cands = []  # (cno, ri, is_empty)
@@ -466,7 +469,7 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
                 if pf in (2, 3) and dlen >= max(1, w_ // 4) * max(1, h_ // 4) * 8:
                     tex_fmt["spec"] = ri
 
-    grid = _infer_grid(cell_bounds, entity_samples)
+    grid = grid or _infer_grid(cell_bounds, entity_samples)
     max_l0 = grid[3] * grid[3]
     for cno, ri, is_empty in l0_cell_cands:
         if cno < max_l0:
@@ -541,6 +544,12 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
                                 if cand is not None:
                                     if alpha_t is None or "alpha" in cand["name"].lower():
                                         # Enforce clean cutout defaults (AlphaTestValue=96, AlphaTestEnabled=1, TwoSided=1)
+                                        if layout == "acr_sp":
+                                            from . import acr
+                                            cand["bytes"] = acr.set_cutout(cand["bytes"], cand["fields"])
+                                            alpha_t = dict(cand, cell_links=links)
+                                            q = hit + 57
+                                            continue
                                         am = bytearray(cand["bytes"])
                                         af = cand["fields"]
                                         if af + 44 <= len(am):
@@ -642,6 +651,8 @@ def discover_world(img, plain, taken, log=print, layout="ac2"):
         t_links = dict(struct.unpack_from("<II", cl, 4 + 8 * j) for j in range(n_cl))
         skip_maps = {v[0] for v in bundle["maps"].values()}
         mb, mf = bundle["bytes"], bundle["fields"]
+        if layout == "acr_sp":                  # (its TextureSet can name more pictures than the three replaced)
+            mb, mf = mb[mf:] + bundle["set_bytes"][bundle["set_fields"]:], 0
         for k in range(mf, len(mb) - 3):
             x = struct.unpack_from("<I", mb, k)[0]
             if x in t_links and x not in skip_maps:

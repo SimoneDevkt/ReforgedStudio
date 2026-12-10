@@ -140,8 +140,8 @@ def set_payload(image, index, data):
             start = image.gap_starts[pos] if pos < len(image.gap_starts) else None
             lead = None if start is None else _align(start, PAYLOAD_ALIGN) - start
             if lead is None or (len(gap) - lead) % PAYLOAD_ALIGN:
-                raise WriteError(f"the gap after file {index} holds data that is not the file's slack followed by whole 0x800-aligned blocks; not preserved")
-            if any(gap[lead:]):
+                image.orphans[pos] = gap      # (not the usual slack: unlisted old data, as in Revelations' worlds; kept whole)
+            elif any(gap[lead:]):
                 image.orphans[pos] = gap[lead:]
         image.gaps[pos] = b''
     image.dirty.add(index)

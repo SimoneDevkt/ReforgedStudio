@@ -22,12 +22,22 @@ def hits(data, patterns):
 
 
 def fresh_pool(n, blobs):
-    """One streaming pass across raw/decompressed data; reserve extra candidates."""
+    """n unused UIDs, after one pass over the raw / decompressed data. They come in blocks of 255 that share their
+    three high bytes: one search of the data per block, however many are needed."""
     if not n:
         return []
-    pool = set(candidates(max(16, 2*n)))
+    blocks = {}
+    while len(blocks) < n // 64 + 2:
+        top = struct.pack('<I', 0x60000000 + secrets.randbelow(0x1fffffff))[1:]
+        blocks[top] = set(range(1, 256))
     for blob in blobs:
-        pool.difference_update(hits(blob, pool))
-        if len(pool) < n:
-            raise ValueError('Fresh UID census exhausted; retry the build')
-    return sorted(pool)[:n]
+        for top, low in blocks.items():
+            p = blob.find(top)
+            while p >= 0:
+                if p:
+                    low.discard(blob[p-1])
+                p = blob.find(top, p+1)
+    pool = [bytes([x]) + top for top, low in blocks.items() for x in sorted(low)]
+    if len(pool) < n:
+        raise ValueError('Fresh UID census exhausted; retry the build')
+    return sorted(pool[:n])
