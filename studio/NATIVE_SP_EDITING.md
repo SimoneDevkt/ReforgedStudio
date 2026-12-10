@@ -58,7 +58,7 @@ Confirmed in game on Masyaf.
 - Objects inside groups can be moved (the group's box grows with them), copied and removed (a group goes with its last object). Objects with sounds, effects or a moving body too, as long as none of their parts holds the object's place a second time. Editable: Masyaf 4,347 (4,106 before), Constantinople 60,441 (53,633).
 - What a mission or another object names isn't removed; Studio says so beforehand (engine `limits`).
 - What can't be done is left out with a warning; the rest is built.
-- Size: objects and copies get resized meshes, collision, climbing edges and bounds (`acr.Sizer`); library models are made that size, on AC2 and Brotherhood maps too. Not for objects inside a group, or whose model is in DataPC.forge.
-- Generated climbing is previewed. Final Temple still has no object to build outside models from.
+- Size: objects and copies get resized meshes, collision, climbing edges and bounds (`acr.Sizer`); library models are made that size, on AC2 and Brotherhood maps too. Objects inside groups too; the lights and effects of an object keep their size, and one that is only those isn't resized.
+- Generated climbing is previewed. The maps with no object to build outside models from (Final Temple, Animus Island, Templar Chase, Maiden's Tower) borrow it from another installed one (`acr.lent_templates`).
 
 Confirmed in game on Masyaf; verified offline on Hagia Sophia and Constantinople.

@@ -13,6 +13,9 @@ for p in (ROOT, ROOT/'forgelib', ROOT/'forgelib'/'maps', ROOT/'studio'/'engine')
 WORLDS = [w for w in os.environ.get('ACR_TEST_WORLDS', '').split(';') if w]
 
 
+OTHER = os.environ.get('ACR_ASSET_KEY')      # (a library model of another map or game)
+
+
 @unittest.skipUnless(WORLDS, 'ACR_TEST_WORLDS required')
 class BuildTests(unittest.TestCase):
     def each(self, make):
@@ -153,6 +156,57 @@ class BuildTests(unittest.TestCase):
                 print(os.path.basename(src), done, 'resized,', len(res['created']), 'copies;', left[:4])
                 self.assertGreater(done, half*.6)
             return dict(moves=[req(e, sizes[e.uid]) for e in pick[:half]], copies=[req(e, sizes[e.uid]) for e in pick[half:]]), check
+        self.each(make)
+
+    def test_sizes_in_groups(self):
+        """Objects of groups at twice their size: mesh and collision that size, the matrix not."""
+        from ac2editor import acr
+        for name in WORLDS:
+            members = [m for g in groups_of(name) for m in g[2]]
+            pick = members[::max(1, len(members)//12)][:12]
+            if not pick:
+                continue
+
+            def make(src, solid):
+                from ac2editor import ac2data
+                old = ac2data.load(src, layout=acr.LAYOUT, log=lambda *a: None)
+                was = {e.uid: e for e in old.entities}
+
+                def req(m):
+                    x = matrix(m); x[3, :3] += (0, 0, .5); x[:3, :3] *= 2
+                    return dict(uid=m[0].hex(), matrix=x.ravel().tolist())
+
+                def check(src, res, out):
+                    left = [w for w in res['warnings'] if 'left' in w]
+                    new = ac2data.load(res['dest'], layout=acr.LAYOUT, use_cache=False, log=lambda *a: None)
+                    done = 0
+                    for m in pick:
+                        e, n = was[m[0]], out[m[0]]
+                        np.testing.assert_allclose(np.reshape(n.matrix, (4, 4))[:3, :3], matrix(m)[:3, :3], atol=1e-3)
+                        if n.mesh == e.mesh and n.shapes == e.shapes:
+                            continue
+                        done += 1
+                        if e.mesh is not None:
+                            np.testing.assert_allclose(new.meshes[n.mesh][1], old.meshes[e.mesh][1]*2, atol=.02)
+                        for x, y in zip(e.shapes, n.shapes):
+                            np.testing.assert_allclose(new.shapes[y][1], old.shapes[x][1]*2, rtol=1e-3, atol=2e-3)
+                    print(os.path.basename(src), done, 'of', len(pick), 'resized in groups;', res['warnings'][:5])
+                    self.assertGreaterEqual(done+len(left), len(pick))
+                return dict(moves=[req(m) for m in pick]), check
+            with patch.object(sys.modules[__name__], 'WORLDS', [name]):
+                self.each(make)
+
+    def test_other_models(self):
+        """A model that isn't the map's, built (Final Temple and three more borrow their templates)."""
+        if not OTHER:
+            self.skipTest('ACR_ASSET_KEY required')
+
+        def make(src, solid):
+            m = self.at(solid[0], (2, 0, 1))
+
+            def check(src, res, out):
+                self.assertEqual([p['solid'] for p in res['placed']], [True])
+            return dict(places=[dict(key=OTHER, matrix=m.ravel().tolist(), name='t', solid=True, climb='generated')]), check
         self.each(make)
 
     def test_resized_model(self):

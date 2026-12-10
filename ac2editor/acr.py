@@ -138,8 +138,9 @@ def member_body(body, uid):
     return one
 
 
-def edit_group(blob, body_off, moves, removes):
-    """A group object with some of its members moved ({uid: matrix}) and some taken out; None when none are left."""
+def edit_group(blob, body_off, moves, removes, bodies=None):
+    """A group object with some of its members moved ({uid: matrix}) and some taken out; None when none are left.
+    bodies: {uid: the body of a moved member as it is to be}, for the resized ones."""
     at = body_off - 10
     body = bytes(blob[at:])
     root = decode(body)
@@ -149,7 +150,7 @@ def edit_group(blob, body_off, moves, removes):
         if uid in removes:
             gone.append(ref)
         elif uid in moves:
-            new = edit_body(_alone(root, ref.obj), moves[uid])
+            new = (bodies or {}).get(uid) or edit_body(_alone(root, ref.obj), moves[uid])
             ref.obj = decode(new).obj
             q = _box_at(new)
             if q is not None:
@@ -379,6 +380,7 @@ class Sizer:
 
     def __init__(self, world, fresh):
         self.world, self.fresh, self.made = world, fresh, {}
+        self.partial = False                        # (the last object has lights or effects, which keep their size)
 
     def _source(self, oid):
         homes = self.world.where.get(oid)
@@ -442,11 +444,15 @@ class Sizer:
         if names & PLACED - {"Ambient3dSoundComponent"}:
             raise ValueError("it moves or has effects: it can't be resized")
         rows, ids = [], {}
+        self.partial = False
         for name, c in components(root.obj):
             for k, x in c.fields.items():
                 for r in acr_topology.visit(x):
                     if isinstance(r, Ref) and r.obj is None and r.id != bytes(4):
                         oid = struct.unpack("<I", r.id)[0]
+                        if (name, k) == ("Visual", "Object") and oid not in self.world.where:
+                            self.partial = True
+                            continue
                         target = (name, k) == ("Visual", "Object") or name == "InertComponent" and \
                             oid in self.world.where and self.world.where[oid][0][1][2] in (ac2data._h("MeshShape"), ac2data._h("BoxShape"))
                         if target:
@@ -454,6 +460,8 @@ class Sizer:
                             rows += more
                             ids[oid] = new
                             ids.update(meshes)
+        if not ids:
+            raise ValueError("a light or an effect: it can't be resized")
         for x in acr_topology.visit(root.obj):
             if isinstance(x, (Ref, Handle)) and struct.unpack("<I", x.id)[0] in ids:
                 x.id = struct.pack("<I", ids[struct.unpack("<I", x.id)[0]])
@@ -469,6 +477,57 @@ class Sizer:
         struct.pack_into("<I", out, 4, len(out) - nl - 13)
         decode(bytes(out[at:]))
         return out, rows
+
+
+# --------------------------------------------------------------------------------- templates to lend --
+
+# Worlds whose templates name nothing of their own, tried in this order.
+LENDERS = ("DataPC_LGS_C04_Galata.forge", "DataPC_LGS_C03_ForumOfOx.forge", "DataPC_ACFE_DenDefence.forge",
+           "DataPC_ACFE_Cappadocia.forge")
+
+
+def lent_templates(archive, log=print):
+    """The object templates (templates.discover_world's solid_t, vis_t, opaque_t) of another world of the game, for a map
+    that has none: nothing in them is found in that world only, but for what a build replaces. None without one."""
+    import acr_sp_edit
+    import datafile
+    from . import scenebuild
+    for name in LENDERS:
+        if name.lower() == os.path.basename(archive).lower():
+            continue
+        try:
+            src = str(acr_sp_edit.original_path(name))
+            img = scenebuild.forge_write.ArchiveImage.read(src)
+        except (OSError, ValueError):
+            continue
+        plain = {}
+        for i, sf in enumerate(img.files):
+            links, pay, tail = templates.split_links(bytes(sf.payload))
+            if pay is not None:
+                plain[i] = (links, datafile.decompress(pay), datafile.first_chunk_raw_size(pay), tail)
+        here = {o[0] for _l, d, f0, _t in plain.values() for o in templates.raw_objects(d, f0)}
+        try:
+            got = templates.discover_world(img, plain, set(), log=lambda *_a: None, layout=LAYOUT,
+                                           grid=World(src, img, plain).grid())
+        except (RuntimeError, ValueError):
+            continue
+
+        def local(blob, at, own, here=here):
+            a = np.frombuffer(bytes(blob[at:]), np.uint8).astype(np.uint32)
+            return set(np.unique(a[:-3] | a[1:-2] << 8 | a[2:-1] << 16 | a[3:] << 24).tolist()) & here - set(own)
+        out = {}
+        for k in ("solid_t", "vis_t"):
+            t = got[k]
+            if t is not None and not local(t["te0"], t["body0"], [*t["old"], t["mesh"], t["mat"], t.get("shape", 0)]):
+                out[k] = t
+        o = got["opaque_t"]
+        own = [o["id"], o["set_id"], *(v[0] for v in o["maps"].values())]
+        if not local(o["bytes"], o["fields"], own) and not local(o["set_bytes"], o["set_fields"], own):
+            out["opaque_t"] = dict(o, cell_links=struct.pack("<I", 0), lent=True)
+        if "solid_t" in out and "opaque_t" in out:
+            log(f"object templates of {name}")
+            return out
+    return None
 
 
 # ---------------------------------------------------------------------------- what can't be taken out --

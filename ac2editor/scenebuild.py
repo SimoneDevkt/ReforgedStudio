@@ -961,7 +961,8 @@ def build(req, log=print, out_root=None, stock=None):
         info.update(grid=world.grid(), extra_rows={}, ext_links={},
                     rec_of={templates.record_name(sf): i for i, sf in enumerate(img.files)})
     else:
-        info = templates.discover_world(img, plain, taken, log=log, layout=layout, grid=world.grid() if world else None)
+        info = templates.discover_world(img, plain, taken, log=log, layout=layout, grid=world.grid() if world else None,
+                                        lent=(lambda: acr.lent_templates(src, log)) if world else None)
     grid = info["grid"]
     solid_t = info["solid_t"]
     vis_t = info["vis_t"]
@@ -1089,6 +1090,9 @@ def build(req, log=print, out_root=None, stock=None):
             return blob
         sizer = sizer or acr.Sizer(world, fresh)
         out, rows_ = sizer.entity(blob, b0, size)
+        if sizer.partial:
+            n_ = struct.unpack_from("<I", blob, 8)[0]
+            warnings.append(f"{bytes(blob[12:12 + n_]).decode('latin-1')}: resized, but its lights and effects keep their size")
         ce = edit_of(ce_cell)
         for did, dep, dri in rows_:
             ce["deps"].append([did, dep])
@@ -1114,15 +1118,15 @@ def build(req, log=print, out_root=None, stock=None):
                 if why:
                     raise ValueError(why)
                 matrix, size = acr.split_size(acr.matrix_of(blob[b0_ - 10:]), mv["matrix"])
-                if is_inline and size != 1.0:
-                    raise ValueError("an object inside a group can't be resized")
                 new = acr.edit_blob(blob, b0_, matrix)
-                dst = world.cell_at(acr.center(bytes(new[b0_ - 10:])), cno)
+                dst = cno if is_inline else world.cell_at(acr.center(bytes(new[b0_ - 10:])), cno)
                 new = resized(dst, new, b0_, size)
             except (ValueError, np.linalg.LinAlgError, struct.error) as exc:
                 warnings.append(f"{nm_}: left where it was ({exc})")
                 continue
-            if size != 1.0 and dst == cno:
+            if size != 1.0 and is_inline:
+                edit_of(cno).setdefault("inline_bodies", {})[uid] = bytes(new[b0_ - 10:])
+            elif size != 1.0 and dst == cno:
                 edit_of(cno).setdefault("replaced", {})[uid] = new
                 moved_out.append(dict(uid=uid, matrix=list(mv["matrix"]), cell=cno, inline=False))
                 continue
@@ -1660,7 +1664,7 @@ def build(req, log=print, out_root=None, stock=None):
             if world is not None:
                 imoves, irems = ce["inline_moves"].get(oid, {}), ce["inline_removes"].get(oid, set())
                 if imoves or irems:
-                    eb = acr.edit_group(bytes(row[1]), _fields_at(row[1]), imoves, irems)
+                    eb = acr.edit_group(bytes(row[1]), _fields_at(row[1]), imoves, irems, ce.get("inline_bodies"))
                     unmerge_uids |= set(imoves) | set(irems)
                     if eb is None:          # (its last object: the group goes too)
                         emptied.add(oid)
