@@ -19,6 +19,9 @@ THIRD_TAIL = 820000
 CHUNK_BLOCK = DESCRIPTOR_SIZE + CHUNK_FILES * (ENTRY_SIZE + META_SIZE) + THIRD_SIZE
 StoredFile = namedtuple('StoredFile', 'entry meta header payload')
 
+READ_SIZE = 0x40000
+READ_ALIGN = 0x8000
+
 class ChunkBlock:
 
     def __init__(self, before, flag, third, lead=b''):
@@ -160,6 +163,21 @@ def set_entry_key(image, index, key):
     image.dirty.add(index)
     return image
 
+def _whole(offset, payload):
+    """Where a file that would start at `offset` can. The games read archives 256 KiB at a time and, as soon as a
+    file's header is in, look up the links its payload starts with (u32 count, 8 bytes each) without checking that they
+    are in too: cut by a border, the count is whatever was in memory (Revelations' crash loading Constantinople). No
+    file of the games' own archives has its links across such a border, or its header across a 32 KiB one."""
+    n = struct.unpack_from('<I', payload)[0] if len(payload) >= 4 else 0
+    links = 4 + 8 * n if 4 + 8 * n <= len(payload) else 4
+    end = offset + PAYLOAD_HEADER_SIZE + links - 1
+    if offset // READ_SIZE != end // READ_SIZE:
+        return _align(offset, READ_SIZE)
+    if offset // READ_ALIGN != (offset + PAYLOAD_HEADER_SIZE + 3) // READ_ALIGN:
+        return _align(offset, READ_ALIGN)
+    return offset
+
+
 def add_file(image, name, payload, uid, template_index=0, entry_key=None):
     index = len(image.files)
     if index and index % CHUNK_FILES == 0:
@@ -252,6 +270,9 @@ def _build(image):
     offsets = [0] * count
     for pos, i in enumerate(image.order):
         sf = image.files[i]
+        start = _whole(offset, sf.payload)
+        out += bytes(start - offset)
+        offset = start
         offsets[i] = offset
         out += sf.header
         out += sf.payload
