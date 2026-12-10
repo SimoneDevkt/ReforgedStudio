@@ -1,0 +1,23 @@
+{
+ "game": "ACR", "edition": "SP", "title": "Assassin's Creed Revelations", "short": "ACR SP",
+ "install": {
+  "guesses": ["%PF86%\\Steam\\steamapps\\common\\Assassin's Creed Revelations",
+              "%PF86%\\Ubisoft\\Ubisoft Game Launcher\\games\\Assassin's Creed Revelations",
+              "%PF86%\\Ubisoft\\Assassin's Creed Revelations"],
+  "mp_subdir": "", "exe": "ACRSP.exe", "markers": ["DataPC.forge", "ACRSP.exe"]
+ },
+ "container": {"version": 25, "compression": "lzo2a", "id_size": 4, "write": "forge25"},
+ "schema": {"from": "exe", "layout": "ac3"},
+ "archives": {
+  "shared": ["DataPC.forge", "DataPC_extra.forge"],
+  "map_prefix": "DataPC_", "map_suffix": ".forge", "map_exclude": ["DataPC_TitleScreen"]
+ },
+ "maps": {"prefixes": ["ACFE_", "LGS_", "EXO_"]},
+ "capabilities": {
+  "open": true, "source": true, "build": true, "install": true,
+  "characters": false, "sp_areas": false, "import_target": false, "import_source": false,
+  "navmesh": false, "blend": false, "gameplay": false, "map_settings": false,
+  "ground": false, "spawns": false, "live": false, "climb": true,
+  "fake_cell_min": 0, "test_hint": "{title}"
+ }
+}

@@ -89,7 +89,7 @@ class MapData:
 
 _SCHEMA = None
 _TEX_TAG = ""                       # appended to the texture cache folder's name under another game's schema
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def schema_exe():
@@ -115,7 +115,8 @@ def use_schema_of(exe):
     global _SCHEMA, _TEX_TAG
     stem = os.path.splitext(os.path.basename(exe))[0]
     _SCHEMA = schema_of(exe, stem)
-    _TEX_TAG = "_" + stem           # (its textures apart: Revelations' SP and MP both have DataPC_ACFE_Constantinople)
+    st = os.stat(exe)
+    _TEX_TAG = f"_{stem}_{st.st_size}_{st.st_mtime_ns}_s{SCHEMA_VERSION}"
     return _SCHEMA
 
 
@@ -288,7 +289,9 @@ def _entity(S, name, o, group=None, record="", layer=None):
 
 def load(archive, use_cache=True, log=print):
     st = os.stat(archive)
-    key = f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_v{CACHE_VERSION}.pkl"
+    import hashlib
+    identity = hashlib.sha256(os.path.normcase(os.path.abspath(archive)).encode()).hexdigest()[:16]
+    key = f"{os.path.basename(archive)}_{identity}{_TEX_TAG}_{st.st_size}_{st.st_mtime_ns}_v{CACHE_VERSION}.pkl"
     cpath = os.path.join(CACHE, key)
     if use_cache and os.path.exists(cpath):
         with open(cpath, "rb") as f:
@@ -300,7 +303,8 @@ def load(archive, use_cache=True, log=print):
     md = MapData(os.path.abspath(archive))
     lods, raw_meshes, skipped, kinds = {}, {}, {}, {}
     mesh_mats, material_set, tex_sets, textures = {}, {}, {}, {}
-    tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0] + _TEX_TAG)
+    tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0]
+                           + _TEX_TAG + "_" + identity + f"_{st.st_size}_{st.st_mtime_ns}")
     os.makedirs(tex_dir, exist_ok=True)
 
     def skip(reason):
@@ -327,10 +331,13 @@ def load(archive, use_cache=True, log=print):
         try:
             o = C.decode(body).obj
         except DecodeError:
-            if cls in ("Entity", "EntityGroup") and len(body) >= 74 and body[:2] == UID_MARK:
-                # still placed: the GlobalMatrix is the first field (body +10). Spawn points land here (their Scene
-                # component's PlayerActor uses a hand-written serializer the codec doesn't cover)
-                m = struct.unpack_from("<16f", body, 10)
+            # ACR BaseEntity has a Hierarchy pointer BEFORE GlobalMatrix. Only
+            # a null (status 3) pointer makes the +11 fallback unambiguous.
+            acr_sp = _TEX_TAG.startswith("_ACRSP_")
+            mat_off = 11 if acr_sp else 10
+            if (cls in ("Entity", "EntityGroup") and len(body) >= mat_off + 64 and body[:2] == UID_MARK
+                    and (not acr_sp or body[10] == 3)):
+                m = struct.unpack_from("<16f", body, mat_off)
                 md.entities.append(Entity(name, body[2:6], m, None, None, [], ["(not decoded)"], None, rec_name,
                                           layer))
             skip(f"{cls} not decodable")

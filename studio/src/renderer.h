@@ -68,6 +68,18 @@ struct Renderer {
 
 private:
     SceneGPU sets[SLOTS];
+    // draw_scene's placements by mesh, and the meshes that have any (kept: a city has thousands of meshes)
+    struct Batch {
+        std::vector<std::vector<Instance>> of;
+        std::vector<int> used;
+        std::vector<size_t> start;
+        void size(size_t n) { if (of.size() < n) { of.resize(n); start.resize(n); } }
+        void add(int k, const Instance& i) { if (of[k].empty()) used.push_back(k); of[k].push_back(i); }
+        void clear() { for (int k : used) of[k].clear(); used.clear(); }
+        size_t count() const { size_t n = 0; for (int k : used) n += of[k].size(); return n; }
+    };
+    Batch solid, outline, wire, shapes;
+    std::vector<Instance> markers;
     struct Target {
         ID3D11Texture2D* rt = nullptr; ID3D11RenderTargetView* rtv = nullptr; ID3D11ShaderResourceView* srv = nullptr;
         ID3D11Texture2D* depth = nullptr; ID3D11DepthStencilView* dsv = nullptr;

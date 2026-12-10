@@ -21,6 +21,9 @@ struct ClimbView {
     std::unordered_map<int, std::vector<int>> by_owner;          // entity index -> its edges
     std::unordered_map<int, std::vector<std::pair<int, int>>> noclimb;   // shape index -> [first, count] runs
     std::unordered_map<int, std::vector<int>> members;           // entity index -> its member shapes (merged pieces)
+    struct Ball { V3 c; float r = 0; };
+    std::unordered_map<int, Ball> ball;                          // entity index -> what its edges fit in
+    std::vector<int> loose;                                      // the edges of no known entity
     int n_noclimb = 0, n_tris = 0;
 
     // from the engine's "climb" result; entity / shape indices resolved through the scene

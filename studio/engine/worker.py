@@ -99,8 +99,10 @@ def cmd_library(a):
     if _indexer is None:
         _indexer = library.Indexer(log=log)
     import acrlib
+    import ac1_sp
     import splib
-    ms = [m for m in maps.known_maps() if m.get("library", m["kind"] != "AC3")] + splib.sp_maps() + acrlib.sp_maps()   # (installs' SP)
+    ac1_maps = [dict(m, kind="sp", title="AC1: " + m["title"]) for m in ac1_sp.list_maps()]
+    ms = [m for m in maps.known_maps() if m.get("library", m["kind"] != "AC3")] + splib.sp_maps() + acrlib.sp_maps() + ac1_maps
     return _indexer.state(ms, prefer=a.get("prefer"), wanted=set(a.get("sp_wanted", [])))
 
 
@@ -357,6 +359,12 @@ def cmd_climb(a):
     return backends.for_archive(path).climb_data(path, log=log)
 
 
+def cmd_limits(a):
+    """What can't be done to the open map's objects (asked again while it isn't ready)."""
+    path = os.path.abspath(a["archive"])
+    return backends.for_archive(path).limits(path)
+
+
 def cmd_climb_preview(a):
     """The climbing Build will generate for some objects of the request (climbpreview.py): world edges per target."""
     path = os.path.abspath(a["archive"])
@@ -455,6 +463,23 @@ def cmd_status(a):
 COMMANDS = {k[4:]: v for k, v in globals().items() if k.startswith("cmd_")}
 
 
+def _answer(fn, req, rid):
+    try:
+        send({"id": rid, "ok": True, "result": fn(req)})
+    except Exception as e:  # noqa: BLE001 - every failure goes back to the app
+        for tl in traceback.format_exc().rstrip().split("\n"):
+            log(tl)
+        send({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+def _aside(req):
+    """Whether a map's climbing is read by a child process: the worker goes on answering meanwhile."""
+    try:
+        return backends.for_archive(os.path.abspath(req["archive"])).climb_aside
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def main():
     send({"log": f"engine ready (protocol {PROTOCOL}, Python {sys.version.split()[0]})"})
     for line in sys.stdin:
@@ -474,12 +499,10 @@ def main():
         if fn is None:
             send({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})
             continue
-        try:
-            send({"id": rid, "ok": True, "result": fn(req)})
-        except Exception as e:  # noqa: BLE001 - every failure goes back to the app
-            for tl in traceback.format_exc().rstrip().split("\n"):
-                log(tl)
-            send({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+        if cmd == "climb" and _aside(req):
+            threading.Thread(target=_answer, args=(fn, req, rid), daemon=True).start()
+        else:
+            _answer(fn, req, rid)
 
 
 if __name__ == "__main__":

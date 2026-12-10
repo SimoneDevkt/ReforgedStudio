@@ -395,32 +395,29 @@ void Renderer::draw_scene(const Scene& s, const std::vector<DrawItem>& items, bo
     const auto& shape_gpu = g.shape;
     // group placements by mesh: [solid per mesh][markers][outlines per mesh][volumes per mesh][collision per shape]
     size_t nm = std::min(s.meshes.size(), mesh_gpu.size());      // (a scene still uploading draws nothing)
-    std::vector<std::vector<Instance>> solid(nm), outline(nm), wire(nm);
-    std::vector<Instance> markers;
+    size_t ns = std::min(s.shapes.size(), shape_gpu.size());
+    auto clear = [&] { solid.clear(); outline.clear(); wire.clear(); shapes.clear(); markers.clear(); };
+    clear();
+    solid.size(nm);
+    outline.size(nm);
+    wire.size(nm);
+    shapes.size(ns);
     for (const DrawItem& it : items) {
         Instance in{it.matrix, {it.color[0], it.color[1], it.color[2], it.color[3]}};
         if (it.mesh < 0 || it.mesh >= (int)nm || !mesh_gpu[it.mesh].vb) { markers.push_back(in); continue; }
-        if (it.wire) wire[it.mesh].push_back(in);
-        else solid[it.mesh].push_back(in);
-        if (it.outline) {
-            Instance o{it.matrix, {1.0f, 0.55f, 0.15f, 1}};
-            outline[it.mesh].push_back(o);
-        }
+        (it.wire ? wire : solid).add(it.mesh, in);
+        if (it.outline) outline.add(it.mesh, Instance{it.matrix, {1.0f, 0.55f, 0.15f, 1}});
     }
-    std::vector<std::vector<Instance>> shapes(std::min(s.shapes.size(), shape_gpu.size()));
     if (collision)
         for (size_t k = 0; k < col_ents.size(); k++) {
             const Entity& e = s.entities[col_ents[k]];
             for (int sh : e.shapes)
-                if (sh >= 0 && sh < (int)shapes.size()) {
+                if (sh >= 0 && sh < (int)ns) {
                     bool solidl = s.shapes[sh].layer == 1;
-                    shapes[sh].push_back({col_mats[k], {solidl ? 0.2f : 0.9f, solidl ? 0.85f : 0.4f,
-                                                        solidl ? 1.0f : 0.9f, 1}});
+                    shapes.add(sh, Instance{col_mats[k], {solidl ? 0.2f : 0.9f, solidl ? 0.85f : 0.4f, solidl ? 1.0f : 0.9f, 1}});
                 }
         }
-    size_t total = markers.size();
-    for (size_t i = 0; i < nm; i++) total += solid[i].size() + outline[i].size() + wire[i].size();
-    for (auto& v : shapes) total += v.size();
+    size_t total = markers.size() + solid.count() + outline.count() + wire.count() + shapes.count();
     if (!total) return;
     ensure_instances(total);
     D3D11_MAPPED_SUBRESOURCE ms;
@@ -428,12 +425,11 @@ void Renderer::draw_scene(const Scene& s, const std::vector<DrawItem>& items, bo
     Instance* dst = (Instance*)ms.pData;
     size_t at = 0;
     auto put = [&](const std::vector<Instance>& v) { size_t start = at; memcpy(dst + at, v.data(), v.size() * sizeof(Instance)); at += v.size(); return start; };
-    std::vector<size_t> s_solid(nm), s_outline(nm), s_wire(nm), s_shape(shapes.size());
-    for (size_t i = 0; i < nm; i++) s_solid[i] = put(solid[i]);
+    for (int i : solid.used) solid.start[i] = put(solid.of[i]);
     size_t s_mark = put(markers);
-    for (size_t i = 0; i < nm; i++) s_outline[i] = put(outline[i]);
-    for (size_t i = 0; i < nm; i++) s_wire[i] = put(wire[i]);
-    for (size_t i = 0; i < shapes.size(); i++) s_shape[i] = put(shapes[i]);
+    for (int i : outline.used) outline.start[i] = put(outline.of[i]);
+    for (int i : wire.used) wire.start[i] = put(wire.of[i]);
+    for (int i : shapes.used) shapes.start[i] = put(shapes.of[i]);
     ctx->Unmap(inst, 0);
 
     UINT strides[2] = {20, sizeof(Instance)}, offs[2] = {0, 0};
@@ -443,14 +439,13 @@ void Renderer::draw_scene(const Scene& s, const std::vector<DrawItem>& items, bo
     ctx->RSSetState(rs_solid);
     ctx->OMSetDepthStencilState(ds_on, 0);
     ctx->PSSetShader(ps_lit, nullptr, 0);
-    for (size_t i = 0; i < nm; i++) {
-        if (solid[i].empty()) continue;
+    for (int i : solid.used) {
         ID3D11Buffer* bufs[2] = {mesh_gpu[i].vb, inst};
         ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
         ctx->IASetIndexBuffer(mesh_gpu[i].ib, DXGI_FORMAT_R32_UINT, 0);
         for (const Sub& sb : s.meshes[i].subs) {
             set_material(g, sb.material, alpha_clip);
-            ctx->DrawIndexedInstanced(sb.count * 3, (UINT)solid[i].size(), sb.first * 3, 0, (UINT)s_solid[i]);
+            ctx->DrawIndexedInstanced(sb.count * 3, (UINT)solid.of[i].size(), sb.first * 3, 0, (UINT)solid.start[i]);
         }
     }
     if (!markers.empty()) {
@@ -465,26 +460,25 @@ void Renderer::draw_scene(const Scene& s, const std::vector<DrawItem>& items, bo
     ctx->OMSetDepthStencilState(ds_read, 0);
     ctx->PSSetShader(ps_flat, nullptr, 0);
     for (int pass = 0; pass < 2; pass++)
-        for (size_t i = 0; i < nm; i++) {
-            auto& v = pass == 0 ? wire[i] : outline[i];
-            if (v.empty()) continue;
+        for (int i : (pass == 0 ? wire : outline).used) {
+            auto& v = (pass == 0 ? wire : outline).of[i];
             ID3D11Buffer* bufs[2] = {mesh_gpu[i].vb, inst};
             ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
             ctx->IASetIndexBuffer(mesh_gpu[i].ib, DXGI_FORMAT_R32_UINT, 0);
             ctx->DrawIndexedInstanced(s.meshes[i].nt * 3, (UINT)v.size(), 0, 0,
-                                      (UINT)(pass == 0 ? s_wire[i] : s_outline[i]));
+                                      (UINT)(pass == 0 ? wire : outline).start[i]);
         }
     if (collision) {
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
         ctx->IASetInputLayout(il_line);
         ctx->VSSetShader(vs_line, nullptr, 0);
         UINT ls[2] = {12, sizeof(Instance)};
-        for (size_t i = 0; i < shapes.size(); i++) {
-            if (shapes[i].empty() || !shape_gpu[i].vb || !shape_gpu[i].ib) continue;
+        for (int i : shapes.used) {
+            if (!shape_gpu[i].vb || !shape_gpu[i].ib) continue;
             ID3D11Buffer* bufs[2] = {shape_gpu[i].vb, inst};
             ctx->IASetVertexBuffers(0, 2, bufs, ls, offs);
             ctx->IASetIndexBuffer(shape_gpu[i].ib, DXGI_FORMAT_R32_UINT, 0);
-            ctx->DrawIndexedInstanced(shape_gpu[i].edges * 2, (UINT)shapes[i].size(), 0, 0, (UINT)s_shape[i]);
+            ctx->DrawIndexedInstanced(shape_gpu[i].edges * 2, (UINT)shapes.of[i].size(), 0, 0, (UINT)shapes.start[i]);
         }
     }
     ctx->RSSetState(rs_solid);

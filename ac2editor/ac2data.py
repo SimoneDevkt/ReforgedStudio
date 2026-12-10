@@ -181,7 +181,7 @@ def walk_record(data, first):
 
 
 def detect_layout(path):
-    """Detect native Scimitar v25 SP layout: 'ac2', 'acb_sp', or None (cached by path/size/mtime)."""
+    """Detect native Scimitar v25 SP layout: 'ac2', 'acb_sp', 'acr_sp' (Revelations), or None (cached by path/size/mtime)."""
     if not path or not os.path.isfile(path):
         return None
     ap = os.path.abspath(path)
@@ -199,6 +199,12 @@ def detect_layout(path):
 
 def _detect_layout_uncached(ap):
     nc = os.path.normcase(ap)
+    try:
+        import acrlib
+        if acrlib.is_acr(ap):
+            return "acr_sp"
+    except Exception:  # noqa: BLE001 - no Revelations here
+        pass
     for game, lay in (("AC2", "ac2"), ("ACB", "acb_sp")):
         orig_dir = os.path.normcase(os.path.join(WORK, "originals", game))
         if nc.startswith(orig_dir + os.sep):
@@ -658,7 +664,7 @@ def load(archive, use_cache=True, log=print, layout=None):
     """Read an AC2 / ACB SP .forge archive into a standard ac3editor.mapdata.MapData (cached under <workspace>/cache/)."""
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
-    mat_off = 11 if layout == "acb_sp" else 10
+    mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
     st = os.stat(ap)
     key = f"{os.path.basename(ap)}_{st.st_size}_{int(st.st_mtime)}_{layout}_v{AC2_CACHE_VERSION}.pkl"
     cpath = os.path.join(CACHE, key)
@@ -786,7 +792,7 @@ def climb_data(archive, log=lambda *_a: None, layout=None):
     """Climbing overlay data for an AC2 / ACB SP map in the exact format studio/engine/climbview.py returns."""
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
-    mat_off = 11 if layout == "acb_sp" else 10
+    mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
     st = os.stat(ap)
     ckey = (os.path.normcase(ap), st.st_size, int(st.st_mtime), layout)
     if ckey in _CLIMB_CACHE:
