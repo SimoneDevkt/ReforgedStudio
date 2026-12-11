@@ -1,0 +1,203 @@
+// Checkpoint races on new Brotherhood maps, with the mouse: a start, then the points to run through before the time is
+// over. An entry of the project's "races": "start", "points", "seconds", "radius", "won" / "lost" (the ids of two of
+// the game's own phrases: it writes no others). The handles are the civilians' (crowd.inc): a race's "zone" there is
+// RACE0 - its number, its "pt" 0 the start, 1... the points. Included in main.cpp (struct App's members).
+
+struct RacePhrase { int id; const char* text; };
+static const RacePhrase RACE_WON[] = {{0x4489A, "Race won."}, {0x4BBDE, "MISSION SUCCESSFUL"}, {0x45F44, "TRAINING COMPLETE"}, {0x4E182, "COMPLETE"}};
+static const RacePhrase RACE_LOST[] = {{0x45E68, "DESYNCHRONIZED: Time expired."}, {0x45E5D, "DESYNCHRONIZED: Race lost."}, {0x4BBDF, "MISSION FAILED"}};
+
+json* App::races() {
+    auto it = edits.cur.map.find("races");
+    return it != edits.cur.map.end() && it->is_array() && !it->empty() ? &*it : nullptr;
+}
+
+json* App::race_of(int zone) {                        // a handle's race
+    json* rs = races();
+    int i = RACE0 - zone;
+    return rs && zone <= RACE0 && i < (int)rs->size() ? &(*rs)[i] : nullptr;
+}
+
+static json& race_place(json& r, int pt) { return pt <= 0 ? r["start"] : r["points"][pt - 1]; }
+
+// "" or what stops a race from building
+static std::string race_problem(json& r) {
+    int n = (int)r["points"].size();
+    if (n < 2) return "it needs at least 2 points after the start";
+    float apart = 2 * r.value("radius", 3.0f);
+    for (int k = 0; k < n; k++)
+        if (length(crowd_pt(race_place(r, k + 1)) - crowd_pt(race_place(r, k))) < apart)
+            return "point " + std::to_string(k + 1) + " is under " + std::to_string((int)std::ceil(apart)) + " m from the one before";
+    return "";
+}
+
+void App::race_press() {                              // a click with a race's tool on
+    V3 at;
+    if (!mouse_hit(at)) { status = "Nothing there to stand on - click on the ground"; return; }
+    if (crowd_pick == RACE_NEW) {
+        auto& rs = edits.cur.map["races"];
+        rs.push_back({{"start", crowd_json(at)}, {"points", json::array()}, {"seconds", 60}, {"radius", 3.0f},
+                      {"won", RACE_WON[0].id}, {"lost", RACE_LOST[0].id}});
+        race_cur = (int)rs.size() - 1;
+        crowd_pick = RACE_MORE;
+        status = "The start is there - now click the points to run through, in order; Enter ends";
+    } else {
+        json* r = race_of(RACE0 - race_cur);
+        if (!r) { crowd_pick = -1; return; }
+        (*r)["points"].push_back(crowd_json(at));
+        status = std::to_string((*r)["points"].size()) + " point(s) - Enter ends, Backspace drops the last one";
+    }
+    selection.clear();
+    crowd_sel = true;
+    crowd_sel_zone = RACE0 - race_cur;
+    crowd_sel_pt = (int)(*race_of(crowd_sel_zone))["points"].size();
+    edits.commit();
+}
+
+void App::race_delete(int zone, int pt) {             // a point, or (its start) the whole race
+    json* r = race_of(zone);
+    if (!r) return;
+    if (pt > 0 && pt <= (int)(*r)["points"].size()) {
+        (*r)["points"].erase((*r)["points"].begin() + (pt - 1));
+        status = "Point removed (Ctrl+Z brings it back)";
+    } else {
+        json& rs = *races();
+        rs.erase(rs.begin() + (RACE0 - zone));
+        if (rs.empty()) edits.cur.map.erase("races");
+        race_cur = 0;
+        status = "Race removed (Ctrl+Z brings it back)";
+    }
+    edits.commit();
+}
+
+void App::race_handles(std::vector<CrowdHandle>& out) {
+    json* rs = races();
+    if (!rs) return;
+    for (int i = 0; i < (int)rs->size(); i++) {
+        json& r = (*rs)[i];
+        int n = (int)r["points"].size();
+        for (int k = 0; k <= n; k++) {
+            V3 p = crowd_pt(race_place(r, k));
+            out.push_back({RACE0 - i, k, p, false});
+            if (i == race_cur && k < n) out.push_back({RACE0 - i, k + 1, (p + crowd_pt(race_place(r, k + 1))) * 0.5f, true});
+        }
+    }
+}
+
+void App::race_lines(std::vector<LineVert>& rl) {     // the course, on the ground
+    json* rs = races();
+    if (!rs) return;
+    for (int i = 0; i < (int)rs->size(); i++) {
+        json& r = (*rs)[i];
+        float radius = r.value("radius", 3.0f);
+        int n = (int)r["points"].size();
+        uint32_t line = i == race_cur ? rgba(1, 0.85f, 0.15f) : rgba(0.75f, 0.65f, 0.3f, 0.7f);
+        for (int k = 0; k <= n; k++) {
+            V3 c = crowd_pt(race_place(r, k)), up(0, 0, 0.15f);
+            uint32_t col = !k ? rgba(0.3f, 1, 0.35f) : line;
+            float size = !k ? 1.55f : radius;
+            for (int a = 0; a < 24; a++)
+                for (int e = a; e < a + 2; e++) rl.push_back({c + up + V3(size * std::cos(e * 0.2618f), size * std::sin(e * 0.2618f), 0), col});
+            rl.push_back({c, col});
+            rl.push_back({c + V3(0, 0, 6), col});
+            if (k) {
+                rl.push_back({crowd_pt(race_place(r, k - 1)) + up, line});
+                rl.push_back({c + up, line});
+            }
+        }
+    }
+}
+
+std::string App::race_label(const CrowdHandle& h, unsigned& col) {
+    json* r = race_of(h.zone);
+    col = h.pt || !r ? IM_COL32(255, 215, 40, 255) : IM_COL32(80, 255, 90, 255);
+    if (!r || h.mid) return "";
+    std::string race = races()->size() > 1 ? "Race " + std::to_string(RACE0 - h.zone + 1) + " " : "";
+    return !h.pt ? race + "Start" : h.pt == (int)(*r)["points"].size() ? "Finish" : std::to_string(h.pt);
+}
+
+void App::ui_race() {                                 // the Map panel's races
+    ImGui::SeparatorText("Races");
+    auto button = [&](const char* label, int tool, const char* tip) {
+        bool on = crowd_pick == tool;
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.42f, 0.12f, 1));
+        if (ImGui::Button(label)) {
+            crowd_pick = on ? -1 : tool;
+            crowd_draft.clear();
+            crowd_drag = false;
+            if (!on) status = tool == RACE_NEW ? "Click the ground where the race starts" : "Click the next points of the race; Enter ends";
+        }
+        if (on) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+    };
+    button("+ New race", RACE_NEW, "Then click the ground: first the start, then the points to run through, in order.\n"
+                                   "Enter ends. In the game: walk into the start, then reach every point in time.");
+    json* rs = races();
+    if (!rs) return;
+    if (race_cur >= (int)rs->size() || race_cur < 0) race_cur = 0;
+    ImGui::SameLine();
+    button("+ Points", RACE_MORE, "Then click the ground: more points after the chosen race's last one. Enter ends.");
+    ImGui::TextDisabled("In the viewport: drag the points, Delete removes one.");
+    for (int i = 0; i < (int)rs->size(); i++) {
+        json& r = (*rs)[i];
+        std::string bad = race_problem(r);
+        std::string t = std::to_string(i + 1) + ".  " + std::to_string(r["points"].size()) + " points, " +
+                        std::to_string((int)r.value("seconds", 60.0f)) + " s##race" + std::to_string(i);
+        if (!bad.empty()) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.35f, 1));
+        if (ImGui::Selectable(t.c_str(), i == race_cur)) race_cur = i;
+        if (!bad.empty()) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) ImGui::SetTooltip("It can't be built: %s.", bad.c_str()); }
+    }
+    ImGui::PushID("race");
+    json& r = (*rs)[race_cur];
+    int n = (int)r["points"].size();
+    float course = 0;
+    for (int k = 0; k < n; k++) course += length(crowd_pt(race_place(r, k + 1)) - crowd_pt(race_place(r, k)));
+    ImGui::TextDisabled("%.0f m long", course);
+    int seconds = (int)r.value("seconds", 60.0f);
+    ImGui::SetNextItemWidth(-110);
+    if (ImGui::InputInt("Seconds", &seconds, 5, 30)) r["seconds"] = std::clamp(seconds, 5, 3600);
+    if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+    float radius = r.value("radius", 3.0f);
+    ImGui::SetNextItemWidth(-110);
+    if (ImGui::SliderFloat("Point size", &radius, 1, 10, "%.1f m")) r["radius"] = radius;
+    if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How near a point Ezio has to come.");
+    auto phrase = [&](const char* label, const char* key, const RacePhrase* list, int count) {
+        int id = r.value(key, list[0].id), at = 0;
+        for (int k = 0; k < count; k++) if (list[k].id == id) at = k;
+        ImGui::SetNextItemWidth(-110);
+        if (ImGui::BeginCombo(label, list[at].text)) {
+            for (int k = 0; k < count; k++)
+                if (ImGui::Selectable(list[k].text, k == at)) { r[key] = list[k].id; edits.commit(); }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One of the game's own phrases, shown in the game's language.");
+    };
+    phrase("When won", "won", RACE_WON, IM_ARRAYSIZE(RACE_WON));
+    phrase("When lost", "lost", RACE_LOST, IM_ARRAYSIZE(RACE_LOST));
+    if (ImGui::Button("Show")) {
+        V3 a = crowd_pt(r["start"]), b = a;
+        for (auto& p : r["points"]) {
+            V3 q = crowd_pt(p);
+            a = V3(std::min(a.x, q.x), std::min(a.y, q.y), std::min(a.z, q.z));
+            b = V3(std::max(b.x, q.x), std::max(b.y, q.y), std::max(b.z, q.z));
+        }
+        frame_box(a - V3(4, 4, 0), b + V3(4, 4, 2));
+    }
+    ImGui::SameLine();
+    bool gone = ImGui::Button("Remove");
+    if (!gone && ImGui::CollapsingHeader("Points (X/Y/Z)")) {
+        for (int k = 0; k <= n; k++) {
+            V3 p = crowd_pt(race_place(r, k));
+            ImGui::PushID(k);
+            ImGui::SetNextItemWidth(-60);
+            if (ImGui::InputFloat3("##pt", &p.x, "%.2f")) race_place(r, k) = crowd_json(p);
+            if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+            ImGui::SameLine();
+            if (k) ImGui::Text("%d", k); else ImGui::TextUnformatted("start");
+            ImGui::PopID();
+        }
+    }
+    ImGui::PopID();
+    if (gone) { crowd_sel = crowd_drag = false; race_delete(RACE0 - race_cur, 0); }
+}

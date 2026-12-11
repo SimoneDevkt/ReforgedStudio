@@ -913,6 +913,7 @@ def build(req, log=print, out_root=None, stock=None):
     places = list(req.get("places") or [])
     crowd = req.get("crowd")
     start, rebuild_nav = req.get("player_start"), bool(req.get("rebuild_nav"))     # (new Brotherhood maps)
+    race_specs = req.get("races") or []
     report, warnings = [], []
 
     for k, label in (("regions", "ground/navmesh regions"), ("sculpts", "ground sculpts"), ("routes", "crowd routes")):
@@ -931,7 +932,7 @@ def build(req, log=print, out_root=None, stock=None):
         usable_places, more = stock(usable_places)
         copies = copies + more
 
-    if not moves and not removes and not copies and not usable_places and crowd is None and not start:
+    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs:
         raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
 
     # Resolve library assets when placing
@@ -959,9 +960,13 @@ def build(req, log=print, out_root=None, stock=None):
     taken = templates.shared_ids(game_key, log=log)
     from . import acr, newmap
     new = newmap.base_of(img) if layout == "acb_sp" else None
-    if crowd is not None or start:
+    if crowd is not None or start or race_specs:
         if new is None:
-            raise ValueError("Civilian areas, Ezio's start and rebuilt navigation are for new Studio maps of Brotherhood.")
+            raise ValueError("Civilian areas, races, Ezio's start and rebuilt navigation are for new Studio maps of "
+                             "Brotherhood.")
+    if race_specs:
+        from . import races
+        race_specs = races.settings(race_specs)    # (what's wrong in them said at once)
     world = None
     if layout == "acr_sp":
         world = acr.World(src, img, plain)
@@ -1827,6 +1832,9 @@ def build(req, log=print, out_root=None, stock=None):
         segments = crowds.apply(img, new, crowd, taken, log=log, rebuild_all=rebuild_nav, notes=report, pristine=empty)
         report.append(f"crowd: {segments} linked route segments" + (", navigation rebuilt" if rebuild_nav else ""))
 
+    if race_specs:
+        races.apply(img, new, race_specs, taken, log=log)
+
     # AC2 engine safety warnings
     if max_cell_objs > CELL_OBJ_WARN:
         warnings.append(f"largest cell has {max_cell_objs} objects (AC2 safe ceiling ~10,000)")
@@ -1847,6 +1855,8 @@ def build(req, log=print, out_root=None, stock=None):
     forge_write.write(dest, img)
     if crowd is not None:
         report.append(crowds.verify(dest, crowd))
+    if race_specs:
+        report.append(races.verify(dest, race_specs))
     if start and max(abs(a - b) for a, b in zip(newmap.player_start(dest), start)) > 1e-3:
         raise ValueError("Ezio's start does not read back.")
 

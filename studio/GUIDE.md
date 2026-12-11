@@ -156,6 +156,13 @@ With the singleplayer folder set:
   - The build works out where people can walk from the collision, in the 32 m squares the groups are in. A route that
     hits something is narrowed or taken round it (the build's report says so); with no way round, the build says
     between which points.
+* **A race on a new Brotherhood map**: in **Map**, **+ New race**, then click the ground: first the start, then the
+  points to run through, in order; **Enter** ends. In the game, walking into the start begins the countdown and shows
+  the points one at a time; reach the last one in time to win. Won or lost, 5 seconds later the start is back.
+  - In the viewport, drag the points to move them; drag a small point between two to add one; **Delete** removes the
+    chosen one (the start: the whole race). **+ Points** adds more at the end.
+  - In **Map**: the seconds, the points' size, and the messages when won and lost (the game's own phrases, in its
+    language). A race that can't be built is red in the list.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like

@@ -616,6 +616,16 @@ struct App {
     void crowd_delete();
     void crowd_draw(ImDrawList* dl);
     void ui_crowd();
+    // races (race.inc)
+    int race_cur = 0;                             // the race shown in the Map panel
+    json* races();
+    json* race_of(int zone);
+    void race_press();
+    void race_delete(int zone, int pt);
+    void race_handles(std::vector<CrowdHandle>& out);
+    void race_lines(std::vector<LineVert>& rl);
+    std::string race_label(const CrowdHandle& h, unsigned& col);
+    void ui_race();
     // the navmesh a build would make (engine navpreview.py), shown on new Brotherhood maps
     struct NavPreview {
         bool loading = false, loaded = false;
@@ -748,7 +758,7 @@ struct App {
         sel_region = -1;
         drawing_region = scattering = false;
         crowd_pick = -1;
-        crowd_zone = 0;
+        crowd_zone = race_cur = 0;
         crowd_sel = crowd_drag = false;
         crowd_draft.clear();
         { bool was = navp.loading; navp = NavPreview(); navp.loading = was; }
@@ -2003,7 +2013,7 @@ struct App {
             req["regions"].empty() && req["nav_areas"].empty() && req["routes"].empty() &&
             req["climbable"].empty() && req["climbable_outside"].empty() && req["sculpts"].empty() &&
             !req.contains("map_settings") && !req.contains("spawns") && !req.contains("boundaries") && !req.contains("crowd") &&
-            !req.contains("player_start")) {
+            !req.contains("player_start") && !req.contains("races")) {
             status = "Nothing to build: no moved, removed, copied or placed objects, no ground raised / lowered, "
                      "no navmesh or crowd route edits, no map settings";
             return false;
@@ -7249,6 +7259,7 @@ void App::draw_viewport() {
             rl.push_back({c, col});
             rl.push_back({c + V3(0, 0, 6), col});
         }
+        if (map_has_crowd()) race_lines(rl);
         if (map_has_crowd() && edits.cur.map.contains("crowd")) for (const auto& settings : edits.cur.map["crowd"]) {
             const auto& b = settings["bounds"];
             float x0 = b[0].get<float>(), y0 = b[1].get<float>(), x1 = b[2].get<float>(), y1 = b[3].get<float>();
@@ -10346,6 +10357,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 // the Map panel and the map-wide gameplay edits (App's own code)
 #include "mapedit.inc"
 #include "crowd.inc"
+#include "race.inc"
 // the Characters workspace
 #include "charui.inc"
 // the first-run setup

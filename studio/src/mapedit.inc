@@ -175,6 +175,7 @@ void App::ui_map_panel() {
             if (ImGui::InputFloat3("X/Y/Z##start", xyz, "%.2f")) p = {xyz[0], xyz[1], xyz[2]};
             if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
         }
+        ui_race();
         ui_crowd();
         ImGui::End();
         return;
