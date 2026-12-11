@@ -150,6 +150,9 @@ With the singleplayer folder set:
     **Delete** removes the chosen one.
   - In **Map**, each group's number of people (about: the game decides who appears), standing or walking, men or women,
     its spread, or its route's width, loop and direction. **Duplicate** copies a group beside it.
+  - **View > Navmesh** (**N**) shows or hides where people will be able to walk, before building: round the groups and
+    where the camera looks (**Shift+N**: there, now). It follows your changes. Blue: the ground; red: its edges; orange:
+    drops; yellow: a route as the build will change it. A group that can't be built is red in the list.
   - The build works out where people can walk from the collision, in the 32 m squares the groups are in. A route that
     hits something is narrowed or taken round it (the build's report says so); with no way round, the build says
     between which points.

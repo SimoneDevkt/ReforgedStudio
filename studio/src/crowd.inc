@@ -274,6 +274,70 @@ void App::crowd_draw(ImDrawList* dl) {                // the handles, over the s
     dl->PopClipRect();
 }
 
+const json* App::navp_group(int group) const {
+    if (navp.loaded && show_navp)
+        for (auto& g : navp.groups)
+            if (g.value("group", -1) == group) return &g;
+    return nullptr;
+}
+
+void App::navp_tick() {                               // the preview made again when the map has changed
+    if (!show_navp || !map_has_crowd() || navp.loading || !engine.running() || engine.busy()) return;
+    double now = ImGui::GetTime();
+    if (navp.moved) { navp.at = placement_point(); navp.moved = false; navp.key.clear(); navp.next = 0; }
+    if (now < navp.next || ImGui::IsMouseDown(ImGuiMouseButton_Left)) return;
+    navp.next = now + 1.5;
+    json req = edits.request(false);
+    req.erase("groups");
+    std::string key = req.dump();
+    if (key == navp.key) return;
+    navp.key = key;
+    navp.loading = true;
+    std::string archive = scene->archive;
+    engine.request("nav_preview", {{"archive", archive}, {"request", req}, {"at", {navp.at.x, navp.at.y}}},
+                   [this, archive](bool ok, const json& r, const std::string& e) {
+        navp.loading = false;
+        if (!scene || scene->archive != archive) return;
+        navp.error = ok ? "" : e;
+        if (!ok) { add_log("navmesh preview: " + e); return; }
+        navp.loaded = true;
+        navp.tris.clear();
+        navp.lines.clear();
+        navp.cells = r.value("cells", 0);
+        navp.groups = r.value("groups", json::array());
+        const V3 up(0, 0, 0.12f);
+        for (auto& t : r["tris"])
+            for (int k = 0; k < 3; k++) {
+                V3 p(t[3 * k], t[3 * k + 1], t[3 * k + 2]), q(t[3 * ((k + 1) % 3)], t[3 * ((k + 1) % 3) + 1], t[3 * ((k + 1) % 3) + 2]);
+                navp.tris.push_back({p + up, rgba(0.1f, 0.7f, 1, 0.4f)});
+                navp.lines.push_back({p + up, rgba(0.4f, 0.9f, 1, 0.22f)});
+                navp.lines.push_back({q + up, rgba(0.3f, 0.85f, 1, 0.18f)});
+            }
+        for (const char* kind : {"walls", "drops"})
+            for (auto& l : r[kind]) {
+                uint32_t c = kind[0] == 'w' ? rgba(1, 0.25f, 0.25f, 0.95f) : rgba(1, 0.65f, 0.15f, 0.95f);
+                navp.lines.push_back({V3(l[0], l[1], l[2]) + up, c});
+                navp.lines.push_back({V3(l[3], l[4], l[5]) + up, c});
+            }
+        for (auto& g : navp.groups) {                 // a route the build changes: as it will be, in yellow
+            auto path = g.value("path", json::array());
+            size_t n = path.size();
+            for (size_t k = 0; n > 1 && k + (g.value("closed", false) ? 0 : 1) < n; k++) {
+                uint32_t c = rgba(1, 0.95f, 0.25f, 1);
+                navp.lines.push_back({crowd_pt(path[k]) + V3(0, 0, 0.25f), c});
+                navp.lines.push_back({crowd_pt(path[(k + 1) % n]) + V3(0, 0, 0.25f), c});
+            }
+        }
+        status = "Navmesh shown: " + std::to_string(navp.tris.size() / 3) + " triangles in " + std::to_string(navp.cells) + " cell(s) of 32 m";
+    });
+}
+
+void App::navp_draw() {
+    if (!show_navp || !map_has_crowd() || !navp.loaded) return;
+    renderer.draw_tris(navp.tris, false);
+    renderer.draw_lines(navp.lines, false);
+}
+
 void App::ui_crowd() {                                // the Map panel's civilians
     ImGui::SeparatorText("Civilians");
     auto button = [&](const char* label, int tool, const char* tip) {
@@ -287,6 +351,14 @@ void App::ui_crowd() {                                // the Map panel's civilia
     ImGui::SameLine();
     button("+ People walking", -6, "Then click the points of their route. Enter ends it; a click on the first point closes it into a loop.");
     ImGui::TextDisabled("In the viewport: drag the points, Delete removes one.");
+    if (ImGui::Checkbox("Show the navmesh (N)", &show_navp) && show_navp) navp.moved = true;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where people will be able to walk, round the groups and where the camera looks:\n"
+                                                  "blue the ground, red its edges, orange drops, yellow a route the build changes.\n"
+                                                  "Shift+N: round where the camera looks now.");
+    if (show_navp) {
+        if (navp.loading) { ImGui::SameLine(); ImGui::TextDisabled("working it out..."); }
+        else if (!navp.error.empty()) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 0.4f, 0.35f, 1), "failed"); if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", navp.error.c_str()); }
+    }
     json* zs = crowd_zones();
     if (!zs) return;
     json& zones = *zs;
@@ -295,10 +367,16 @@ void App::ui_crowd() {                                // the Map panel's civilia
         const json& z = zones[i];
         bool still = z.value("spawn_only", false);
         std::string t = std::to_string(i + 1) + ".  " + std::to_string(crowd_people(z)) + (still ? " standing" : " walking");
-        std::string bad = crowd_problem(z);
+        std::string bad = crowd_problem(z), will;
+        if (const json* g = navp_group(i)) {
+            if (bad.empty() && g->contains("error")) bad = (*g)["error"].get<std::string>();
+            will = g->value("said", std::string());
+        }
+        if (!will.empty()) t += "  *";
         if (!bad.empty()) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.35f, 1));
         if (ImGui::Selectable((t + "##crowd" + std::to_string(i)).c_str(), i == crowd_zone)) crowd_zone = i;
-        if (!bad.empty()) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) ImGui::SetTooltip("It can't be built: %s.", bad.c_str()); }
+        if (!bad.empty()) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) ImGui::SetTooltip("It can't be built: %s", bad.c_str()); }
+        else if (!will.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("In the build, %s (the yellow line).", will.c_str());
     }
     ImGui::Separator();
     json& z = zones[crowd_zone];

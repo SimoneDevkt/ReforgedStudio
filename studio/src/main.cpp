@@ -616,6 +616,21 @@ struct App {
     void crowd_delete();
     void crowd_draw(ImDrawList* dl);
     void ui_crowd();
+    // the navmesh a build would make (engine navpreview.py), shown on new Brotherhood maps
+    struct NavPreview {
+        bool loading = false, loaded = false;
+        std::vector<LineVert> tris, lines;
+        json groups = json::array();              // per civilian group: what the build would do to its route, or its error
+        std::string key, error;                   // the request it was made from
+        double next = 0;                          // when to look again whether the map has changed
+        bool moved = false;                       // "round here" asked
+        V3 at;
+        int cells = 0;
+    } navp;
+    bool show_navp = false;
+    void navp_tick();
+    void navp_draw();
+    const json* navp_group(int group) const;
     std::vector<V3> draft;                        // its corners so far
     int sel_region = -1;                          // the ground area shown in the Inspector (edits.cur.regions)
     bool shots_mode = false, ground_only = false;   // ground_only: draw only ground objects (holes show); shots_mode: --shots <archive> <folder> x y z dist, a ring of views round a point
@@ -736,6 +751,7 @@ struct App {
         crowd_zone = 0;
         crowd_sel = crowd_drag = false;
         crowd_draft.clear();
+        { bool was = navp.loading; navp = NavPreview(); navp.loading = was; }
         scatter_pal.clear();
         draft.clear();
         navv = NavView();
@@ -1052,7 +1068,7 @@ struct App {
         return {{"show_collision", show_collision}, {"show_markers", show_markers}, {"show_volumes", show_volumes},
                 {"show_labels", show_labels}, {"show_removed", show_removed}, {"alpha_clip", alpha_clip},
                 {"show_climb", show_climb}, {"show_blend", show_blend}, {"show_nav", show_nav},
-                {"show_waypoints", show_waypoints}, {"show_routes", show_routes}, {"fov", fov}, {"cam_speed", cam.speed},
+                {"show_navp", show_navp}, {"show_waypoints", show_waypoints}, {"show_routes", show_routes}, {"fov", fov}, {"cam_speed", cam.speed},
                 {"brush_r", brush_r}, {"brush_h", brush_h}, {"attach_span", attach_span}, {"carry_ground", carry_ground},
                 {"snap", snap}, {"snap_move", snap_move}, {"snap_turn", snap_turn}, {"gizmo_local", gizmo_local},
                 {"all_axes", all_axes}, {"live_follow_dist", live_follow_dist}, {"lib_hide_ground", lib_hide_ground},
@@ -1076,7 +1092,7 @@ struct App {
         b("show_collision", show_collision); b("show_markers", show_markers); b("show_volumes", show_volumes);
         b("show_labels", show_labels); b("show_removed", show_removed); b("alpha_clip", alpha_clip);
         b("show_climb", show_climb); b("show_blend", show_blend); b("show_nav", show_nav);
-        b("show_waypoints", show_waypoints); b("show_routes", show_routes); b("carry_ground", carry_ground);
+        b("show_navp", show_navp); b("show_waypoints", show_waypoints); b("show_routes", show_routes); b("carry_ground", carry_ground);
         b("tg_restore", tg_restore);
         b("snap", snap); b("gizmo_local", gizmo_local); b("all_axes", all_axes); b("lib_hide_ground", lib_hide_ground);
         fl("fov", fov); fl("cam_speed", cam.speed); fl("brush_r", brush_r); fl("brush_h", brush_h);
@@ -4976,6 +4992,11 @@ void App::ui_menu() {
         ImGui::MenuItem("Spawn labels", nullptr, &show_labels);
         ImGui::MenuItem("Removed objects (red)", nullptr, &show_removed);
         ImGui::MenuItem("Alpha cut-outs (leaves, fences)", nullptr, &alpha_clip);
+        if (map_has_crowd()) {
+            ImGui::Separator();
+            if (ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
+            if (ImGui::MenuItem("Navmesh round here", "Shift+N")) { show_navp = navp.moved = true; }
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("Whole map", "Home", false, scene != nullptr)) frame_all();
         if (ImGui::MenuItem("Frame selection", "F", false, !selection.empty())) frame_selection();
@@ -6336,7 +6357,7 @@ void App::ui_viewport() {
             ImGui::EndPopup();
         }
     }
-    bool shown = show_collision || show_climb || show_nav || show_waypoints || show_routes || show_volumes;
+    bool shown = show_navp && map_has_crowd() || show_collision || show_climb || show_nav || show_waypoints || show_routes || show_volumes;
     if (tool("Show", shown, "What the viewport draws: collision, climbing, blend groups' slots, the navmesh, markers...")) ImGui::OpenPopup("showmenu");
     if (ImGui::BeginPopup("showmenu")) {
         ImGui::MenuItem("Collision (wireframe)", "C", &show_collision);
@@ -6344,6 +6365,7 @@ void App::ui_viewport() {
         if (map_has_blend()) {
             if (ImGui::MenuItem("Blend groups' NPC slots", nullptr, &show_blend) && show_blend) load_blend();
         }
+        if (map_has_crowd() && ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
         if (map_has_nav()) {
             if (ImGui::MenuItem("The crowds' navmesh", nullptr, &show_nav) && show_nav) load_nav();
             if (ImGui::MenuItem("Navmesh waypoints and links", nullptr, &show_waypoints) && show_waypoints) load_nav();
@@ -7255,6 +7277,7 @@ void App::draw_viewport() {
         }
         renderer.draw_lines(rl, true);
     }
+    navp_draw();
     ms_draw();                                        // the shown mode's boundaries and zones
     // the last build's holes: a short post at each, seen through everything
     if (show_holes && !plug_tris.empty()) renderer.draw_tris(plug_tris, false);   // the plugged holes
@@ -7282,6 +7305,10 @@ void App::shortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_F5) && scene && !workspace && !tg_state && !engine.busy()) test_in_game();
     if (!scene) return;
     if (crowd_keys()) return;
+    if (map_has_crowd() && !ctrl && ImGui::IsKeyPressed(ImGuiKey_N, false)) {
+        show_navp = io.KeyShift || !show_navp;
+        if (show_navp) navp.moved = true;
+    }
     if (scattering && ImGui::IsKeyPressed(ImGuiKey_Escape)) { start_scatter(); return; }
     if (!workspace && !ctrl && ImGui::IsKeyPressed(ImGuiKey_P)) { start_scatter(); return; }
     if (sculpting) {
@@ -10279,6 +10306,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         const char* where = "the engine's replies";
         try {
             app.engine.poll();
+            app.navp_tick();
             app.finish_loading();
 
             ImGui_ImplDX11_NewFrame();
