@@ -49,7 +49,7 @@ Generation, for whole grid cells (`cells`, or the cells a `box` touches; each mu
 """
 import heapq
 import math
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 
 import numpy as np
 
@@ -393,6 +393,7 @@ class Gen:
                     max(x for x, _y in corners) + s, max(y for _x, y in corners) + s)
         self.report = Counter()
         self.new = None                   # navcut.Blockers of what was added (regenerate_under): routes through it untied
+        self.keep_area = 0                # region parts of this many squares or more stay too (0: not for their size)
         self.keep = []                    # world points (x, y, z) whose walkable part stays even if closed in
 
     def in_region(self, x, y):
@@ -444,7 +445,52 @@ class Gen:
                     a, b = f(i), f(j)
                     if a != b:
                         par[a] = b
-        return np.array([f(i) for i in range(G.n)])
+        return self._one_storey(np.array([f(i) for i in range(G.n)]))
+
+    def _one_storey(self, pid):
+        """Pieces with two samples over one square (a stair and the floor above it, of one body) parted: a piece is
+        a single layer."""
+        G = self.G
+        members = defaultdict(list)
+        for i in np.nonzero(self.alive)[0]:
+            members[int(pid[i])].append(int(i))
+        # a body merged of many objects (ac2editor scenebuild): cut along 16 m squares, or one piece has triangles by
+        # the thousand (stock: 758 at most)
+        for root, group in list(members.items()):
+            if self.md.entities[int(G.e[group[0]])].name.startswith("AC2_MergedCol"):
+                del members[root]
+                squares = defaultdict(list)
+                for i in group:
+                    squares[(int(G.gx[i]) // 32, int(G.gy[i]) // 32)].append(i)
+                for part in squares.values():
+                    for i in part:
+                        pid[i] = part[0]
+                    members[part[0]] = part
+        n = 0
+        for group in members.values():
+            if len({(int(G.gx[i]), int(G.gy[i])) for i in group}) == len(group):
+                continue
+            left = set(group)
+            for start in group:
+                if start not in left:
+                    continue
+                left.discard(start)
+                pid[start] = start
+                over = {(int(G.gx[start]), int(G.gy[start]))}
+                queue = deque([start])
+                while queue:
+                    i = queue.popleft()
+                    for j in G.nb[i]:
+                        j = int(j)
+                        if j in left and (int(G.gx[j]), int(G.gy[j])) not in over:
+                            left.discard(j)
+                            pid[j] = start
+                            over.add((int(G.gx[j]), int(G.gy[j])))
+                            queue.append(j)
+                n += 1
+        if n:
+            self.report["pieces of bodies with storeys"] = n
+        return pid
 
     def components(self):
         """Region components over every link; keep those touching the stock navmesh across the region's edge (else
@@ -488,6 +534,8 @@ class Gen:
         bench = {r for i, r in zip(range(G.n), root) if self.alive[i] and "AIComponent" in
                  self.md.entities[G.e[i]].components}
         keep |= bench
+        if self.keep_area:
+            keep |= {r for r, n in sizes.items() if n >= self.keep_area}
         # the parts NPCs are placed on: a blend group's slots (a merchant behind his counter, closed in by the stall)
         held = set()
         for x, y, z in self.keep:

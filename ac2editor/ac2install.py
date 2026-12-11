@@ -99,7 +99,7 @@ def install(path, log=None, game="AC2"):
         raise RuntimeError(f"{prof.title} is running ({prof.exe_name}) - close it before installing")
     name = os.path.basename(path)
     dest = os.path.join(live_dir(game), name)
-    if not os.path.exists(dest):
+    if not os.path.exists(dest) and not os.path.exists(original_of(name, game=game)):     # (but for a new map)
         raise FileNotFoundError(f"{prof.title} has no {name} in {live_dir(game)}")
     keep_original(name, log=log, game=game)
     _copy(path, dest)

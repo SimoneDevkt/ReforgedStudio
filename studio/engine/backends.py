@@ -8,6 +8,7 @@ build+verify, install/restore, and live status.
 instead of hardcoding per-game `if` branches.
 """
 import os
+import re
 import sys
 
 import numpy as np
@@ -97,6 +98,12 @@ class Backend:
         raise RuntimeError(f"Status is not supported for {self.profile().short} maps")
 
 
+EFFECTS = "Animus effects"      # (as FAR)
+OFF = "Switched off"            # (as FAR) what the game doesn't draw at first: flags of shops not yet bought, blockers of light
+GRID = bytes.fromhex("d092f52e")    # the material of the white grid the Animus walls bring up (GFX_WhiteRoom_BlockConstruct)
+FAR = " (seen from afar)"     # (main.cpp knows it: records named so start hidden)
+
+
 class ScimitarSPBackend(Backend):
     """Native Scimitar v25 singleplayer backend (AC2, ACB, ...)."""
 
@@ -146,11 +153,12 @@ class ScimitarSPBackend(Backend):
                 if base not in seen_sizes or seen_sizes[base] != sz:
                     out.append(dict(
                         path=ap,
-                        title=f"{title_fn(ap)} [original]",
-                        source=f"{prof.title} original backup ({base})",
+                        title=f"{title_fn(ap)} [original]" if base in seen_sizes else title_fn(ap),
+                        source=(f"{prof.title} original backup ({base})" if base in seen_sizes
+                                else f"{prof.title}: not in the game yet ({base})"),
                         kind=self.kind,
                         section=section,
-                        tag=f"{prof.short} orig",
+                        tag=f"{prof.short} orig" if base in seen_sizes else f"{prof.short} new",
                         game=prof.game,
                         edition=prof.edition,
                         library=False,
@@ -159,13 +167,43 @@ class ScimitarSPBackend(Backend):
 
     def open_map(self, path, title_fn, log=print):
         md = ac2data.load(path, log=log, layout=self.layout)
-        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout)
-        meta = self.open_meta(path, title_fn(path), cache, md.skipped)
-        # Dynamically hide far low-LOD FakeCell stand-in quadtree cells (>= level0_cap: 256 / 1024 / 4096)
+        if any(e.name == "VRR_Ground_Floor" for e in md.entities):     # (the VR Room and the maps made from it: what
+            #                                                            its scripts and effects make, nowhere by itself)
+            md.entities[:] = [e for e in md.entities if not ac2data.VR_MADE.match(e.name)]
+        # The cell around all the others holds the low-detail stand-ins seen from afar (over the detailed cells, they
+        # flicker) - and what is as large as the map: the Villa's whole ground. The stand-ins go to a record of their
+        # own, which the app starts hidden.
+        for e in md.entities:
+            if "VisualOff" in e.components and e.mesh is not None:
+                if e.shapes:            # (only its collision is there: the Apennines' roads, drawn, floated over the real ones)
+                    e.mesh = None
+                else:
+                    e.record = OFF
+            if e.mesh in md.mesh_extra and GRID in md.mesh_extra[e.mesh][2]:
+                e.record = EFFECTS
         qcap = ac2data.quadtree_level0_cap(path)
         if qcap > 0:
-            meta["capabilities"]["fake_cell_min"] = qcap
+            for e in md.entities:
+                if e.record.startswith("Cell") and e.record[4:9].isdigit() and int(e.record[4:9]) >= qcap and (
+                        "LargeMeshChunk (coarse)" in e.components
+                        or e.mesh in md.meshes and (self._stand_in(e.name, md.meshes[e.mesh][0]) or self._bare(md, e.mesh))):
+                    e.record += FAR
+        cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout + "_far6")
+        meta = self.open_meta(path, title_fn(path), cache, md.skipped)
+        meta["capabilities"]["fake_cell_min"] = 0
         return meta
+
+    @staticmethod
+    def _bare(md, mesh):
+        """Whether a model is tall and without any picture: helpers the game doesn't draw (a cage 112 m high over the Villa)."""
+        pics = [md.materials.get(m, (None, None))[1] for m in md.mesh_extra[mesh][2] if m]
+        z = md.meshes[mesh][1][:, 2]
+        return not any(pics) and float(z.max() - z.min()) > 30
+
+    @staticmethod
+    def _stand_in(name, mesh):
+        """By their names (AC2's have none but for a few: its stand-ins are coarse chunks)."""
+        return bool(re.search(r"fake|matte|nullmesh|_LOD[1-9]", f"{name} {mesh}", re.I))
 
     def climb_data(self, path, log=print):
         return ac2data.climb_data(path, log=log, layout=self.layout)
@@ -267,6 +305,12 @@ class ACBSPBackend(ScimitarSPBackend):
     edition = "SP"
     kind = "acb_sp"
     layout = "acb_sp"
+
+    def open_meta(self, path, title, cache, skipped):
+        from ac2editor import newmap
+        meta = super().open_meta(path, title, cache, skipped)
+        meta["capabilities"]["crowd"] = newmap.is_new_archive(path)
+        return meta
 
 
 class AC3Backend(Backend):

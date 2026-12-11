@@ -139,6 +139,30 @@ With the singleplayer folder set:
   Cappadocia, the Animus island, the memory sequences ...) are listed in the same part as *Revelations: ...*. Choose
   one and its models come in with their textures, their own collision and their own climb edges (Masyaf: 560 models,
   read in seconds). Models only Revelations' shared DataPC.forge holds are not listed.
+* **A brand-new Brotherhood map**: **File > New map (Brotherhood)**. Pick a name (the game's map menu lists only these)
+  and **Create**: an empty floor under Rome's sky opens. Place models from the Library, **Build** and **Install**, then
+  load it in the game from its map menu, under that name.
+* **Ezio's start on a new Brotherhood map**: in **Map**, **Pick on the map** then click the ground where Ezio should
+  appear (the magenta mark).
+* **Civilians on a new Brotherhood map**: in **Map**, **+ People standing** then click the ground (a group a click), or
+  **+ People walking** then click the points of their route: **Enter** ends it, a click on the first point makes a loop.
+  - In the viewport, drag the points (and Ezio's start) to move them; drag a small point between two to add one;
+    **Delete** removes the chosen one.
+  - In **Map**, each group's number of people (about: the game decides who appears), standing or walking, men or women,
+    its spread, or its route's width, loop and direction. **Duplicate** copies a group beside it.
+  - **View > Navmesh** (**N**) shows or hides where people will be able to walk, before building: round the groups and
+    where the camera looks (**Shift+N**: there, now). It follows your changes. Blue: the ground; red: its edges; orange:
+    drops; yellow: a route as the build will change it. A group that can't be built is red in the list.
+  - The build works out where people can walk from the collision, in the 32 m squares the groups are in. A route that
+    hits something is narrowed or taken round it (the build's report says so); with no way round, the build says
+    between which points.
+* **A race on a new Brotherhood map**: in **Map**, **+ New race**, then click the ground: first the start, then the
+  points to run through, in order; **Enter** ends. In the game, walking into the start begins the countdown and shows
+  the points one at a time; reach the last one in time to win. Won or lost, 5 seconds later the start is back.
+  - In the viewport, drag the points to move them; drag a small point between two to add one; **Delete** removes the
+    chosen one (the start: the whole race). **+ Points** adds more at the end.
+  - In **Map**: the seconds, the points' size, and the messages when won and lost (the game's own phrases, in its
+    language). A race that can't be built is red in the list.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like

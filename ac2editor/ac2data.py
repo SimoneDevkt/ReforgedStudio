@@ -13,6 +13,7 @@ Handles:
 * GuidanceSystem: climb edges (GuidanceObject + CompressPoints) for the viewport's Climbing overlay.
 """
 import os
+import re
 import pickle
 import struct
 import sys
@@ -34,7 +35,7 @@ from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 2
+AC2_CACHE_VERSION = 5
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -71,6 +72,8 @@ B_VISUAL = struct.pack("<I", T_VISUAL)
 B_INERT = struct.pack("<I", T_INERT)
 B_RIGID_BODY = struct.pack("<I", T_RIGID_BODY)
 B_GUIDANCE = struct.pack("<I", T_GUIDANCE)
+B_OUT_OF_BOUNDS = struct.pack("<I", _h("OutOfBoundsComponent"))
+B_LARGE_MESH_CHUNK = struct.pack("<I", 0x132FE22D)         # LargeMeshChunkComponent
 B_GUIDANCE_OBJ = struct.pack("<I", T_GUIDANCE_OBJ)
 B_EDGE_FILTER = struct.pack("<I", T_EDGE_FILTER)
 B_BOUNDING_VOL = struct.pack("<I", T_BOUNDING_VOL)
@@ -321,6 +324,8 @@ def _parse_components(buf):
     vp = buf.find(B_VISUAL)
     if vp >= 0:
         comps.append("Visual")
+        if vp + 5 <= len(buf) and buf[vp + 4] == 0:
+            comps.append("VisualOff")               # (its Active: not drawn, at least at first)
         if vp + 11 <= len(buf) and buf[vp + 5] == 1:
             oid = struct.unpack_from("<I", buf, vp + 7)[0]
             if oid:
@@ -340,6 +345,13 @@ def _parse_components(buf):
 
     if buf.find(B_GUIDANCE) >= 0:
         comps.append("GuidanceSystem")
+    if buf.find(B_OUT_OF_BOUNDS) >= 0:
+        comps.append("OutOfBoundsComponent")
+    cp = buf.find(B_LARGE_MESH_CHUNK)
+    if cp >= 0 and cp + 14 <= len(buf):
+        # A chunk of the map merged into one mesh; with finer ones (their number at +10), the game draws it only from
+        # afar, in their place (LargeMeshComponent::UpdateVisibility, 015ae0f0 in AC2)
+        comps.append("LargeMeshChunk (coarse)" if struct.unpack_from("<I", buf, cp + 10)[0] else "LargeMeshChunk")
     if buf.find(B_BOUNDING_VOL) >= 0:
         comps.append("BoundingVolume")
     if buf.find(B_ENTITY_DESC) >= 0:
@@ -660,6 +672,29 @@ def _parse_guidance_edges(buf, matrix):
     return out
 
 
+def edges_of(archive, uids, layout=None):
+    """{uid: [(a, b, n0, n1, type)]}: the climbing edges Entities of a map hold, in their own frame."""
+    ap = os.path.abspath(archive)
+    layout = layout or detect_layout(ap) or "ac2"
+    mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    out = {}
+    with Forge(ap) as f:
+        for rec in f.records:
+            if rec.name == "GlobalMetaFile" or len(out) == len(uids):
+                continue
+            d, first = decompress_record(f.read(rec))
+            if d is None:
+                continue
+            for oid, _name, kind, body in walk_record(d, first):
+                uid = _uid_bytes(oid)
+                if kind == T_ENTITY and uid in uids and uid not in out and len(body) >= mat_off + 64:
+                    edges = _parse_guidance_edges(body[mat_off + 64:], np.eye(4))
+                    if edges:
+                        n = lambda v: v / max(float(np.linalg.norm(v)), 1e-9)  # noqa: E731
+                        out[uid] = [(a, b, n(n0), n(n1), sub) for a, b, n0, n1, sub in edges]
+    return out
+
+
 def load(archive, use_cache=True, log=print, layout=None):
     """Read an AC2 / ACB SP .forge archive into a standard ac3editor.mapdata.MapData (cached under <workspace>/cache/)."""
     ap = os.path.abspath(archive)
@@ -788,6 +823,10 @@ def _runs(flags):
     return out
 
 
+# what the VR Room's scripts and effects make (its maps, and those made from it): in the files at 0, 0 but not in the map
+VR_MADE = re.compile(r"(GFX_.*|VRR_House_\d+_01A)$")
+
+
 def climb_data(archive, log=lambda *_a: None, layout=None):
     """Climbing overlay data for an AC2 / ACB SP map in the exact format studio/engine/climbview.py returns."""
     ap = os.path.abspath(archive)
@@ -818,7 +857,7 @@ def climb_data(archive, log=lambda *_a: None, layout=None):
                     sr = _parse_shape(body, want_materials=True)
                     if sr is not None and sr[3] is not None:
                         shape_mats[uid] = (sr[3], sr[4])
-                elif kind == T_ENTITY and len(body) >= mat_off + 64 and body[:2] == UID_MARK:
+                elif kind == T_ENTITY and len(body) >= mat_off + 64 and body[:2] == UID_MARK and not VR_MADE.match(name):
                     m = struct.unpack_from("<16f", body, mat_off)
                     if not _plausible_matrix(m):
                         continue

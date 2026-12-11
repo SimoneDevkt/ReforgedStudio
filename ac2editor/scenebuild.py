@@ -34,7 +34,10 @@ from ac3editor import climb, materials as ac3_materials, mopp, scenebuild as ac3
 from ac3editor.workspace import WORK  # noqa: E402
 from . import ac2data, templates  # noqa: E402
 
-HELPER_MATERIALS = ("blendstatic", "ShadeBall", "Lock_disable")
+HELPER_MATERIALS = ("blendstatic", "ShadeBall", "Lock_disable",
+                    # the Animus walls round a map (effects of their own game: elsewhere, solid white walls) and debug
+                    # markers - the app's NOT_DRAWN list (main.cpp)
+                    "DominationBorder", "AC2MP_Oob", "OutOfMemory_Wall", "GFX_Debug_Global", "GFX_Group_Selection")
 PART_BUDGET = 40000          # vertex budget before UV-fix duplication (AC2 16-bit index cap: 65,535)
 COL_MERGE_VERT_BUDGET = 55000  # collision vertex budget per merged per-cell MeshShape (< 65,535)
 MERGE_PHYSICS_THRESHOLD = 64   # auto-enable per-cell static collision merging above this many solid placements
@@ -908,6 +911,9 @@ def build(req, log=print, out_root=None, stock=None):
     removes = list(req.get("removes") or [])
     copies = list(req.get("copies") or [])
     places = list(req.get("places") or [])
+    crowd = req.get("crowd")
+    start, rebuild_nav = req.get("player_start"), bool(req.get("rebuild_nav"))     # (new Brotherhood maps)
+    race_specs = req.get("races") or []
     report, warnings = [], []
 
     for k, label in (("regions", "ground/navmesh regions"), ("sculpts", "ground sculpts"), ("routes", "crowd routes")):
@@ -926,7 +932,7 @@ def build(req, log=print, out_root=None, stock=None):
         usable_places, more = stock(usable_places)
         copies = copies + more
 
-    if not moves and not removes and not copies and not usable_places:
+    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs:
         raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
 
     # Resolve library assets when placing
@@ -952,16 +958,26 @@ def build(req, log=print, out_root=None, stock=None):
             pass
 
     taken = templates.shared_ids(game_key, log=log)
+    from . import acr, newmap
+    new = newmap.base_of(img) if layout == "acb_sp" else None
+    if crowd is not None or start or race_specs:
+        if new is None:
+            raise ValueError("Civilian areas, races, Ezio's start and rebuilt navigation are for new Studio maps of "
+                             "Brotherhood.")
+    if race_specs:
+        from . import races
+        race_specs = races.settings(race_specs)    # (what's wrong in them said at once)
     world = None
     if layout == "acr_sp":
-        from . import acr
         world = acr.World(src, img, plain)
     if world is not None and not usable_places:    # (no new object: no template needed)
         info = dict.fromkeys(("solid_t", "vis_t", "opaque_t", "alpha_t", "blend_t", "tex_fmt", "cell_template_rec"))
         info.update(grid=world.grid(), extra_rows={}, ext_links={},
                     rec_of={templates.record_name(sf): i for i, sf in enumerate(img.files)})
     else:
-        info = templates.discover_world(img, plain, taken, log=log, layout=layout, grid=world.grid() if world else None)
+        info = templates.discover_world(img, plain, taken, log=log, layout=layout,
+                                        grid=world.grid() if world else newmap.GRID if new else None,
+                                        lent=(lambda: acr.lent_templates(src, log, layout)) if world or new else None)
     grid = info["grid"]
     solid_t = info["solid_t"]
     vis_t = info["vis_t"]
@@ -975,7 +991,7 @@ def build(req, log=print, out_root=None, stock=None):
 
     # Fast fresh 32-bit ID allocator (avoids DataPC.forge IDs and any 4-byte pattern in the source archive)
     everything = b"".join(d for _, d, _, _ in plain.values())
-    cand = [0x7AC40000]
+    cand = [new << 16 | 0x1000 if new else 0x7AC40000]      # (a new map's own: two in the game must not share them)
     seen_hi = {}
 
     def excluded(hi):
@@ -1089,6 +1105,9 @@ def build(req, log=print, out_root=None, stock=None):
             return blob
         sizer = sizer or acr.Sizer(world, fresh)
         out, rows_ = sizer.entity(blob, b0, size)
+        if sizer.partial:
+            n_ = struct.unpack_from("<I", blob, 8)[0]
+            warnings.append(f"{bytes(blob[12:12 + n_]).decode('latin-1')}: resized, but its lights and effects keep their size")
         ce = edit_of(ce_cell)
         for did, dep, dri in rows_:
             ce["deps"].append([did, dep])
@@ -1114,15 +1133,15 @@ def build(req, log=print, out_root=None, stock=None):
                 if why:
                     raise ValueError(why)
                 matrix, size = acr.split_size(acr.matrix_of(blob[b0_ - 10:]), mv["matrix"])
-                if is_inline and size != 1.0:
-                    raise ValueError("an object inside a group can't be resized")
                 new = acr.edit_blob(blob, b0_, matrix)
-                dst = world.cell_at(acr.center(bytes(new[b0_ - 10:])), cno)
+                dst = cno if is_inline else world.cell_at(acr.center(bytes(new[b0_ - 10:])), cno)
                 new = resized(dst, new, b0_, size)
             except (ValueError, np.linalg.LinAlgError, struct.error) as exc:
                 warnings.append(f"{nm_}: left where it was ({exc})")
                 continue
-            if size != 1.0 and dst == cno:
+            if size != 1.0 and is_inline:
+                edit_of(cno).setdefault("inline_bodies", {})[uid] = bytes(new[b0_ - 10:])
+            elif size != 1.0 and dst == cno:
                 edit_of(cno).setdefault("replaced", {})[uid] = new
                 moved_out.append(dict(uid=uid, matrix=list(mv["matrix"]), cell=cno, inline=False))
                 continue
@@ -1660,7 +1679,7 @@ def build(req, log=print, out_root=None, stock=None):
             if world is not None:
                 imoves, irems = ce["inline_moves"].get(oid, {}), ce["inline_removes"].get(oid, set())
                 if imoves or irems:
-                    eb = acr.edit_group(bytes(row[1]), _fields_at(row[1]), imoves, irems)
+                    eb = acr.edit_group(bytes(row[1]), _fields_at(row[1]), imoves, irems, ce.get("inline_bodies"))
                     unmerge_uids |= set(imoves) | set(irems)
                     if eb is None:          # (its last object: the group goes too)
                         emptied.add(oid)
@@ -1797,6 +1816,25 @@ def build(req, log=print, out_root=None, stock=None):
             img, ri, new_links + datafile.compress(table + blob, first_chunk=len(table), pack=True)[4:] + c_tail,
         )
 
+    if crowd is not None or start:
+        from . import crowds
+    if start:
+        start = [float(start[0]), float(start[1]), float(start[2]) + 0.15]      # (on the ground, not through it)
+        newmap.set_player_start(img, start)
+        report.append("Ezio starts at {:.1f}, {:.1f}, {:.1f}".format(*start))
+        if not crowds.solid_below(img, start):
+            warnings.append("nothing solid under Ezio's start: the game starts with a fall")
+    if crowd is not None:
+        crowd = crowds.settings(crowd)           # (apply fits their routes to the ground; verify reads those back)
+        from . import ac2install
+        empty = ac2install.original_of(os.path.basename(src), game_key)      # (the map before any build)
+        empty = forge_write.ArchiveImage.read(empty) if os.path.exists(empty) and not os.path.samefile(empty, src) else None
+        segments = crowds.apply(img, new, crowd, taken, log=log, rebuild_all=rebuild_nav, notes=report, pristine=empty)
+        report.append(f"crowd: {segments} linked route segments" + (", navigation rebuilt" if rebuild_nav else ""))
+
+    if race_specs:
+        races.apply(img, new, race_specs, taken, log=log)
+
     # AC2 engine safety warnings
     if max_cell_objs > CELL_OBJ_WARN:
         warnings.append(f"largest cell has {max_cell_objs} objects (AC2 safe ceiling ~10,000)")
@@ -1815,6 +1853,12 @@ def build(req, log=print, out_root=None, stock=None):
     dest = os.path.join(out_dir, os.path.basename(src))
     log(f"{layout} build: writing {dest}...")
     forge_write.write(dest, img)
+    if crowd is not None:
+        report.append(crowds.verify(dest, crowd))
+    if race_specs:
+        report.append(races.verify(dest, race_specs))
+    if start and max(abs(a - b) for a, b in zip(newmap.player_start(dest), start)) > 1e-3:
+        raise ValueError("Ezio's start does not read back.")
 
     dt = time.time() - t0
     parts_summary = []
@@ -1826,11 +1870,12 @@ def build(req, log=print, out_root=None, stock=None):
         parts_summary.append(f"{len(copied_out)} copied")
     if placed_out:
         parts_summary.append(f"{len(placed_out)} placed")
-    report.append(
-        f"{game_key} build: {', '.join(parts_summary)} across {len(cell_edits)} cell(s)"
-        + (f" ({cells_created} new)" if cells_created else "")
-        + (f"; {total_unmerged} un-merged from MultiInertComponent" if total_unmerged else "")
-    )
+    if parts_summary:
+        report.append(
+            f"{game_key} build: {', '.join(parts_summary)} across {len(cell_edits)} cell(s)"
+            + (f" ({cells_created} new)" if cells_created else "")
+            + (f"; {total_unmerged} un-merged from MultiInertComponent" if total_unmerged else "")
+        )
     if merged_carriers_out:
         report.append(
             f"static physics merged: {len(merged_carriers_out)} carrier rigid body(ies) "

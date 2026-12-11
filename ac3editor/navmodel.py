@@ -169,6 +169,10 @@ class NavWorld:
                         self.rec_ents[rec.name].append(o["body"])
                     if o["type"] == nav.ENTITY and o.get("has_uid") and o["uid"] in nm.flows:
                         raw_f[o["uid"]] = (rec.name, i, o["body"], o.get("name"))
+        self._load_graph(raw_m, raw_f)
+
+    def _load_graph(self, raw_m, raw_f):
+        nav, nm = self.nav, self.nm
         self.managers = {}
         # objects first, then the links between them
         for cell, (rec, i, m, body) in raw_m.items():

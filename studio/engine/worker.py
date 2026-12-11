@@ -17,6 +17,7 @@ log lines (stdout carries only the protocol).
 """
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -326,6 +327,18 @@ def cmd_import_build(a):
     return mapimport.run_child(a["request"], log=log)
 
 
+def cmd_new_map_names(_a):
+    """The names a new Brotherhood map can have: the worlds its map menu lists that have no map."""
+    from ac2editor import newmap
+    return dict(names=list(newmap.slots()))
+
+
+def cmd_new_map(a):
+    """A new, empty Brotherhood map -> its archive."""
+    from ac2editor import newmap
+    return dict(dest=newmap.create(a["name"], log=log))
+
+
 def cmd_assets(a):
     path, metas = library.asset_scene(a["keys"], log=log)
     return dict(cache=path, keys=a["keys"], assets=metas)
@@ -351,6 +364,26 @@ def cmd_nav(a):
     backends.require_cap(path, "navmesh", "Navmesh")
     import navview
     return navview.nav_data(path)
+
+
+_preview = None                       # the preview's child process, while it works
+
+
+def cmd_nav_preview(a):
+    """Where people will be able to walk on a new Brotherhood map as it is edited (navpreview.py, a child process)."""
+    global _preview
+    p = subprocess.Popen([sys.executable, os.path.join(HERE, "navpreview.py")], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    _preview = p
+    out, err = p.communicate(json.dumps(dict(archive=a["archive"], request=a["request"], at=a.get("at"))))
+    try:
+        res = json.loads(out.strip().split("\n")[-1])
+    except ValueError:
+        raise RuntimeError((err.strip().split("\n") or ["no answer"])[-1]) from None
+    if res.get("error"):
+        raise RuntimeError(res["error"])
+    return res
 
 
 def cmd_climb(a):
@@ -493,13 +526,15 @@ def main():
             continue
         rid, cmd = req.get("id"), req.get("cmd")
         if cmd == "quit":
+            if _preview is not None and _preview.poll() is None:
+                _preview.kill()
             send({"id": rid, "ok": True, "result": {}})
             break
         fn = COMMANDS.get(cmd)
         if fn is None:
             send({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})
             continue
-        if cmd == "climb" and _aside(req):
+        if cmd == "nav_preview" or cmd == "climb" and _aside(req):
             threading.Thread(target=_answer, args=(fn, req, rid), daemon=True).start()
         else:
             _answer(fn, req, rid)

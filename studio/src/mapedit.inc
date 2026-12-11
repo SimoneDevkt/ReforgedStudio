@@ -154,6 +154,32 @@ void App::ui_map_panel() {
         ImGui::End();
         return;
     }
+    if (map_has_crowd()) {
+        ImGui::TextUnformatted("Ezio's start");
+        bool own = edits.cur.map.contains("player_start");
+        if (ImGui::Button("Pick on the map##start")) crowd_pick = -4;
+        if (own) {
+            ImGui::SameLine();
+            if (ImGui::Button("Show##start")) {
+                auto& p = edits.cur.map["player_start"];
+                V3 c(p[0].get<float>(), p[1].get<float>(), p[2].get<float>());
+                frame_box(c - V3(4, 4, 0), c + V3(4, 4, 2));
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Back to 0, 0, 0")) { edits.cur.map.erase("player_start"); edits.commit(); own = false; }
+        }
+        if (crowd_pick == -4) ImGui::TextDisabled("Click the ground in the viewport. Esc cancels.");
+        if (own) {
+            auto& p = edits.cur.map["player_start"];
+            float xyz[] = {p[0].get<float>(), p[1].get<float>(), p[2].get<float>()};
+            if (ImGui::InputFloat3("X/Y/Z##start", xyz, "%.2f")) p = {xyz[0], xyz[1], xyz[2]};
+            if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+        }
+        ui_race();
+        ui_crowd();
+        ImGui::End();
+        return;
+    }
     if (!map_has_settings()) {
         ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1), "%s  (%s)", scene->title.c_str(), scene_caps.game_short.c_str());
         ImGui::TextWrapped("Time-of-day, multiplayer spawns, boundaries and MP gameplay panels are not supported for %s maps.",

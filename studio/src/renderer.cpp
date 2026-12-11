@@ -307,6 +307,7 @@ bool Renderer::upload(const Scene& s, std::string& error, int* progress, int slo
         g.material_clip[i] = 0;
         for (const char* w : SEE_THROUGH)
             if (n.find(w) != std::string::npos) g.material_clip[i] = 1;
+        if (n.find("_multi") != std::string::npos) g.material_clip[i] = 0;   // two-layer ground (Ground_Mud_Grass_01A_Multi): blend mask
     }
     g.texture_bytes = bytes;
     g.textures_loaded = ok;

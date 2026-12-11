@@ -34,6 +34,7 @@ from ac3editor import mapdata, spawns  # noqa: E402
 VERSION = 1
 CACHE = os.path.join(WORK, "cache", "studio")
 VOLUME_COMPONENTS = {"OutOfBoundsComponent", "GameplayZoneComponent"}
+BARRIER = "GFX_OutOfMemory_Wall"         # the material of the Animus walls (AC1: its components aren't decoded)
 F_VOLUME, F_SPAWN, F_START, F_FIXED, F_MODE, F_GROUP_HEAD = 1, 2, 4, 8, 16, 32
 
 
@@ -111,7 +112,9 @@ def write(archive, md=None, log=print, is_ac2=False, tag=None, fixed_uids=None):
             rec_index[e.record] = len(records)
             records.append((e.record, spawns.mode_label(e.record) if per_mode else ""))
         flags, note = 0, ""
-        if any(c in VOLUME_COMPONENTS for c in e.components):
+        mats = [m for m in md.mesh_extra[e.mesh][2] if m] if e.mesh in md.mesh_extra else []
+        if any(c in VOLUME_COMPONENTS for c in e.components) or mats and all(
+                m in md.materials and BARRIER in md.materials[m][0] for m in mats):
             flags |= F_VOLUME
         if sp is not None:
             flags |= F_SPAWN | (F_START if sp.kind[0] == spawns.START else 0)

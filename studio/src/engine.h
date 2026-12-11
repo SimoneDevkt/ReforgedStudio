@@ -22,7 +22,7 @@ struct Engine {
     // (a map's climbing is worked out beside the other requests, and can take a minute: nothing waits for it)
     bool busy() const {
         for (auto& [id, p] : pending)
-            if (p.first != "climb") return true;
+            if (p.first != "climb" && p.first != "nav_preview") return true;
         return false;
     }
     std::string busy_with() const;

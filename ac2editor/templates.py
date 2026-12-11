@@ -381,10 +381,11 @@ def _infer_grid(cell_bounds, entity_samples=()):
     return (-128.0, -96.0, 32.0, 8)
 
 
-def discover_world(img, plain, taken, log=print, layout="ac2", grid=None):
+def discover_world(img, plain, taken, log=print, layout="ac2", grid=None, lent=None):
     """Auto-discover grid parameters and binary templates from an AC2 / ACB SP ArchiveImage + decompressed `plain` map.
 
     `plain`: {rec_index: (links, data, first, tail)}.
+    lent(): templates of another world of the game (acr.lent_templates), for the ones this one lacks.
     Returns a dict with:
       grid: (ox, oy, cell_size, cols)
       solid_t: solid Entity + Mesh + MeshShape + CollisionMaterial template info
@@ -613,6 +614,12 @@ def discover_world(img, plain, taken, log=print, layout="ac2", grid=None):
         if solid_t and vis_rank == 0 and mesh_vfmt3_bytes is not None and opaque_t and "_NormalMap" in opaque_t["maps"] and alpha_t and blend_t:
             break
 
+    more = lent() if lent is not None and (solid_t is None or mesh_vfmt3_bytes is None or opaque_t is None) else None
+    if more:
+        mesh_vfmt3_bytes = mesh_vfmt3_bytes or more["solid_t"]["mesh_bytes"]
+        solid_t = solid_t or dict(more["solid_t"])
+        vis_t = vis_t or more.get("vis_t")
+        opaque_t = opaque_t or more["opaque_t"]
     if solid_t is None or mesh_vfmt3_bytes is None:
         raise RuntimeError("Could not find a suitable free-roam solid Entity or vfmt=3 Mesh template in this archive")
     solid_t["mesh_bytes"] = mesh_vfmt3_bytes
@@ -640,6 +647,8 @@ def discover_world(img, plain, taken, log=print, layout="ac2", grid=None):
             struct.pack_into("<I", sblob, 4, len(sblob) - nl - 13)
             solid_t["shape_bytes"] = bytes(sblob)
         extra_rows[pref_cm_id] = [pref_cm_id, col_mats[pref_cm_id][1]]
+    elif more and layout == "acb_sp":
+        extra_rows.update(more["extra"])
 
     # External links required by opaque_t Material (e.g. zone cubemap + shader template links)
     ext_links = {}
@@ -661,11 +670,12 @@ def discover_world(img, plain, taken, log=print, layout="ac2", grid=None):
     # Ensure normal/spec/dxt1 texture templates exist
     if 3 not in tex_fmt and "dxt1_alt" in tex_fmt:
         tex_fmt[3] = tex_fmt["dxt1_alt"]
-    if "_NormalMap" in opaque_t["maps"]:
+    own_maps = {} if opaque_t.get("lent") else opaque_t["maps"]
+    if "_NormalMap" in own_maps:
         tex_fmt.setdefault("normal", opaque_t["maps"]["_NormalMap"][1])
-    if "_SpecularMap" in opaque_t["maps"]:
+    if "_SpecularMap" in own_maps:
         tex_fmt.setdefault("spec", opaque_t["maps"]["_SpecularMap"][1])
-    if "_DiffuseMap" in opaque_t["maps"]:
+    if "_DiffuseMap" in own_maps:
         tex_fmt.setdefault(3, opaque_t["maps"]["_DiffuseMap"][1])
 
     cell_template_rec = empty_cell_rec if empty_cell_rec is not None else any_l0_cell_rec
