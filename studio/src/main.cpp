@@ -451,6 +451,14 @@ struct App {
         std::string error;
         double t0 = 0;
     } spa;
+    // File > New map (Brotherhood): an empty one under a name of the game's map menu
+    struct NewMapUI {
+        bool open = false, busy = false, asked = false;
+        std::vector<std::string> names;
+        int pick = 0;
+        char filter[64] = "";
+        std::string error;
+    } newmap;
     // File > Import a map from another game - the other games' installs (File > Settings), their maps with an import
     // recipe; the recipe run (minutes), then the new map in the Maps list and opened
     struct ImpUI {
@@ -765,7 +773,7 @@ struct App {
             game_exe = r.value("exe", std::string());
             release_file = r.value("release", std::string());
             live_state = r.value("readonly", false) ? "Read-only viewport mode"
-                         : !r.value("exists", false) ? "the game has no such file"
+                         : !r.value("exists", false) ? "not in the game yet: Build > Install puts it in"
                          : r.value("original", false) ? "the game has the release's map (original)"
                                                        : "the game has a changed map (a test build is installed)";
         });
@@ -2450,6 +2458,67 @@ struct App {
             if (fails.empty()) ImGui::TextColored(ImVec4(0.5f, 1, 0.6f, 1), "spmaps' checks: all %d passed", (int)spa.result.value("checks", json::array()).size());
             for (auto& f : fails) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", f.get<std::string>().c_str());
         }
+        ImGui::End();
+    }
+
+    // ---- a new map
+    void newmap_open() {
+        newmap.open = true;
+        newmap.asked = false;
+        newmap.error.clear();
+        engine.request("new_map_names", json::object(), [this](bool ok, const json& r, const std::string& e) {
+            newmap.asked = true;
+            newmap.names.clear();
+            if (!ok) { newmap.error = e; return; }
+            for (auto& n : r.value("names", json::array())) newmap.names.push_back(n.get<std::string>());
+            newmap.pick = 0;
+            for (int k = 0; k < (int)newmap.names.size(); k++) if (newmap.names[k] == "Proto") newmap.pick = k;
+        });
+    }
+    void newmap_create() {
+        std::string name = newmap.names[newmap.pick];
+        newmap.busy = true;
+        newmap.error.clear();
+        status = "Making " + name + "...";
+        engine.request("new_map", {{"name", name}}, [this](bool ok, const json& r, const std::string& e) {
+            newmap.busy = false;
+            if (!ok) { newmap.error = e; status = "New map: " + e; add_log(status); return; }
+            newmap.open = false;
+            engine.request("maps", json::object(), [this](bool ok2, const json& r2, const std::string&) {
+                if (!ok2) return;
+                maps.clear();
+                for (auto& m : r2["maps"]) maps.push_back(map_entry_from(m));
+            });
+            open_map(r.value("dest", std::string()));
+        });
+    }
+    void ui_newmap() {
+        if (!newmap.open) return;
+        ImGui::SetNextWindowSize(ImVec2(520, 260), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("New map (Brotherhood)", &newmap.open)) { ImGui::End(); return; }
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("An empty floor, 500 m wide, under Rome's sky; Ezio starts at its middle. Place models from the "
+                            "Library, Build and Install, then load it from the game's map menu under the name picked here "
+                            "(the menu lists only these).");
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (newmap.names.empty()) ImGui::TextDisabled(newmap.asked ? "No free name" : "Reading the map menu's names...");
+        else {
+            ImGui::SetNextItemWidth(300);
+            if (ImGui::BeginCombo("Name", newmap.names[newmap.pick].c_str())) {
+                ImGui::InputTextWithHint("##nmfilter", "Search", newmap.filter, sizeof newmap.filter);
+                auto low = [](std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; };
+                std::string want = low(newmap.filter);
+                for (int k = 0; k < (int)newmap.names.size(); k++)
+                    if (low(newmap.names[k]).find(want) != std::string::npos
+                        && ImGui::Selectable(newmap.names[k].c_str(), k == newmap.pick)) newmap.pick = k;
+                ImGui::EndCombo();
+            }
+            ImGui::BeginDisabled(newmap.busy || load_state == 1 || load_state == 2);
+            if (ImGui::Button(newmap.busy ? "Making it..." : "Create")) newmap_create();
+            ImGui::EndDisabled();
+        }
+        if (!newmap.error.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", newmap.error.c_str());
         ImGui::End();
     }
 
@@ -4671,6 +4740,7 @@ void App::ui() {
     ui_help();
     ui_bare();
     ui_spa();
+    ui_newmap();
     ui_imp();
     save_settings();
     tg_tick();
@@ -4814,6 +4884,7 @@ void App::ui_menu() {
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("Open project...", "Ctrl+O")) open_project();
         if (is_release_tree() && ImGui::MenuItem("Settings (the game folders, workspace, Blender)...")) setup_open();
+        if (ImGui::MenuItem("New map (Brotherhood)...")) newmap_open();
         if (ImGui::MenuItem("New map from a singleplayer area...")) spa_open();
         if (ImGui::MenuItem("Import a map from another game...")) imp_open();
         if (ImGui::MenuItem("Save project", "Ctrl+S", false, scene != nullptr)) save_project(false);

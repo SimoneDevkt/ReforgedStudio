@@ -139,6 +139,9 @@ With the singleplayer folder set:
   Cappadocia, the Animus island, the memory sequences ...) are listed in the same part as *Revelations: ...*. Choose
   one and its models come in with their textures, their own collision and their own climb edges (Masyaf: 560 models,
   read in seconds). Models only Revelations' shared DataPC.forge holds are not listed.
+* **A brand-new Brotherhood map**: **File > New map (Brotherhood)**. Pick a name (the game's map menu lists only these)
+  and **Create**: an empty floor under Rome's sky opens. Place models from the Library, **Build** and **Install**, then
+  load it in the game from its map menu, under that name.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like

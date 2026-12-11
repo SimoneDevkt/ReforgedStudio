@@ -647,6 +647,8 @@ def discover_world(img, plain, taken, log=print, layout="ac2", grid=None, lent=N
             struct.pack_into("<I", sblob, 4, len(sblob) - nl - 13)
             solid_t["shape_bytes"] = bytes(sblob)
         extra_rows[pref_cm_id] = [pref_cm_id, col_mats[pref_cm_id][1]]
+    elif more and layout == "acb_sp":
+        extra_rows.update(more["extra"])
 
     # External links required by opaque_t Material (e.g. zone cubemap + shader template links)
     ext_links = {}

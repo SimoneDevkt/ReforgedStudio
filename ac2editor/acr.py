@@ -486,17 +486,28 @@ LENDERS = ("DataPC_LGS_C04_Galata.forge", "DataPC_LGS_C03_ForumOfOx.forge", "Dat
            "DataPC_ACFE_Cappadocia.forge")
 
 
-def lent_templates(archive, log=print):
-    """The object templates (templates.discover_world's solid_t, vis_t, opaque_t) of another world of the game, for a map
-    that has none: nothing in them is found in that world only, but for what a build replaces. None without one."""
-    import acr_sp_edit
+LENDERS_ACB = ("DataPC_LGS302_Catacombs.forge", "DataPC_LGS306_CloacaMaxima.forge", "DataPC_LGS308_LateranPalac.forge",
+               "DataPC_LGS304_TrajanMarket.forge")
+
+
+def lent_templates(archive, log=print, layout=LAYOUT):
+    """The object templates (templates.discover_world's solid_t, vis_t, opaque_t, extra_rows) of another world of the game
+    (Revelations', or Brotherhood's for its new maps), for a map that has none: nothing in them is found in that world
+    only, but for what a build replaces. None without one."""
     import datafile
-    from . import scenebuild
-    for name in LENDERS:
+    from . import ac2install, scenebuild
+
+    def path(name):
+        if layout == LAYOUT:
+            import acr_sp_edit
+            return str(acr_sp_edit.original_path(name))
+        kept = ac2install.original_of(name, "ACB")
+        return kept if os.path.exists(kept) else os.path.join(ac2install.live_dir("ACB"), name)
+    for name in LENDERS if layout == LAYOUT else LENDERS_ACB:
         if name.lower() == os.path.basename(archive).lower():
             continue
         try:
-            src = str(acr_sp_edit.original_path(name))
+            src = path(name)
             img = scenebuild.forge_write.ArchiveImage.read(src)
         except (OSError, ValueError):
             continue
@@ -507,15 +518,15 @@ def lent_templates(archive, log=print):
                 plain[i] = (links, datafile.decompress(pay), datafile.first_chunk_raw_size(pay), tail)
         here = {o[0] for _l, d, f0, _t in plain.values() for o in templates.raw_objects(d, f0)}
         try:
-            got = templates.discover_world(img, plain, set(), log=lambda *_a: None, layout=LAYOUT,
-                                           grid=World(src, img, plain).grid())
+            got = templates.discover_world(img, plain, set(), log=lambda *_a: None, layout=layout,
+                                           grid=World(src, img, plain).grid() if layout == LAYOUT else None)
         except (RuntimeError, ValueError):
             continue
 
         def local(blob, at, own, here=here):
             a = np.frombuffer(bytes(blob[at:]), np.uint8).astype(np.uint32)
             return set(np.unique(a[:-3] | a[1:-2] << 8 | a[2:-1] << 16 | a[3:] << 24).tolist()) & here - set(own)
-        out = {}
+        out = dict(extra=got["extra_rows"])
         for k in ("solid_t", "vis_t"):
             t = got[k]
             if t is not None and not local(t["te0"], t["body0"], [*t["old"], t["mesh"], t["mat"], t.get("shape", 0)]):

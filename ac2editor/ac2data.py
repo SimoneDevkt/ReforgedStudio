@@ -13,6 +13,7 @@ Handles:
 * GuidanceSystem: climb edges (GuidanceObject + CompressPoints) for the viewport's Climbing overlay.
 """
 import os
+import re
 import pickle
 import struct
 import sys
@@ -822,6 +823,10 @@ def _runs(flags):
     return out
 
 
+# what the VR Room's scripts and effects make (its maps, and those made from it): in the files at 0, 0 but not in the map
+VR_MADE = re.compile(r"(GFX_.*|VRR_House_\d+_01A)$")
+
+
 def climb_data(archive, log=lambda *_a: None, layout=None):
     """Climbing overlay data for an AC2 / ACB SP map in the exact format studio/engine/climbview.py returns."""
     ap = os.path.abspath(archive)
@@ -852,7 +857,7 @@ def climb_data(archive, log=lambda *_a: None, layout=None):
                     sr = _parse_shape(body, want_materials=True)
                     if sr is not None and sr[3] is not None:
                         shape_mats[uid] = (sr[3], sr[4])
-                elif kind == T_ENTITY and len(body) >= mat_off + 64 and body[:2] == UID_MARK:
+                elif kind == T_ENTITY and len(body) >= mat_off + 64 and body[:2] == UID_MARK and not VR_MADE.match(name):
                     m = struct.unpack_from("<16f", body, mat_off)
                     if not _plausible_matrix(m):
                         continue

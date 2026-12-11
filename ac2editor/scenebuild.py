@@ -952,17 +952,19 @@ def build(req, log=print, out_root=None, stock=None):
             pass
 
     taken = templates.shared_ids(game_key, log=log)
+    from . import acr, newmap
+    new = newmap.base_of(img) if layout == "acb_sp" else None
     world = None
     if layout == "acr_sp":
-        from . import acr
         world = acr.World(src, img, plain)
     if world is not None and not usable_places:    # (no new object: no template needed)
         info = dict.fromkeys(("solid_t", "vis_t", "opaque_t", "alpha_t", "blend_t", "tex_fmt", "cell_template_rec"))
         info.update(grid=world.grid(), extra_rows={}, ext_links={},
                     rec_of={templates.record_name(sf): i for i, sf in enumerate(img.files)})
     else:
-        info = templates.discover_world(img, plain, taken, log=log, layout=layout, grid=world.grid() if world else None,
-                                        lent=(lambda: acr.lent_templates(src, log)) if world else None)
+        info = templates.discover_world(img, plain, taken, log=log, layout=layout,
+                                        grid=world.grid() if world else newmap.GRID if new else None,
+                                        lent=(lambda: acr.lent_templates(src, log, layout)) if world or new else None)
     grid = info["grid"]
     solid_t = info["solid_t"]
     vis_t = info["vis_t"]
@@ -976,7 +978,7 @@ def build(req, log=print, out_root=None, stock=None):
 
     # Fast fresh 32-bit ID allocator (avoids DataPC.forge IDs and any 4-byte pattern in the source archive)
     everything = b"".join(d for _, d, _, _ in plain.values())
-    cand = [0x7AC40000]
+    cand = [new << 16 | 0x1000 if new else 0x7AC40000]      # (a new map's own: two in the game must not share them)
     seen_hi = {}
 
     def excluded(hi):

@@ -326,6 +326,18 @@ def cmd_import_build(a):
     return mapimport.run_child(a["request"], log=log)
 
 
+def cmd_new_map_names(_a):
+    """The names a new Brotherhood map can have: the worlds its map menu lists that have no map."""
+    from ac2editor import newmap
+    return dict(names=list(newmap.slots()))
+
+
+def cmd_new_map(a):
+    """A new, empty Brotherhood map -> its archive."""
+    from ac2editor import newmap
+    return dict(dest=newmap.create(a["name"], log=log))
+
+
 def cmd_assets(a):
     path, metas = library.asset_scene(a["keys"], log=log)
     return dict(cache=path, keys=a["keys"], assets=metas)
