@@ -36,6 +36,7 @@ BASE, PLAYER, SKY = "ACR_VR_Room", "ACR_Spain", "ACR_Rome"
 GRID = (-256.0, -256.0, 32.0, 16)       # the base's cells: corner, side, how many a row
 HOME = "Cell00340_DataBlock"            # the cell around all the others
 IDS = range(0x7AE0, 0x7BC0)             # high halves of the new maps' own ids, one each (0x7AC4: a build's objects)
+WORLD_FILENAME_LIMIT = 19               # vanilla keeps the full name inside the archive
 BULK = {ac2data._h(n) for n in ("TextureMap", "Mesh", "MeshShape", "Animation")}
 THINGS = (ac2data.T_ENTITY, ac2data.T_ENTITY_GROUP)
 STAY = {ac2data._h(n) for n in ("NavMeshManager", "ProxyTextures", "AssassinReverbRegionCellData",
@@ -71,8 +72,14 @@ def names():
         return []
 
 
+def archive_filename(name):
+    return f"DataPC_{name[:WORLD_FILENAME_LIMIT]}.forge"
+
+
 def path_of(name):
-    return ac2install.original_of(f"DataPC_{name}.forge", "ACB")
+    path = ac2install.original_of(archive_filename(name), "ACB")
+    legacy = ac2install.original_of(f"DataPC_{name}.forge", "ACB")
+    return legacy if not os.path.exists(path) and os.path.exists(legacy) else path
 
 
 def _forges():
@@ -87,6 +94,16 @@ def base_of(img):
             hi = templates.record_key(sf) >> 16
             return hi if hi in IDS else None
     return None
+
+
+def is_new_archive(path):
+    """The reserved cell ID range identifies Studio's new Brotherhood maps."""
+    with Forge(path) as forge:
+        rec = next((r for r in forge.records if r.name == HOME), None)
+        if rec is None:
+            return False
+        forge._fh.seek(rec.offset + 391)
+        return int.from_bytes(forge._fh.read(4), "little") >> 16 in IDS
 
 
 def _free_ids():
@@ -116,10 +133,45 @@ def _listed():
     return out
 
 
+def _start(worlds, tree):
+    o = worlds.parts(tree)["GameplayCoordinatorWorldComponent"]
+    for key in ("0x812FC702", "0x75A2E7D0", "0x41A315F0", "0x43FE7B5C"):
+        o = M._obj(o.fields[key])
+    if worlds.schema.name_of(o.type_hash) != "SpawnPositionStaticParams":
+        raise ValueError("The map's World has an unknown kind of player start.")
+    return o
+
+
+def player_start(path):
+    """Where Ezio appears."""
+    worlds = _Worlds()
+    return struct.unpack("<4f", _start(worlds, worlds.read(path)).fields["0x62701528"])[:3]
+
+
+def set_player_start(img, at):
+    """Where Ezio appears: the spawn position in the World."""
+    from . import crowds
+    worlds = _Worlds()
+    for i, sf in enumerate(img.files):
+        links, pay, tail = templates.split_links(bytes(sf.payload))
+        if pay is None:
+            continue
+        data, first = datafile.decompress(pay), datafile.first_chunk_raw_size(pay)
+        row = next((r for r in templates.raw_objects(data, first) if r[2] == T_WORLD), None)
+        if row is None:
+            continue
+        tree = worlds.codec.decode(crowds.body(data, row))
+        _start(worlds, tree).fields["0x62701528"] = struct.pack("<4f", *at, 0)
+        data = crowds.replace(data, first, row, worlds.codec.encode(tree))
+        forge_write.set_payload(img, i, crowds.packed((links, data, first, tail)))
+        return
+    raise ValueError("The map's World wasn't found: Ezio's start can't be set.")
+
+
 def slots():
-    have = {os.path.basename(p)[7:-6].lower() for p in _forges()} | {"titlescreen"}
-    return {n: i for n, i in sorted(_listed().items(), key=lambda x: x[0].lower())        # (file names are cut at 19)
-            if re.fullmatch(r"\w+", n) and not {n.lower(), n.lower()[:19]} & have}
+    have = {os.path.basename(p)[7:-6].lower()[:WORLD_FILENAME_LIMIT] for p in _forges()} | {"titlescreen"}
+    return {n: i for n, i in sorted(_listed().items(), key=lambda x: x[0].lower())
+            if re.fullmatch(r"\w+", n) and n.lower()[:WORLD_FILENAME_LIMIT] not in have}
 
 
 # ------------------------------------------------------------------------------------------- the world --
@@ -361,7 +413,7 @@ def create(name, log=print):
     free = slots()
     if name not in free:
         raise ValueError(f"{name} isn't a free name of the game's map menu")
-    dest = path_of(name)
+    dest = ac2install.original_of(archive_filename(name), "ACB")
     write(name, free[name], dest, log)
     with open(_list(), "w", encoding="utf-8") as fh:
         json.dump(sorted({*names(), name}), fh, indent=1)

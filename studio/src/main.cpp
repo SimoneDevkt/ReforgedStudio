@@ -231,6 +231,19 @@ struct App {
     std::unique_ptr<Scene> assets_scene;
     std::unordered_map<std::string, int> assets_at;   // key -> mesh / shape / entity index in assets_scene
     std::vector<json> asset_meta;                     // per assets_scene index (library.py's asset.json)
+    std::vector<char> asset_volume;                   // per assets_scene index: an Animus wall or a debug marker - wires, not built
+    // every material one of those the game draws as an effect of its own (scenebuild.py's HELPER_MATERIALS leaves them out)
+    static bool volume_asset(const json& meta) {
+        static const char* NOT_DRAWN[] = {"DominationBorder", "AC2MP_Oob", "OutOfMemory_Wall", "GFX_Debug_Global", "GFX_Group_Selection"};
+        auto it = meta.find("materials");
+        if (it == meta.end() || !it->is_array() || it->empty()) return false;
+        for (auto& mt : *it) {
+            std::string n = mt.is_object() ? mt.value("name", std::string()) : std::string();
+            if (std::none_of(std::begin(NOT_DRAWN), std::end(NOT_DRAWN), [&](const char* w) { return n.find(w) != std::string::npos; }))
+                return false;
+        }
+        return true;
+    }
     bool assets_loading = false, assets_again = false;
     std::string preview_key;
     mutable Entity placeholder;                       // a library model whose asset scene isn't loaded yet
@@ -502,12 +515,13 @@ struct App {
         std::string game = "AC3", edition = "MP", game_title = "Assassin's Creed III multiplayer";
         std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
         bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
-        bool map_settings = true, ground = true, spawns = true, live = true, climb = true;
+        bool map_settings = true, ground = true, spawns = true, live = true, climb = true, crowd = false;
         int fake_cell_min = 0;
     } scene_caps, pending_caps;
     bool scene_readonly = false, pending_readonly = false;
     bool map_readonly() const { return scene != nullptr && !workspace && (scene_readonly || !scene_caps.build); }
     bool map_has_nav() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.navmesh; }
+    bool map_has_crowd() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.crowd; }
     bool map_has_blend() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.blend; }
     bool map_has_ground() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.ground; }
     bool map_has_settings() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.map_settings; }
@@ -584,6 +598,24 @@ struct App {
     V3 live_place_at;
     double live_test_t0 = 0;
     bool drawing_region = false;                  // + Ground: clicking an area's corners on the ground
+    // civilians (crowd.inc)
+    struct CrowdHandle { int zone, pt; V3 p; bool mid; };     // zone -2: Ezio's start; pt -1: the whole group; mid: between two points
+    int crowd_pick = -1;                          // the next click: -4 Ezio's start, -5 people standing, -6 a route's points
+    int crowd_zone = 0;                           // the group shown in the Map panel
+    std::vector<V3> crowd_draft;                  // the route being clicked
+    bool crowd_sel = false, crowd_drag = false, crowd_moved = false;
+    int crowd_sel_zone = -1, crowd_sel_pt = -1;   // the handle chosen / dragged
+    json* crowd_zones();
+    bool crowd_screen(V3 p, ImVec2& out) const;
+    std::vector<CrowdHandle> crowd_handles();
+    void crowd_tool(int tool);
+    void crowd_finish(bool closed);
+    bool crowd_press();
+    void crowd_tick();
+    bool crowd_keys();
+    void crowd_delete();
+    void crowd_draw(ImDrawList* dl);
+    void ui_crowd();
     std::vector<V3> draft;                        // its corners so far
     int sel_region = -1;                          // the ground area shown in the Inspector (edits.cur.regions)
     bool shots_mode = false, ground_only = false;   // ground_only: draw only ground objects (holes show); shots_mode: --shots <archive> <folder> x y z dist, a ring of views round a point
@@ -657,6 +689,7 @@ struct App {
                 pending_caps.spawns = cp.value("spawns", false);
                 pending_caps.live = cp.value("live", false);
                 pending_caps.climb = cp.value("climb", true);
+                pending_caps.crowd = cp.value("crowd", false);
                 pending_caps.fake_cell_min = cp.value("fake_cell_min", 0);
                 pending_caps.test_hint = cp.value("test_hint", std::string("{title}"));
             }
@@ -699,6 +732,10 @@ struct App {
         edits.reset(scene.get());
         sel_region = -1;
         drawing_region = scattering = false;
+        crowd_pick = -1;
+        crowd_zone = 0;
+        crowd_sel = crowd_drag = false;
+        crowd_draft.clear();
         scatter_pal.clear();
         draft.clear();
         navv = NavView();
@@ -813,7 +850,13 @@ struct App {
     // mission are named as AC3's modes are, but shown and hidden like any other record)
     bool mode_shown(const Entity& e) const { return !(e.flags & F_MODE) || scene_caps.edition == "SP" || mode_record == e.record; }
     bool visible(int id) const {
-        if (edits.is_placed(id)) return !edits.removed(id) || show_removed;
+        if (edits.is_placed(id)) {
+            if (!show_volumes) {
+                int k = asset_slot(id);
+                if (k >= 0 && k < (int)asset_volume.size() && asset_volume[k]) return false;
+            }
+            return !edits.removed(id) || show_removed;
+        }
         const Entity& e = scene->entities[edits.entity_of(id)];
         if (ground_only && e.name.find("Ground") == std::string::npos) return false;
         if (edits.removed(id) && !show_removed) return false;
@@ -1943,7 +1986,8 @@ struct App {
         if (req["moves"].empty() && req["removes"].empty() && req["copies"].empty() && req["places"].empty() &&
             req["regions"].empty() && req["nav_areas"].empty() && req["routes"].empty() &&
             req["climbable"].empty() && req["climbable_outside"].empty() && req["sculpts"].empty() &&
-            !req.contains("map_settings") && !req.contains("spawns") && !req.contains("boundaries")) {
+            !req.contains("map_settings") && !req.contains("spawns") && !req.contains("boundaries") && !req.contains("crowd") &&
+            !req.contains("player_start")) {
             status = "Nothing to build: no moved, removed, copied or placed objects, no ground raised / lowered, "
                      "no navmesh or crowd route edits, no map settings";
             return false;
@@ -3482,7 +3526,11 @@ struct App {
                     asset_meta.clear();
                     for (size_t k = 0; k < keys.size(); k++) assets_at[keys[k]] = (int)k;
                     assets_keys_loaded = keys;
-                    for (auto& m : r["assets"]) asset_meta.push_back(m);
+                    asset_volume.clear();
+                    for (auto& m : r["assets"]) {
+                        asset_meta.push_back(m);
+                        asset_volume.push_back(volume_asset(m));
+                    }
                     asset_climb.assign(asset_meta.size(), AssetClimb());
                     for (size_t k = 0; k < asset_meta.size(); k++)
                         if (asset_meta[k].contains("climb")) asset_climb[k].read(asset_meta[k]["climb"]);
@@ -6158,7 +6206,9 @@ void App::ui_my_assets() {
         ImGui::BeginChild("myparts");
         for (auto& p : u.j["parts"]) {
             std::string what = p.contains("prim") ? "primitive" : p.contains("asset") ? "asset " + p["asset"].get<std::string>()
-                                                                 : p["model"].value("map", std::string());
+                             : p.contains("blend") ? "blend group, " + p["blend"].value("map", std::string())
+                             : p.contains("ground") ? "ground, " + p["ground"].value("map", std::string())
+                             : p.contains("model") ? p["model"].value("map", std::string()) : std::string("?");
             ImGui::BulletText("%s  (%s)", p.value("name", std::string("part")).c_str(), what.c_str());
         }
         ImGui::EndChild();
@@ -6585,6 +6635,8 @@ void App::ui_viewport() {
         }
     }
 
+    crowd_tick();
+    crowd_draw(dl);
     // camera and picking
     bool over_gizmo = ImGuizmo::IsOver() || using_gizmo;
     walk_tick(hovered_vp);                            // (the walker drives the camera)
@@ -6618,6 +6670,8 @@ void App::ui_viewport() {
             cam.yaw -= io.MouseDelta.x * 0.005f;
             cam.pitch = std::clamp(cam.pitch - io.MouseDelta.y * 0.005f, -1.56f, 1.56f);
             cam.pos = c - cam.forward() * dist;
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !over_gizmo && crowd_press()) {
+            // a civilian's handle or tool
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !over_gizmo) {
             ImVec2 mp = io.MousePos;
             float nx = (mp.x - vp_pos.x) / vp_size.x * 2 - 1, ny = 1 - (mp.y - vp_pos.y) / vp_size.y * 2;
@@ -6654,6 +6708,15 @@ void App::ui_viewport() {
                     draft.push_back(a + normalize(b - a) * t);
                     status = std::to_string(draft.size()) + " corner(s) - Enter or double-click finishes, Backspace drops one";
                 } else status = "Nothing there to stand on - click on the ground";
+            } else if (crowd_pick == -4 && map_has_crowd()) {
+                V3 at;
+                if (!mouse_hit(at)) status = "Nothing there to stand on - click on the ground";
+                else {
+                    edits.cur.map["player_start"] = {at.x, at.y, at.z};
+                    edits.commit();
+                    crowd_pick = -1;
+                    status = "Ezio starts there in the next build";
+                }
             } else if (ms_click(io.MousePos)) {
                 // a boundary corner picked (the area being edited)
             } else {
@@ -6769,7 +6832,9 @@ void App::draw_viewport() {
         if (placed_here) {
             int k = asset_slot(id);
             if (k < 0) continue;                       // (its model is still being read: the selection box shows it)
-            DrawItem it{assets_scene->entities[k].mesh, edits.matrix(id), {0, 0, 0, 0}, view_sel[id] != 0, false};
+            DrawItem it{assets_scene->entities[k].mesh, edits.matrix(id), {0, 0, 0, 0}, view_sel[id] != 0,
+                        k < (int)asset_volume.size() && asset_volume[k] != 0};
+            if (it.wire) { it.color[0] = 1.0f; it.color[1] = 0.6f; it.color[2] = 0.1f; it.color[3] = 1; }
             if (edits.removed(id)) { it.color[0] = 0.9f; it.color[1] = 0.15f; it.color[2] = 0.1f; it.color[3] = 0.6f; }
             asset_items.push_back(it);
             if (show_collision && !edits.removed(id)) { asset_col.push_back(k); asset_col_mats.push_back(edits.matrix(id)); }
@@ -7151,6 +7216,35 @@ void App::draw_viewport() {
                 rl.push_back({V3(p.x, p.y, p.z + top + 0.05f), rgba(0.6f, 0.9f, 0.8f, 0.8f)});
             }
         }
+        if (map_has_crowd() && edits.cur.map.contains("player_start")) {     // Ezio's start: a magenta outline, 1.8 m
+            const auto& p = edits.cur.map["player_start"];
+            V3 c(p[0].get<float>(), p[1].get<float>(), p[2].get<float>());
+            uint32_t col = rgba(0.95f, 0.3f, 0.95f);
+            std::vector<V3> r;
+            for (int k = 0; k < 16; k++) r.push_back(c + V3(0.5f * std::cos(k * 0.3927f), 0.5f * std::sin(k * 0.3927f), 0));
+            ring(r, 0.05f, col);
+            ring(r, 1.8f, col);
+            rl.push_back({c, col});
+            rl.push_back({c + V3(0, 0, 6), col});
+        }
+        if (map_has_crowd() && edits.cur.map.contains("crowd")) for (const auto& settings : edits.cur.map["crowd"]) {
+            const auto& b = settings["bounds"];
+            float x0 = b[0].get<float>(), y0 = b[1].get<float>(), x1 = b[2].get<float>(), y1 = b[3].get<float>();
+            float z = settings["path"][0][2].get<float>();
+            ring({V3(x0, y0, z), V3(x1, y0, z), V3(x1, y1, z), V3(x0, y1, z)}, 0, rgba(1, 0.6f, 0.15f));
+            std::vector<V3> route;
+            for (const auto& p : settings["path"]) {
+                route.emplace_back(p[0].get<float>(), p[1].get<float>(), p[2].get<float>());
+                rl.push_back({route.back(), rgba(0.25f, 0.8f, 1)});
+                rl.push_back({route.back() + V3(0, 0, 0.75f), rgba(0.25f, 0.8f, 1)});
+            }
+            if (settings.value("spawn_only", false)) continue;
+            if (settings.value("closed", true)) ring(route, 0.12f, rgba(0.25f, 0.8f, 1));
+            else for (size_t j = 1; j < route.size(); ++j) {
+                rl.push_back({route[j - 1] + V3(0, 0, 0.12f), rgba(0.25f, 0.8f, 1)});
+                rl.push_back({route[j] + V3(0, 0, 0.12f), rgba(0.25f, 0.8f, 1)});
+            }
+        }
         if (drawing_region && !draft.empty()) {
             for (size_t i = 0; i < draft.size(); i++) {           // the corners, and the hull they make so far
                 V3 p = draft[i];
@@ -7187,6 +7281,7 @@ void App::shortcuts() {
     if (scene && !workspace && ImGui::IsKeyPressed(ImGuiKey_V) && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) walk_enter(placement_point());
     if (ImGui::IsKeyPressed(ImGuiKey_F5) && scene && !workspace && !tg_state && !engine.busy()) test_in_game();
     if (!scene) return;
+    if (crowd_keys()) return;
     if (scattering && ImGui::IsKeyPressed(ImGuiKey_Escape)) { start_scatter(); return; }
     if (!workspace && !ctrl && ImGui::IsKeyPressed(ImGuiKey_P)) { start_scatter(); return; }
     if (sculpting) {
@@ -10222,6 +10317,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
 // the Map panel and the map-wide gameplay edits (App's own code)
 #include "mapedit.inc"
+#include "crowd.inc"
 // the Characters workspace
 #include "charui.inc"
 // the first-run setup

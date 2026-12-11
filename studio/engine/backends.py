@@ -306,6 +306,12 @@ class ACBSPBackend(ScimitarSPBackend):
     kind = "acb_sp"
     layout = "acb_sp"
 
+    def open_meta(self, path, title, cache, skipped):
+        from ac2editor import newmap
+        meta = super().open_meta(path, title, cache, skipped)
+        meta["capabilities"]["crowd"] = newmap.is_new_archive(path)
+        return meta
+
 
 class AC3Backend(Backend):
     """Default Scimitar MP backend for Assassin's Creed III multiplayer."""

@@ -34,7 +34,10 @@ from ac3editor import climb, materials as ac3_materials, mopp, scenebuild as ac3
 from ac3editor.workspace import WORK  # noqa: E402
 from . import ac2data, templates  # noqa: E402
 
-HELPER_MATERIALS = ("blendstatic", "ShadeBall", "Lock_disable")
+HELPER_MATERIALS = ("blendstatic", "ShadeBall", "Lock_disable",
+                    # the Animus walls round a map (effects of their own game: elsewhere, solid white walls) and debug
+                    # markers - the app's NOT_DRAWN list (main.cpp)
+                    "DominationBorder", "AC2MP_Oob", "OutOfMemory_Wall", "GFX_Debug_Global", "GFX_Group_Selection")
 PART_BUDGET = 40000          # vertex budget before UV-fix duplication (AC2 16-bit index cap: 65,535)
 COL_MERGE_VERT_BUDGET = 55000  # collision vertex budget per merged per-cell MeshShape (< 65,535)
 MERGE_PHYSICS_THRESHOLD = 64   # auto-enable per-cell static collision merging above this many solid placements
@@ -908,6 +911,8 @@ def build(req, log=print, out_root=None, stock=None):
     removes = list(req.get("removes") or [])
     copies = list(req.get("copies") or [])
     places = list(req.get("places") or [])
+    crowd = req.get("crowd")
+    start, rebuild_nav = req.get("player_start"), bool(req.get("rebuild_nav"))     # (new Brotherhood maps)
     report, warnings = [], []
 
     for k, label in (("regions", "ground/navmesh regions"), ("sculpts", "ground sculpts"), ("routes", "crowd routes")):
@@ -926,7 +931,7 @@ def build(req, log=print, out_root=None, stock=None):
         usable_places, more = stock(usable_places)
         copies = copies + more
 
-    if not moves and not removes and not copies and not usable_places:
+    if not moves and not removes and not copies and not usable_places and crowd is None and not start:
         raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
 
     # Resolve library assets when placing
@@ -954,6 +959,9 @@ def build(req, log=print, out_root=None, stock=None):
     taken = templates.shared_ids(game_key, log=log)
     from . import acr, newmap
     new = newmap.base_of(img) if layout == "acb_sp" else None
+    if crowd is not None or start:
+        if new is None:
+            raise ValueError("Civilian areas, Ezio's start and rebuilt navigation are for new Studio maps of Brotherhood.")
     world = None
     if layout == "acr_sp":
         world = acr.World(src, img, plain)
@@ -1803,6 +1811,22 @@ def build(req, log=print, out_root=None, stock=None):
             img, ri, new_links + datafile.compress(table + blob, first_chunk=len(table), pack=True)[4:] + c_tail,
         )
 
+    if crowd is not None or start:
+        from . import crowds
+    if start:
+        start = [float(start[0]), float(start[1]), float(start[2]) + 0.15]      # (on the ground, not through it)
+        newmap.set_player_start(img, start)
+        report.append("Ezio starts at {:.1f}, {:.1f}, {:.1f}".format(*start))
+        if not crowds.solid_below(img, start):
+            warnings.append("nothing solid under Ezio's start: the game starts with a fall")
+    if crowd is not None:
+        crowd = crowds.settings(crowd)           # (apply fits their routes to the ground; verify reads those back)
+        from . import ac2install
+        empty = ac2install.original_of(os.path.basename(src), game_key)      # (the map before any build)
+        empty = forge_write.ArchiveImage.read(empty) if os.path.exists(empty) and not os.path.samefile(empty, src) else None
+        segments = crowds.apply(img, new, crowd, taken, log=log, rebuild_all=rebuild_nav, notes=report, pristine=empty)
+        report.append(f"crowd: {segments} linked route segments" + (", navigation rebuilt" if rebuild_nav else ""))
+
     # AC2 engine safety warnings
     if max_cell_objs > CELL_OBJ_WARN:
         warnings.append(f"largest cell has {max_cell_objs} objects (AC2 safe ceiling ~10,000)")
@@ -1821,6 +1845,10 @@ def build(req, log=print, out_root=None, stock=None):
     dest = os.path.join(out_dir, os.path.basename(src))
     log(f"{layout} build: writing {dest}...")
     forge_write.write(dest, img)
+    if crowd is not None:
+        report.append(crowds.verify(dest, crowd))
+    if start and max(abs(a - b) for a, b in zip(newmap.player_start(dest), start)) > 1e-3:
+        raise ValueError("Ezio's start does not read back.")
 
     dt = time.time() - t0
     parts_summary = []
@@ -1832,11 +1860,12 @@ def build(req, log=print, out_root=None, stock=None):
         parts_summary.append(f"{len(copied_out)} copied")
     if placed_out:
         parts_summary.append(f"{len(placed_out)} placed")
-    report.append(
-        f"{game_key} build: {', '.join(parts_summary)} across {len(cell_edits)} cell(s)"
-        + (f" ({cells_created} new)" if cells_created else "")
-        + (f"; {total_unmerged} un-merged from MultiInertComponent" if total_unmerged else "")
-    )
+    if parts_summary:
+        report.append(
+            f"{game_key} build: {', '.join(parts_summary)} across {len(cell_edits)} cell(s)"
+            + (f" ({cells_created} new)" if cells_created else "")
+            + (f"; {total_unmerged} un-merged from MultiInertComponent" if total_unmerged else "")
+        )
     if merged_carriers_out:
         report.append(
             f"static physics merged: {len(merged_carriers_out)} carrier rigid body(ies) "

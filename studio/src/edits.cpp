@@ -239,11 +239,12 @@ json Edits::request(bool carry_ground) const {
     if (!sp_move.empty() || !sp_remove.empty() || !sp_add.empty())
         req["spawns"] = {{"move", sp_move}, {"remove", sp_remove}, {"add", sp_add}};
     // the Map panel's settings and boundary edits (only what was changed)
-    for (const char* k : {"settings", "boundaries"}) {
+    for (const char* k : {"settings", "boundaries", "crowd", "player_start"}) {
         auto it = cur.map.find(k);
         if (it != cur.map.end() && !it->is_null() && !it->empty())
             req[std::string(k) == "settings" ? "map_settings" : k] = *it;
     }
+    if (req.contains("crowd")) req["rebuild_nav"] = true;     // (the ground under the civilians, from the collision)
     return req;
 }
 
@@ -351,6 +352,38 @@ std::string Edits::apply_project(const json& j) {
     }
     if (j.contains("map_settings") && j["map_settings"].is_object()) cur.map["settings"] = j["map_settings"];
     if (j.contains("boundaries") && j["boundaries"].is_object()) cur.map["boundaries"] = j["boundaries"];
+    if (j.contains("player_start")) {
+        const json& p = j["player_start"];
+        if (p.is_array() && p.size() == 3 && std::all_of(p.begin(), p.end(), [](const json& e) { return e.is_number(); }))
+            cur.map["player_start"] = p;
+        else problems += "invalid player start; ";
+    }
+    if (j.contains("crowd")) {
+        auto numbers = [](const json& v, size_t n) {
+            return v.is_array() && v.size() == n && std::all_of(v.begin(), v.end(), [](const json& e) { return e.is_number(); });
+        };
+        json zones = j["crowd"].is_object() ? json::array({j["crowd"]}) : j["crowd"];
+        json ok = json::array();
+        if (!zones.is_array()) problems += "invalid civilian zones; ";
+        else for (auto& c : zones) {
+            if (!c.is_object() || !c.contains("bounds") || !numbers(c["bounds"], 4) ||
+                !c.contains("density") || !c["density"].is_number() || !c.contains("path") ||
+                !c["path"].is_array() || c["path"].size() < 2 ||
+                !std::all_of(c["path"].begin(), c["path"].end(), [&](const json& p) { return numbers(p, 2) || numbers(p, 3); }) ||
+                (c.contains("width") && !c["width"].is_number()) ||
+                (c.contains("residents") && !c["residents"].is_string()) ||
+                (c.contains("closed") && !c["closed"].is_boolean()) ||
+                (c.contains("bidirectional") && !c["bidirectional"].is_boolean()) ||
+                (c.contains("spawn_only") && !c["spawn_only"].is_boolean()) ||
+                (c.contains("rebuild") && !c["rebuild"].is_boolean())) {
+                problems += "invalid civilian zone; ";
+                continue;
+            }
+            for (auto& p : c["path"]) if (p.size() == 2) p.push_back(0);
+            ok.push_back(c);
+        }
+        if (!ok.empty() || (zones.is_array() && zones.empty())) cur.map["crowd"] = ok;
+    }
     // spawn edits back onto the mode's spawn markers (uid + record)
     if (j.contains("spawns") && j["spawns"].is_object()) {
         auto marker = [&](const std::string& uid, const std::string& rec) -> int {
