@@ -448,6 +448,14 @@ def cmd_gameplay(a):
     return gameplayview.data(path)
 
 
+def cmd_people(a):
+    """A Brotherhood singleplayer map's NPC groups (guards, factions, civilians) and civilian areas, to be shown."""
+    path = os.path.abspath(a["archive"])
+    from ac2editor import npcview
+    res = npcview.cached(path, log=log)
+    return dict(groups=[g for g in res["groups"] if not g["name"].startswith("Studio_")], areas=res["areas"])
+
+
 def cmd_map_check(a):
     """The spawn and boundary edits of a request checked as the build will (spawns.problems, the new boundaries):
     -> {errors, warnings, counts: {mode record: {kind label: n}}}."""
@@ -534,7 +542,7 @@ def main():
         if fn is None:
             send({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})
             continue
-        if cmd == "nav_preview" or cmd == "climb" and _aside(req):
+        if cmd in ("nav_preview", "people") or cmd == "climb" and _aside(req):
             threading.Thread(target=_answer, args=(fn, req, rid), daemon=True).start()
         else:
             _answer(fn, req, rid)

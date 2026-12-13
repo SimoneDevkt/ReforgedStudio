@@ -333,6 +333,18 @@ struct App {
     // climbing - the map's climb edges and no-climb collision (engine climbview.py), each library model's own
     ClimbView climbv;
     bool show_climb = false;
+    // the people of a Brotherhood singleplayer map, read only (people.inc)
+    struct PeopleGroup { std::string name, logic, kind, side, who, label; V3 at; float facing = 0; int count = 0; std::vector<V3> places, path; };
+    struct PeopleArea { std::string name, who; float density = -1; std::vector<V3> lines; V3 mid; };
+    struct PeopleView { bool loaded = false, loading = false; std::string error; std::vector<PeopleGroup> groups; std::vector<PeopleArea> areas; } peoplev;
+    bool show_guards = false, show_factions = false, show_civilians = false, show_areas = false;
+    float people_range = 2000;
+    bool people_on() const { return scene && !workspace && scene_caps.people && (show_guards || show_factions || show_civilians || show_areas); }
+    bool people_shown(const PeopleGroup& g) const;
+    void load_people();
+    void people_lines(std::vector<LineVert>& rl);
+    void people_draw(ImDrawList* dl);
+    void ui_people_menu();
     // the climbing Build will generate (engine climbpreview.py), per object previewed - drawn dashed, moved with it
     struct GenClimb {
         int id = -1;                       // the object
@@ -515,7 +527,7 @@ struct App {
         std::string game = "AC3", edition = "MP", game_title = "Assassin's Creed III multiplayer";
         std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
         bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
-        bool map_settings = true, ground = true, spawns = true, live = true, climb = true, crowd = false;
+        bool map_settings = true, ground = true, spawns = true, live = true, climb = true, crowd = false, people = false;
         int fake_cell_min = 0;
     } scene_caps, pending_caps;
     bool scene_readonly = false, pending_readonly = false;
@@ -725,6 +737,7 @@ struct App {
                 pending_caps.live = cp.value("live", false);
                 pending_caps.climb = cp.value("climb", true);
                 pending_caps.crowd = cp.value("crowd", false);
+                pending_caps.people = cp.value("people", false);
                 pending_caps.fake_cell_min = cp.value("fake_cell_min", 0);
                 pending_caps.test_hint = cp.value("test_hint", std::string("{title}"));
             }
@@ -779,6 +792,8 @@ struct App {
         if (map_has_nav() && (show_nav || show_waypoints || show_routes)) load_nav();
         blendv = BlendView();
         climbv = ClimbView();
+        peoplev = PeopleView();
+        if (people_on()) load_people();
         gen_climb.clear();
         gen_climb_want = json();
         cant_remove.clear();
@@ -1088,6 +1103,8 @@ struct App {
         return {{"show_collision", show_collision}, {"show_markers", show_markers}, {"show_volumes", show_volumes},
                 {"show_labels", show_labels}, {"show_removed", show_removed}, {"alpha_clip", alpha_clip},
                 {"show_climb", show_climb}, {"show_blend", show_blend}, {"show_nav", show_nav},
+                {"show_guards", show_guards}, {"show_factions", show_factions}, {"show_civilians", show_civilians},
+                {"show_areas", show_areas}, {"people_within", people_range},
                 {"show_navp", show_navp}, {"show_waypoints", show_waypoints}, {"show_routes", show_routes}, {"fov", fov}, {"cam_speed", cam.speed},
                 {"brush_r", brush_r}, {"brush_h", brush_h}, {"attach_span", attach_span}, {"carry_ground", carry_ground},
                 {"snap", snap}, {"snap_move", snap_move}, {"snap_turn", snap_turn}, {"gizmo_local", gizmo_local},
@@ -1112,6 +1129,8 @@ struct App {
         b("show_collision", show_collision); b("show_markers", show_markers); b("show_volumes", show_volumes);
         b("show_labels", show_labels); b("show_removed", show_removed); b("alpha_clip", alpha_clip);
         b("show_climb", show_climb); b("show_blend", show_blend); b("show_nav", show_nav);
+        b("show_guards", show_guards); b("show_factions", show_factions); b("show_civilians", show_civilians);
+        b("show_areas", show_areas); fl("people_within", people_range);
         b("show_navp", show_navp); b("show_waypoints", show_waypoints); b("show_routes", show_routes); b("carry_ground", carry_ground);
         b("tg_restore", tg_restore);
         b("snap", snap); b("gizmo_local", gizmo_local); b("all_axes", all_axes); b("lib_hide_ground", lib_hide_ground);
@@ -6377,7 +6396,7 @@ void App::ui_viewport() {
             ImGui::EndPopup();
         }
     }
-    bool shown = show_navp && map_has_crowd() || show_collision || show_climb || show_nav || show_waypoints || show_routes || show_volumes;
+    bool shown = show_navp && map_has_crowd() || show_collision || show_climb || show_nav || show_waypoints || show_routes || show_volumes || people_on();
     if (tool("Show", shown, "What the viewport draws: collision, climbing, blend groups' slots, the navmesh, markers...")) ImGui::OpenPopup("showmenu");
     if (ImGui::BeginPopup("showmenu")) {
         ImGui::MenuItem("Collision (wireframe)", "C", &show_collision);
@@ -6386,6 +6405,7 @@ void App::ui_viewport() {
             if (ImGui::MenuItem("Blend groups' NPC slots", nullptr, &show_blend) && show_blend) load_blend();
         }
         if (map_has_crowd() && ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
+        ui_people_menu();
         if (map_has_nav()) {
             if (ImGui::MenuItem("The crowds' navmesh", nullptr, &show_nav) && show_nav) load_nav();
             if (ImGui::MenuItem("Navmesh waypoints and links", nullptr, &show_waypoints) && show_waypoints) load_nav();
@@ -6679,6 +6699,7 @@ void App::ui_viewport() {
 
     crowd_tick();
     crowd_draw(dl);
+    people_draw(dl);
     // camera and picking
     bool over_gizmo = ImGuizmo::IsOver() || using_gizmo;
     walk_tick(hovered_vp);                            // (the walker drives the camera)
@@ -7298,6 +7319,11 @@ void App::draw_viewport() {
             if (draft.size() >= 2) ring(hull2d(draft), 0, rgba(1, 0.85f, 0.2f, 0.9f));
         }
         renderer.draw_lines(rl, true);
+    }
+    if (people_on() && peoplev.loaded) {                  // a Brotherhood map's people (people.inc), behind what hides them
+        std::vector<LineVert> pl;
+        people_lines(pl);
+        renderer.draw_lines(pl, false);
     }
     navp_draw();
     ms_draw();                                        // the shown mode's boundaries and zones
@@ -10370,6 +10396,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 #include "crowd.inc"
 #include "race.inc"
 #include "guard.inc"
+#include "people.inc"
 // the Characters workspace
 #include "charui.inc"
 // the first-run setup

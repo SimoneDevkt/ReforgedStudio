@@ -172,6 +172,13 @@ With the singleplayer folder set:
     ones are back at their places when he comes within 50 m. Off: once they have come they stay.
   - In the viewport, drag the points to move them; drag a small point between two of a patrol to add one; **Delete**
     removes the chosen point (a post, or a patrol's last two: the whole thing). **+ Points** adds more at the end.
+* **A Brotherhood map's people (read only)**: on any Brotherhood singleplayer map (Rome, the VR Room...), **Show >
+  People** draws who is there, near the camera (**Within** sets how far), as the guards and civilians you place on a
+  new map are drawn: guards in red (a post: its ring, pole and the arrow of where they look; a patrol: a ring at each
+  point and its path), thieves, courtesans, mercenaries and the like in violet, civilians at their spots in blue, and
+  the civilian areas' outlines in orange (grey where no one walks). Each has its dot, labelled when near (what it is
+  and who comes: "Patrol, Leader x2"). Hover one for more. The first time a map is read takes up to half a minute
+  (Rome); then it is kept.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like
