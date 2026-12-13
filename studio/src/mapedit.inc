@@ -176,6 +176,7 @@ void App::ui_map_panel() {
             if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
         }
         ui_race();
+        ui_guards();
         ui_crowd();
         ImGui::End();
         return;

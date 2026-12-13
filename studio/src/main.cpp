@@ -626,6 +626,16 @@ struct App {
     void race_lines(std::vector<LineVert>& rl);
     std::string race_label(const CrowdHandle& h, unsigned& col);
     void ui_race();
+    // guards (guard.inc)
+    int guard_cur = 0;                            // the post / patrol shown in the Map panel
+    json* guards();
+    json* guard_of(int zone);
+    void guard_press();
+    void guard_delete(int zone, int pt);
+    void guard_handles(std::vector<CrowdHandle>& out);
+    void guard_lines(std::vector<LineVert>& rl);
+    std::string guard_label(const CrowdHandle& h, unsigned& col);
+    void ui_guards();
     // the navmesh a build would make (engine navpreview.py), shown on new Brotherhood maps
     struct NavPreview {
         bool loading = false, loaded = false;
@@ -758,7 +768,7 @@ struct App {
         sel_region = -1;
         drawing_region = scattering = false;
         crowd_pick = -1;
-        crowd_zone = race_cur = 0;
+        crowd_zone = race_cur = guard_cur = 0;
         crowd_sel = crowd_drag = false;
         crowd_draft.clear();
         { bool was = navp.loading; navp = NavPreview(); navp.loading = was; }
@@ -2013,7 +2023,7 @@ struct App {
             req["regions"].empty() && req["nav_areas"].empty() && req["routes"].empty() &&
             req["climbable"].empty() && req["climbable_outside"].empty() && req["sculpts"].empty() &&
             !req.contains("map_settings") && !req.contains("spawns") && !req.contains("boundaries") && !req.contains("crowd") &&
-            !req.contains("player_start") && !req.contains("races")) {
+            !req.contains("player_start") && !req.contains("races") && !req.contains("guards")) {
             status = "Nothing to build: no moved, removed, copied or placed objects, no ground raised / lowered, "
                      "no navmesh or crowd route edits, no map settings";
             return false;
@@ -7260,6 +7270,7 @@ void App::draw_viewport() {
             rl.push_back({c + V3(0, 0, 6), col});
         }
         if (map_has_crowd()) race_lines(rl);
+        if (map_has_crowd()) guard_lines(rl);
         if (map_has_crowd() && edits.cur.map.contains("crowd")) for (const auto& settings : edits.cur.map["crowd"]) {
             const auto& b = settings["bounds"];
             float x0 = b[0].get<float>(), y0 = b[1].get<float>(), x1 = b[2].get<float>(), y1 = b[3].get<float>();
@@ -10358,6 +10369,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 #include "mapedit.inc"
 #include "crowd.inc"
 #include "race.inc"
+#include "guard.inc"
 // the Characters workspace
 #include "charui.inc"
 // the first-run setup

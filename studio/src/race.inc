@@ -15,7 +15,7 @@ json* App::races() {
 json* App::race_of(int zone) {                        // a handle's race
     json* rs = races();
     int i = RACE0 - zone;
-    return rs && zone <= RACE0 && i < (int)rs->size() ? &(*rs)[i] : nullptr;
+    return rs && race_zone(zone) && i < (int)rs->size() ? &(*rs)[i] : nullptr;
 }
 
 static json& race_place(json& r, int pt) { return pt <= 0 ? r["start"] : r["points"][pt - 1]; }

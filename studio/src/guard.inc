@@ -1,0 +1,261 @@
+// Borgia guards on new Brotherhood maps, with the mouse: posts (soldiers standing round a point, turned one way) and
+// patrols (soldiers walking a path). An entry of the project's "guards": {"kind": "post", "at", "facing" (degrees),
+// "guards"} or {"kind": "patrol", "points", "guards"}, 1 to 4 soldiers, both with "type" (which soldier, GUARD_TYPES)
+// and "respawn" (ac2editor/guards.py). In the game they come when Ezio is within 50 m and go past 60 m, to come back
+// new and calm; without "respawn" they stay once they have come. The handles are the civilians' (crowd.inc): a guard entry's "zone" there
+// is GUARD0 - its number; "pt" a post's 0, a patrol's point. Included in main.cpp (struct App's members).
+
+json* App::guards() {
+    auto it = edits.cur.map.find("guards");
+    return it != edits.cur.map.end() && it->is_array() && !it->empty() ? &*it : nullptr;
+}
+
+json* App::guard_of(int zone) {                       // a handle's guards
+    json* gs = guards();
+    int i = GUARD0 - zone;
+    return gs && zone <= GUARD0 && i < (int)gs->size() ? &(*gs)[i] : nullptr;
+}
+
+static const char* GUARD_TYPES[][3] = {             // name in the project, in the panel, what he is
+    {"militia", "Militia", "The ordinary Borgia soldier, with a sword."},
+    {"agile", "Agile", "Light and fast, with a short blade."},
+    {"brute", "Brute", "Big and slow, with a heavy weapon."},
+    {"seeker", "Seeker", "With a spear (the AC2-looking one of the VR room)."},
+    {"gunman", "Gunman", "With a gun: shoots from afar."},
+};
+static int guard_type(const json& g) {
+    std::string t = g.value("type", std::string("militia"));
+    for (int k = 0; k < IM_ARRAYSIZE(GUARD_TYPES); k++)
+        if (t == GUARD_TYPES[k][0]) return k;
+    return 0;
+}
+
+static bool guard_post(const json& g) { return g.value("kind", std::string()) == "post"; }
+static json& guard_place(json& g, int pt) { return guard_post(g) ? g["at"] : g["points"][pt]; }
+static int guard_count(const json& g) { return guard_post(g) ? 1 : (int)g["points"].size(); }
+
+// "" or what stops guards from building
+static std::string guard_problem(json& g) {
+    if (guard_post(g)) return "";
+    int n = (int)g["points"].size();
+    if (n < 2) return "a patrol needs at least 2 points";
+    for (int k = 1; k < n; k++)
+        if (length(crowd_pt(g["points"][k]) - crowd_pt(g["points"][k - 1])) < 1)
+            return "point " + std::to_string(k + 1) + " is under 1 m from the one before";
+    return "";
+}
+
+static V3 guard_ahead(float facing) {                 // the way a post's soldiers look (0: +Y)
+    float a = facing * 0.0174533f;
+    return V3(-std::sin(a), std::cos(a), 0);
+}
+
+void App::guard_press() {                             // a click with a guards' tool on
+    V3 at;
+    if (!mouse_hit(at)) { status = "Nothing there to stand on - click on the ground"; return; }
+    auto& gs = edits.cur.map["guards"];
+    if (crowd_pick == GUARD_POST) {
+        float facing = 0;                             // (turned to Ezio's start)
+        V3 start = edits.cur.map.contains("player_start") ? crowd_pt(edits.cur.map["player_start"]) : V3(0, 0, 0);
+        V3 d = start - at;
+        if (std::hypot(d.x, d.y) > 0.5f) facing = std::atan2(-d.x, d.y) * 57.29578f;
+        gs.push_back({{"kind", "post"}, {"at", crowd_json(at)}, {"facing", std::round(facing)}, {"guards", 4}});
+        guard_cur = (int)gs.size() - 1;
+        crowd_pick = -1;
+        status = "Post of 4 guards there, turned to Ezio's start - its panel turns it";
+    } else if (crowd_pick == GUARD_PATROL) {
+        gs.push_back({{"kind", "patrol"}, {"points", json::array({crowd_json(at)})}, {"guards", 2}});
+        guard_cur = (int)gs.size() - 1;
+        crowd_pick = GUARD_MORE;
+        status = "The patrol starts there - now click the points it walks, in order; Enter ends";
+    } else {
+        json* g = guard_of(GUARD0 - guard_cur);
+        if (!g || guard_post(*g)) { crowd_pick = -1; return; }
+        auto& points = (*g)["points"];
+        if (length(at - crowd_pt(points.back())) < 1) { status = "Points have to be at least 1 m apart"; return; }
+        points.push_back(crowd_json(at));
+        status = std::to_string(points.size()) + " point(s) - Enter ends, Backspace drops the last one";
+    }
+    selection.clear();
+    crowd_sel = true;
+    crowd_sel_zone = GUARD0 - guard_cur;
+    crowd_sel_pt = guard_count(gs[guard_cur]) - 1;
+    edits.commit();
+}
+
+void App::guard_delete(int zone, int pt) {            // a patrol's point, or the whole post / patrol
+    json* g = guard_of(zone);
+    if (!g) return;
+    if (!guard_post(*g) && pt >= 0 && pt < (int)(*g)["points"].size() && (*g)["points"].size() > 2) {
+        (*g)["points"].erase((*g)["points"].begin() + pt);
+        status = "Point removed (Ctrl+Z brings it back)";
+    } else {
+        json& gs = *guards();
+        gs.erase(gs.begin() + (GUARD0 - zone));
+        if (gs.empty()) edits.cur.map.erase("guards");
+        guard_cur = 0;
+        status = "Guards removed (Ctrl+Z brings them back)";
+    }
+    edits.commit();
+}
+
+void App::guard_handles(std::vector<CrowdHandle>& out) {
+    json* gs = guards();
+    if (!gs) return;
+    for (int i = 0; i < (int)gs->size(); i++) {
+        json& g = (*gs)[i];
+        int n = guard_count(g);
+        for (int k = 0; k < n; k++) {
+            V3 p = crowd_pt(guard_place(g, k));
+            out.push_back({GUARD0 - i, k, p, false});
+            if (i == guard_cur && !guard_post(g) && k + 1 < n)
+                out.push_back({GUARD0 - i, k + 1, (p + crowd_pt(g["points"][k + 1])) * 0.5f, true});
+        }
+    }
+}
+
+void App::guard_lines(std::vector<LineVert>& rl) {    // posts and the patrols' paths, on the ground
+    json* gs = guards();
+    if (!gs) return;
+    for (int i = 0; i < (int)gs->size(); i++) {
+        json& g = (*gs)[i];
+        uint32_t col = i == guard_cur ? rgba(1, 0.25f, 0.2f) : rgba(0.8f, 0.3f, 0.25f, 0.7f);
+        V3 up(0, 0, 0.15f);
+        auto ring = [&](V3 c, float size) {
+            for (int a = 0; a < 24; a++)
+                for (int e = a; e < a + 2; e++) rl.push_back({c + up + V3(size * std::cos(e * 0.2618f), size * std::sin(e * 0.2618f), 0), col});
+        };
+        if (guard_post(g)) {
+            V3 c = crowd_pt(g["at"]), ahead = guard_ahead(g.value("facing", 0.0f)), side(ahead.y, -ahead.x, 0);
+            ring(c, 2.2f);
+            rl.push_back({c, col});
+            rl.push_back({c + V3(0, 0, 4), col});
+            V3 tip = c + up + ahead * 4.0f;           // (an arrow: where they look)
+            for (V3 q : {c + up, tip, tip, tip - ahead * 1.2f + side * 0.7f, tip, tip - ahead * 1.2f - side * 0.7f}) rl.push_back({q, col});
+            continue;
+        }
+        auto& points = g["points"];
+        for (int k = 0; k < (int)points.size(); k++) {
+            V3 c = crowd_pt(points[k]);
+            ring(c, 0.8f);
+            if (k) {
+                rl.push_back({crowd_pt(points[k - 1]) + up, col});
+                rl.push_back({c + up, col});
+            }
+        }
+    }
+}
+
+std::string App::guard_label(const CrowdHandle& h, unsigned& col) {
+    json* g = guard_of(h.zone);
+    col = IM_COL32(255, 70, 55, 255);
+    if (!g || h.mid) return "";
+    std::string n = std::to_string(GUARD0 - h.zone + 1) + " ";
+    std::string who = std::string(GUARD_TYPES[guard_type(*g)][1]) + " x";
+    if (guard_post(*g)) return n + "Post, " + who + std::to_string((*g).value("guards", 4));
+    return h.pt ? std::to_string(h.pt + 1) : n + "Patrol, " + who + std::to_string((*g).value("guards", 2));
+}
+
+void App::ui_guards() {                               // the Map panel's guards
+    ImGui::SeparatorText("Guards");
+    auto button = [&](const char* label, int tool, const char* tip) {
+        bool on = crowd_pick == tool;
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.42f, 0.12f, 1));
+        if (ImGui::Button(label)) {
+            crowd_pick = on ? -1 : tool;
+            crowd_draft.clear();
+            crowd_drag = false;
+            if (!on) status = tool == GUARD_POST ? "Click the ground where the guards stand"
+                            : tool == GUARD_PATROL ? "Click the ground where the patrol starts"
+                                                   : "Click the next points of the patrol; Enter ends";
+        }
+        if (on) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+    };
+    button("+ Post", GUARD_POST, "Then click the ground: Borgia soldiers standing there, turned to Ezio's start.\n"
+                                 "In the game they come when Ezio is within 50 m. They warn him off, and fight.");
+    ImGui::SameLine();
+    button("+ Patrol", GUARD_PATROL, "Then click the ground: the points the soldiers walk, in order. Enter ends.\n"
+                                     "In the game they come when Ezio is within 50 m.");
+    json* gs = guards();
+    if (!gs) return;
+    if (guard_cur >= (int)gs->size() || guard_cur < 0) guard_cur = 0;
+    if (!guard_post((*gs)[guard_cur])) {
+        ImGui::SameLine();
+        button("+ Points##guard", GUARD_MORE, "Then click the ground: more points after the chosen patrol's last one. Enter ends.");
+    }
+    ImGui::TextDisabled("In the viewport: drag the points, Delete removes one.");
+    for (int i = 0; i < (int)gs->size(); i++) {
+        json& g = (*gs)[i];
+        std::string bad = guard_problem(g);
+        std::string t = std::to_string(i + 1) + ".  " + (guard_post(g) ? "Post" : "Patrol, " + std::to_string(g["points"].size()) + " points") +
+                        ", " + std::to_string(g.value("guards", 2)) + " " + GUARD_TYPES[guard_type(g)][1] +
+                        (g.value("respawn", true) ? "" : ", once") + "##guard" + std::to_string(i);
+        if (!bad.empty()) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.35f, 1));
+        if (ImGui::Selectable(t.c_str(), i == guard_cur)) guard_cur = i;
+        if (!bad.empty()) { ImGui::PopStyleColor(); if (ImGui::IsItemHovered()) ImGui::SetTooltip("It can't be built: %s.", bad.c_str()); }
+    }
+    ImGui::PushID("guard");
+    json& g = (*gs)[guard_cur];
+    int soldiers = g.value("guards", guard_post(g) ? 4 : 2);
+    ImGui::SetNextItemWidth(-110);
+    if (ImGui::SliderInt("Soldiers", &soldiers, 1, 4)) g["guards"] = soldiers;
+    if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+    int type = guard_type(g);
+    ImGui::SetNextItemWidth(-110);
+    if (ImGui::BeginCombo("Kind", GUARD_TYPES[type][1])) {
+        for (int k = 0; k < IM_ARRAYSIZE(GUARD_TYPES); k++) {
+            if (ImGui::Selectable(GUARD_TYPES[k][1], k == type) && k != type) {
+                if (k) g["type"] = GUARD_TYPES[k][0]; else g.erase("type");
+                edits.commit();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", GUARD_TYPES[k][2]);
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", GUARD_TYPES[type][2]);
+    bool respawn = g.value("respawn", true);
+    if (ImGui::Checkbox("Respawn", &respawn)) {
+        if (respawn) g.erase("respawn"); else g["respawn"] = false;
+        edits.commit();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: when Ezio goes more than 60 m away they go (even fighting or searching for him),\n"
+                          "and new ones, calm, are back at their places when he is within 50 m again.\n"
+                          "Off: once they have come they stay, wherever Ezio goes.");
+    if (guard_post(g)) {
+        float facing = g.value("facing", 0.0f);
+        ImGui::SetNextItemWidth(-110);
+        if (ImGui::SliderFloat("Turned", &facing, -180, 180, "%.0f deg")) g["facing"] = std::round(facing);
+        if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where they look: the arrow in the viewport.");
+    } else {
+        float walk = 0;
+        for (int k = 1; k < (int)g["points"].size(); k++) walk += length(crowd_pt(g["points"][k]) - crowd_pt(g["points"][k - 1]));
+        ImGui::TextDisabled("%.0f m long - to make a round, put the last point on the first", walk);
+    }
+    if (ImGui::Button("Show")) {
+        V3 a = crowd_pt(guard_place(g, 0)), b = a;
+        for (int k = 1; k < guard_count(g); k++) {
+            V3 q = crowd_pt(guard_place(g, k));
+            a = V3(std::min(a.x, q.x), std::min(a.y, q.y), std::min(a.z, q.z));
+            b = V3(std::max(b.x, q.x), std::max(b.y, q.y), std::max(b.z, q.z));
+        }
+        frame_box(a - V3(6, 6, 0), b + V3(6, 6, 2));
+    }
+    ImGui::SameLine();
+    bool gone = ImGui::Button("Remove");
+    if (!gone && ImGui::CollapsingHeader(guard_post(g) ? "Place (X/Y/Z)" : "Points (X/Y/Z)")) {
+        for (int k = 0; k < guard_count(g); k++) {
+            V3 p = crowd_pt(guard_place(g, k));
+            ImGui::PushID(k);
+            ImGui::SetNextItemWidth(-60);
+            if (ImGui::InputFloat3("##pt", &p.x, "%.2f")) guard_place(g, k) = crowd_json(p);
+            if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
+            if (!guard_post(g)) { ImGui::SameLine(); ImGui::Text("%d", k + 1); }
+            ImGui::PopID();
+        }
+    }
+    ImGui::PopID();
+    if (gone) { crowd_sel = crowd_drag = false; guard_delete(GUARD0 - guard_cur, -1); }
+}
