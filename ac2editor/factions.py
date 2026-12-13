@@ -7,6 +7,7 @@ room's own groups (the maps' base) - as the guards (guards.py), to be tried in t
     harassers   GEN_3_Harassers_019             GcLHarassers, 3 CR_G_Harasser (minstrels and beggars after Ezio)
     herald      Coord_Herald_001                GcLOrator, CR_G_Herald (Ezio's notoriety, against money)
     official    Coord_Notoriety_Official_001    GcLWander, CR_G_Ufficiali (off in the room: put on here)
+    horse       VRT_Nav_Horse_HorseSpawner_001  GcLHorse, CR_Horse (a horse to ride)
 
 The three groups for hire come by the room's own "Spawn" strategy (SpawnStrategyParams, 0xF9CF9074 = 3: at once, at
 their places by the owner) and are kept so; the others by Blob, which needs the civilians' regions, and take the
@@ -25,6 +26,8 @@ KINDS = {   # name: (block, entity, character, his DynamicReferenceFastLoadData 
     "harassers": ("DataBlock_VRT_Social_Distractions", "GEN_3_Harassers_019", 0x39ED6E51, ("Cell00186_DataBlock", 0xBC8BB332)),
     "herald": ("DataBlock_VRT_Social_Notoriety_Heralds", "Coord_Herald_001", 0x758FF837, ("Cell00077_DataBlock", 0xBC8BB2DA)),
     "official": ("DataBlock_VRT_Social_Notoriety_Officials", "Coord_Notoriety_Official_001", 0x895B855E, None),
+    "horse": ("DataBlock_VRC_Combat_Assassinate_Body", "VRT_Nav_Horse_HorseSpawner_001", 0xA6D5AF00,
+              ("Cell00074_DataBlock", 0xBC8BB2D8)),             # GcLHorse, Sphere already: a horse Ezio can ride
 }
 BLOB = "BlobStrategyParams"
 PREFIX = "Studio_People"

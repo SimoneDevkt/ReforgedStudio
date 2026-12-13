@@ -364,7 +364,10 @@ class Copier:
         rows = {i: r for i, r in self.rows.items() if i not in have}
         record = C.add_rows(record, rows, [i for i in self.active if i in rows], self.outside)
         N.forge_write.set_payload(self.image, home, C.packed(record))
-        C.copy_character_resources(self.image, self.stock.image, {i for i, _ in self.outside})
+        missing = C.copy_character_resources(self.image, self.stock.image, {i for i, _ in self.outside})
+        if missing:                                         # (the room names them, Rome has them: the captain...)
+            from . import rome
+            rome.copy(self.image, missing, log=log)
         log(what)
 
 

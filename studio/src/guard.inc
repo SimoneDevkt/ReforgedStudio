@@ -25,6 +25,10 @@ static const char* GUARD_TYPES[][3] = {             // name in the project, in t
     {"brute", "Brute", "Big and slow, with a heavy weapon."},
     {"seeker", "Seeker", "With a spear (the AC2-looking one of the VR room)."},
     {"gunman", "Gunman", "With a gun: shoots from afar."},
+    {"leader", "Captain", "A Borgia captain (Rome's), with a sword: tougher than the militia."},
+    {"papal", "Papal guard", "The Pope's Swiss guard (Rome's), with a sword."},
+    // (Rome's Seeker "seeker_rome" is in ac2editor/guards.py but never comes, even with the captain's look: handoff §28)
+    {"crossbowman", "Crossbowman", "Rome's crossbowman: shoots from afar, as on the roofs."},
 };
 static int guard_type(const json& g) {
     std::string t = g.value("type", std::string("militia"));
@@ -40,6 +44,7 @@ static const char* GROUP_TYPES[][3] = {             // name in the project, in t
     {"harassers", "Harassers", "3 minstrels and beggars: they come after Ezio."},
     {"herald", "Herald", "A herald: paid, he lowers Ezio's notoriety."},
     {"official", "Official", "An official walking about: bribed, he lowers Ezio's notoriety."},
+    {"horse", "Horse", "A horse Ezio can ride (it comes when he is within 50 m)."},
 };
 static bool guard_group(const json& g) { return g.value("kind", std::string()) == "group"; }
 static int group_type(const json& g) {

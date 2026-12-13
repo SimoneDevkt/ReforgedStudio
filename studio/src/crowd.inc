@@ -475,11 +475,33 @@ void App::ui_crowd() {                                // the Map panel's civilia
         z["spawn_only"] = does == 0;
         changed = true;
     }
-    const char* kinds[] = {"mixed", "women", "men"};
+    static const char* kinds[][3] = {                 // (ac2editor/crowds.py: CHARACTER_SETS, PRESETS)
+        {"mixed", "Pilgrims", "Country folk on the road, men and women (the VR room's own)."},
+        {"women", "Pilgrims: women", "Country women on the road."},
+        {"men", "Pilgrims: men", "Country men on the road."},
+        {"farmers", "Farmers", "Farmers, men and women."},
+        {"townsfolk", "Townsfolk", "Townsfolk and farmers, as on a small town's streets."},
+        {"poor", "Poor", "The poor: Rome's Tiber district."},
+        {"middle", "Middle class", "Shopkeepers and craftsmen: Rome's medieval streets."},
+        {"rich", "Rich", "The well-off: Rome's Renaissance avenues."},
+        {"city", "City (mixed)", "Rich, middle class and poor together, as on Rome's busy streets."},
+        {"monks", "Monks", "Monks."},
+        {"cardinals", "Cardinals", "Cardinals (Rome's: copied from Rome's archive)."},
+        {"vatican", "Vatican", "Mostly cardinals, some of the rich: Rome's Vatican Avenue."},
+    };
     std::string who = z.value("residents", std::string("mixed"));
-    int w = who == "women" ? 1 : who == "men" ? 2 : 0;
+    int w = 0;
+    for (int k = 0; k < IM_ARRAYSIZE(kinds); k++)
+        if (who == kinds[k][0]) w = k;
     ImGui::SetNextItemWidth(-110);
-    if (ImGui::Combo("Who", &w, "Men and women\0Women\0Men\0")) { z["residents"] = kinds[w]; changed = true; }
+    if (ImGui::BeginCombo("Who", kinds[w][1])) {
+        for (int k = 0; k < IM_ARRAYSIZE(kinds); k++) {
+            if (ImGui::Selectable(kinds[k][1], k == w) && k != w) { z["residents"] = kinds[k][0]; changed = true; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kinds[k][2]);
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kinds[w][2]);
     if (spot) {
         float r = z.value("radius", 3.0f);
         ImGui::SetNextItemWidth(-110);

@@ -148,8 +148,9 @@ With the singleplayer folder set:
   **+ People walking** then click the points of their route: **Enter** ends it, a click on the first point makes a loop.
   - In the viewport, drag the points (and Ezio's start) to move them; drag a small point between two to add one;
     **Delete** removes the chosen one.
-  - In **Map**, each group's number of people (about: the game decides who appears), standing or walking, men or women,
-    its spread, or its route's width, loop and direction. **Duplicate** copies a group beside it.
+  - In **Map**, each group's number of people (about: the game decides who appears), standing or walking, who they
+    are (**Who**: pilgrims, farmers, townsfolk, the poor, the middle class, the rich, a city's mix of the three,
+    monks, cardinals, or the Vatican's mix of cardinals and the rich - cardinals copied from Rome's archive), its spread, or its route's width, loop and direction. **Duplicate** copies a group beside it.
   - **View > Navmesh** (**N**) shows or hides where people will be able to walk, before building: round the groups and
     where the camera looks (**Shift+N**: there, now). It follows your changes. Blue: the ground; red: its edges; orange:
     drops; yellow: a route as the build will change it. A group that can't be built is red in the list.
@@ -167,11 +168,12 @@ With the singleplayer folder set:
   standing there, turned to Ezio's start (the arrow; **Turned** in the panel changes it). **+ Patrol** then click the
   points they walk, in order; **Enter** ends. 1 to 4 soldiers each. In the game they come when Ezio is within 50 m
   and go when he is past 60 m; they warn him off and fight. No civilians are needed under them.
-  - **Kind**: which soldier - Militia (sword), Agile, Brute, Seeker (spear) or Gunman.
+  - **Kind**: which soldier - Militia (sword), Agile, Brute, Seeker (spear), Gunman, or Rome's own: Captain,
+    Papal guard, Crossbowman (copied from Rome's archive when built).
   - **Respawn** (on by default): when Ezio goes past 60 m they go, even fighting or searching for him, and new calm
     ones are back at their places when he comes within 50 m. Off: once they have come they stay.
   - **+ Group** (pick the kind beside it, then click the ground): courtesans, thieves or mercenaries Ezio can hire,
-    harassers (minstrels and beggars), a herald or an official who lowers his notoriety. Drawn violet, turned like a
+    harassers (minstrels and beggars), a herald or an official who lowers his notoriety, or a horse to ride. Drawn violet, turned like a
     post (**Turned**); **Kind** changes what they are.
   - In the viewport, drag the points to move them; drag a small point between two of a patrol to add one; **Delete**
     removes the chosen point (a post, or a patrol's last two: the whole thing). **+ Points** adds more at the end.

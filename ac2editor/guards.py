@@ -51,7 +51,16 @@ TYPES = {   # name: (character, (block, entity, character there) whose SpawnNPCP
     "seeker": (0xC9DC9663, ("DataBlock_VRC_Combat_Survival", "Coord_Ambush_VRC_Survival_Seeker_003", 0xD48918F4),
                ("Cell00037_DataBlock", 0xBC8BB2B0)),       # (Rome's Seeker with his spear, worn by the room's own)
     "gunman": (0x4F94AD75, (*SPHERE, 0x4F94AD75), ("Cell00039_DataBlock", 0xBC8BB2A7)),
+    # the room names them, Rome's archive has them (rome.py): the captain, Rome's Seeker, the Pope's guard
+    "leader": (0xD48918D4, ("DataBlock_VRC_Combat_Survival", "Coord_Ambush_VRC_Survival_Elite_002", 0xD48918D4),
+               ("Cell00321_DataBlock", 0xBC8BB2A6)),
+    "seeker_rome": (0xD48918F4, ("DataBlock_VRC_Combat_Survival", "Coord_Ambush_VRC_Survival_Seeker_003", 0xD48918F4),
+                    None),      # (the room's in Cell00112 didn't get him ready: the militia's, made his - handoff §28)
+    "papal": (0x4F94B1E8, ("DataBlock_VRC_Combat_Survival", "Coord_Ambush_VRC_Survival_SwissGuard_002", 0x4F94B1E8), None),
+    # Rome's crossbowman: the gunman's, his row of the look's table Rome's (56), the horsemen's crossbow
+    "crossbowman": (0xC6E7FB3B, (*SPHERE, 0x4F94AD75), None),
 }
+CROSSBOW = ("DataBlock_VRC_Combat_Assassinate", "Borgia_Archetype_Horsemen_Patrol_1guard_002", 0xB16D6F3D, 56)
 UNSPAWN, NEVER = "0xF02D3C85", 100000.0             # SphereStrategyParams: past this (m) they are taken away
 MAX_GUARDS = 4
 PREFIX = "Studio_Guard"
@@ -127,9 +136,34 @@ def _soldier(cp, spec, soldier):
     if hasattr(layers, "fields"):
         layers.fields["LayerActions"] = []
     R.obj(o.fields["0xB7FAB88F"]).fields[CHARACTER].id = C.id_bytes(character)
-    cp.outside.discard((there, links.get(there)))
+    if there != character:                           # (not his: the donor's own)
+        cp.outside.discard((there, links.get(there)))
+    if soldier == "crossbowman":
+        _crossbow(cp, o)
+    if all(k != character for k, _ in cp.outside):      # (Rome's, not linked in the room: as Rome links him)
+        cp.outside.add((character, links.get(character, 1)))
     cp.renew(o)
     spec.fields[NPCS] = [npc]
+
+
+def _crossbow(cp, npc):
+    """The gunman's SpawnNPCParams made the crossbowman's: his look's row, the horsemen's crossbow for the gun."""
+    block, name, pack, row = CROSSBOW
+    tree = cp.stock.tree(block, name)
+    item = next(o for o in R.objects(tree.obj) if cp.schema.name_of(o.type_hash) == "SpawnInventoryParams"
+                and C.uid(o.fields["EntityPack"]) == pack)
+    item = clone(item)
+    cp.renew(item)
+    for o in R.objects(npc):
+        if "0x130EF17D" in o.fields:
+            o.fields["0x130EF17D"] = struct.pack("<I", row)
+    slot = npc.fields["InventoryItems"][0]                  # (the gun's place, the crossbow in it)
+    if getattr(slot, "obj", None) is not None:
+        slot.obj = item
+    else:
+        npc.fields["InventoryItems"][0] = item
+    for i, kind in ((pack, cp.stock.block(block)[0][pack]), (0xC6E7FB3B, 1)):
+        cp.outside.add((i, kind))
 
 
 def _sphere(cp, spec, respawn=True):
@@ -216,13 +250,15 @@ def apply(image, base, spec, taken, log=print):
         (_post if edit["kind"] == "post" else _patrol)(cp, n, edit)
 
     for soldier in dict.fromkeys(e["type"] for e in edits):   # (each soldier got ready with the HOME cell)
-        character, _, (block, i) = TYPES[soldier]
+        character, _, ready = TYPES[soldier]
+        block, i = ready or PRELOAD                          # (none in the room for him: the militia's, made his)
         links, data, _, _, rows = cp.stock.block(block)
         ready = cp.codec.decode(C.body(data, rows[i]))
         ready.obj.fields["DataLayerFilter"].fields["LayerActions"] = []
+        ready.obj.fields["0x5C815D26"].id = C.id_bytes(character)
         ready.obj.id = cp.fresh()
         cp.add(ready, _ready(soldier), kind=N.FASTLOAD)
-        cp.outside.add((character, links[character]))
+        cp.outside.add((character, links.get(character, 1)))     # (Rome's: not linked in the room, as Rome links them)
     posts = sum(e["kind"] == "post" for e in edits)
     cp.commit(log, f"guards: {posts} posts, {len(edits) - posts} patrols, "
                    f"{sum(e['guards'] for e in edits)} soldiers")
