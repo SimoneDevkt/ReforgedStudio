@@ -640,6 +640,7 @@ struct App {
     void ui_race();
     // guards (guard.inc)
     int guard_cur = 0;                            // the post / patrol shown in the Map panel
+    int group_next = 0;                           // the kind of people "+ Group" puts down (guard.inc)
     json* guards();
     json* guard_of(int zone);
     void guard_press();

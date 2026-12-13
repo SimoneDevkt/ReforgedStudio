@@ -8,6 +8,7 @@ static const int RACE0 = -100;                        // the races' handles (rac
 static const int RACE_NEW = -7, RACE_MORE = -8;       // crowd_pick: the next click starts a race / adds a point
 static const int GUARD0 = -1000;                      // the guards' handles (guard.inc)
 static const int GUARD_POST = -9, GUARD_PATROL = -10, GUARD_MORE = -11;     // crowd_pick: a post / a patrol / its points
+static const int GUARD_GROUP = -12;                                         //   / another group (guard.inc)
 static bool race_zone(int zone) { return zone <= RACE0 && zone > GUARD0; }
 static json& race_place(json& r, int pt);
 static json& guard_place(json& g, int pt);
@@ -180,7 +181,7 @@ bool App::crowd_press() {
         return true;
     }
     if (crowd_pick == RACE_NEW || crowd_pick == RACE_MORE) { race_press(); return true; }
-    if (crowd_pick == GUARD_POST || crowd_pick == GUARD_PATROL || crowd_pick == GUARD_MORE) { guard_press(); return true; }
+    if (crowd_pick == GUARD_POST || crowd_pick == GUARD_PATROL || crowd_pick == GUARD_MORE || crowd_pick == GUARD_GROUP) { guard_press(); return true; }
     if (crowd_pick != -1) return false;
     const CrowdHandle* hit = nullptr;
     std::vector<CrowdHandle> hs = crowd_handles();

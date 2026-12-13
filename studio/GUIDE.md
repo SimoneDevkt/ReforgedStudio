@@ -163,13 +163,16 @@ With the singleplayer folder set:
     chosen one (the start: the whole race). **+ Points** adds more at the end.
   - In **Map**: the seconds, the points' size, and the messages when won and lost (the game's own phrases, in its
     language). A race that can't be built is red in the list.
-* **Guards on a new Brotherhood map**: in **Map**, under *Guards*, **+ Post** then click the ground: Borgia soldiers
+* **Guards on a new Brotherhood map**: in **Map**, under *Guards and people*, **+ Post** then click the ground: Borgia soldiers
   standing there, turned to Ezio's start (the arrow; **Turned** in the panel changes it). **+ Patrol** then click the
   points they walk, in order; **Enter** ends. 1 to 4 soldiers each. In the game they come when Ezio is within 50 m
   and go when he is past 60 m; they warn him off and fight. No civilians are needed under them.
   - **Kind**: which soldier - Militia (sword), Agile, Brute, Seeker (spear) or Gunman.
   - **Respawn** (on by default): when Ezio goes past 60 m they go, even fighting or searching for him, and new calm
     ones are back at their places when he comes within 50 m. Off: once they have come they stay.
+  - **+ Group** (pick the kind beside it, then click the ground): courtesans, thieves or mercenaries Ezio can hire,
+    harassers (minstrels and beggars), a herald or an official who lowers his notoriety. Drawn violet, turned like a
+    post (**Turned**); **Kind** changes what they are.
   - In the viewport, drag the points to move them; drag a small point between two of a patrol to add one; **Delete**
     removes the chosen point (a post, or a patrol's last two: the whole thing). **+ Points** adds more at the end.
 * **A Brotherhood map's people (read only)**: on any Brotherhood singleplayer map (Rome, the VR Room...), **Show >

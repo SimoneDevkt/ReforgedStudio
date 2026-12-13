@@ -380,7 +380,7 @@ std::string Edits::apply_project(const json& j) {
         json ok = json::array();
         for (auto& g : j["guards"]) {
             std::string kind = g.is_object() ? g.value("kind", std::string()) : "";
-            bool good = kind == "post" ? g.contains("at") && place(g["at"]) && (!g.contains("facing") || g["facing"].is_number())
+            bool good = kind == "post" || kind == "group" ? g.contains("at") && place(g["at"]) && (!g.contains("facing") || g["facing"].is_number())
                       : kind == "patrol" && g.contains("points") && g["points"].is_array() && !g["points"].empty() &&
                             std::all_of(g["points"].begin(), g["points"].end(), place);
             if (good && g.contains("guards") && !g["guards"].is_number()) good = false;

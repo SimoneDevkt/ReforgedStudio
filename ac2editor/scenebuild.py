@@ -914,7 +914,9 @@ def build(req, log=print, out_root=None, stock=None):
     crowd = req.get("crowd")
     start, rebuild_nav = req.get("player_start"), bool(req.get("rebuild_nav"))     # (new Brotherhood maps)
     race_specs = req.get("races") or []
-    guard_specs = req.get("guards") or []
+    guard_specs = [g for g in req.get("guards") or [] if g.get("kind") != "group"]
+    people_specs = [dict(kind=g.get("type"), at=g.get("at"), facing=g.get("facing", 0))       # (factions.py's)
+                    for g in req.get("guards") or [] if g.get("kind") == "group"]
     report, warnings = [], []
 
     for k, label in (("regions", "ground/navmesh regions"), ("sculpts", "ground sculpts"), ("routes", "crowd routes")):
@@ -933,7 +935,7 @@ def build(req, log=print, out_root=None, stock=None):
         usable_places, more = stock(usable_places)
         copies = copies + more
 
-    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs             and not guard_specs:
+    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs             and not guard_specs and not people_specs:
         raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
 
     # Resolve library assets when placing
@@ -961,7 +963,7 @@ def build(req, log=print, out_root=None, stock=None):
     taken = templates.shared_ids(game_key, log=log)
     from . import acr, newmap
     new = newmap.base_of(img) if layout == "acb_sp" else None
-    if crowd is not None or start or race_specs or guard_specs:
+    if crowd is not None or start or race_specs or guard_specs or people_specs:
         if new is None:
             raise ValueError("Civilian areas, races, guards, Ezio's start and rebuilt navigation are for new Studio "
                              "maps of Brotherhood.")
@@ -971,6 +973,9 @@ def build(req, log=print, out_root=None, stock=None):
     if guard_specs:
         from . import guards
         guard_specs = guards.settings(guard_specs)
+    if people_specs:
+        from . import factions
+        people_specs = factions.settings(people_specs)
     world = None
     if layout == "acr_sp":
         world = acr.World(src, img, plain)
@@ -1840,6 +1845,8 @@ def build(req, log=print, out_root=None, stock=None):
         races.apply(img, new, race_specs, taken, log=log)
     if guard_specs:
         guards.apply(img, new, guard_specs, taken, log=log)
+    if people_specs:
+        factions.apply(img, new, people_specs, taken, log=log)
 
     # AC2 engine safety warnings
     if max_cell_objs > CELL_OBJ_WARN:
@@ -1865,6 +1872,8 @@ def build(req, log=print, out_root=None, stock=None):
         report.append(races.verify(dest, race_specs))
     if guard_specs:
         report.append(guards.verify(dest, guard_specs))
+    if people_specs:
+        report.append(factions.verify(dest, people_specs))
     if start and max(abs(a - b) for a, b in zip(newmap.player_start(dest), start)) > 1e-3:
         raise ValueError("Ezio's start does not read back.")
 
