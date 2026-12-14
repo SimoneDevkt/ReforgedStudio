@@ -1,5 +1,7 @@
-"""The singleplayer games' characters (Brotherhood), read only, for the Characters workspace: charview.py's answers
-(personas, character) for a singleplayer character.
+"""The singleplayer games' characters (Brotherhood, Revelations, AC2), read only, for the Characters workspace:
+charview.py's answers (personas, character) for a singleplayer character. The three games' characters are the same
+objects (Revelations' and AC2's read with their own schema, gameread); what differs is noted where it matters (a
+Revelations mesh's trailing u32, its vertex format 1, AC2's vertex scale).
 
 A character is an EntityBuilder (CR_E_Militia, CR_F_Rich, Ezio's...): a base Entity, then the BuildTables it applies
 in order (its 0x83EB0717 list: CR_E_Militia_Visuel, ACR_M_Heads_ToughAndMean, ACR_Eyes color, Guards_FamiliyColors,
@@ -39,8 +41,9 @@ for _p in (REPO, HERE):
 
 from ac3editor.workspace import WORK  # noqa: E402
 
-VERSION = 2
+VERSION = 9
 FIRST_ID = 1_000_000                                # (the Characters workspace's ids: AC3MP's personas are below)
+GAME_IDS = {"ACB": 1_000_000, "ACR": 2_000_000, "AC2": 3_000_000}   # (each game's from its own: game_of_id)
 CACHE = os.path.join(WORK, "cache", "studio", "chars", "sp")
 
 
@@ -56,10 +59,18 @@ INDEXED = {T_BUILDER, T_TABLE, T_LOD, T_MESH, T_MATERIAL, T_TEXSET, T_TEXMAP}
 APPLIED, SELECTOR, SELECTION, SEL_ROW = "0x83EB0717", "0xBE2F95E0", "0x4C722EA0", "0x130EF17D"
 NOT_LOOKS = ("_AI_", "ANIM", "VOICE", "FOLEY", "COLLISIONLAYER", "SIZE_")      # (tables not followed: no parts)
 CELL_VALUE = {0x00: 1, 0x06: 4, 0x07: 4, 0x0A: 4, 0x0D: 16, 0x0E: 16, 0x12: 5, 0x19: 4}   # (by kind: its bytes)
-GAMES = {"ACB": ("Brotherhood", lambda n: n == "DataPC.forge" or n.startswith("DataPC_ACR_"))}
-KINDS = (("CR_E_", "guards"), ("CR_Horse", "horses"), ("CR_C_", "courtesans"), ("CR_T_", "thieves"),
-         ("CR_M_", "mercenaries"), ("CR_U_", "unique"), ("CR_G_", "gameplay"), ("_Ezio", "Ezio"),
-         ("CR_", "citizens"))
+GAMES = {"ACB": ("Brotherhood", lambda n: n == "DataPC.forge" or n.startswith("DataPC_ACR_")),
+         "ACR": ("Revelations", lambda n: n == "DataPC.forge" or n.startswith(("DataPC_ACFE_", "DataPC_LGS_", "DataPC_EXO_"))),
+         "AC2": ("AC2", lambda n: n.startswith("DataPC") and n not in ("DataPC_TitleScreen.forge",)
+                 and not n.startswith("DataPC_extra"))}
+KINDS = {                                           # (a name's start -> its kind, by game)
+    "ACB": (("_Ezio", "Ezio"), ("CR_E_", "guards"), ("CR_Horse", "horses"), ("CR_C_", "courtesans"),
+            ("CR_T_", "thieves"), ("CR_M_", "mercenaries"), ("CR_U_", "unique"), ("CR_G_", "gameplay"), ("CR_", "citizens")),
+    "ACR": (("_CC_U_Ezio", "Ezio"), ("_CC_E_", "guards"), ("_CC_C_", "citizens"), ("_CC_G_", "gameplay"),
+            ("_CC_U_", "unique"), ("_CC_MP_", "multiplayer personas"), ("_CC_", "other")),
+    "AC2": (("CU_Ezio", "Ezio"), ("CE_", "guards"), ("CC_", "courtesans"), ("CT_", "thieves"), ("CM_", "mercenaries"),
+            ("CU_", "unique"), ("CG_", "gameplay"), ("CF_", "citizens"), ("CS_", "citizens"), ("CV_", "citizens")),
+}
 
 
 def rows_of(body):
@@ -116,7 +127,8 @@ def _forges(game):
     d = _game_dir(game)
     want = GAMES[game][1]
     names = sorted(n for n in os.listdir(d) if n.endswith(".forge") and want(n))
-    names.sort(key=lambda n: (n != "DataPC_ACR_Rome.forge", n != "DataPC.forge", n))   # (Rome's first: the most)
+    names.sort(key=lambda n: (n not in ("DataPC_ACR_Rome.forge", "DataPC_Firenze.forge"), n != "DataPC.forge", n))
+                                                    # (Rome's, Florence's first: the most)
     return [os.path.join(d, n) for n in names]
 
 
@@ -151,35 +163,50 @@ def forge_index(path, log=print):
     return res
 
 
-def _kind(name):
-    return next((k for pre, k in KINDS if name.startswith(pre) or pre in name), "other")
+def _kind(game, name):
+    n = name.strip()
+    return next((k for pre, k in KINDS[game] if n.startswith(pre) or (pre[0] == "_" and pre in n)), "other")
+
+
+def game_of_id(pid):
+    return max((g for g, first in GAME_IDS.items() if pid >= first), key=GAME_IDS.get, default=None)
 
 
 def personas(game="ACB", log=print):
     """-> [dict(id, name, internal, kit, game, group, forge)]: every character of the game's maps, once (by name; the
-    first map that has it: Rome, then DataPC.forge, then the others by name)."""
+    first map whose copy gives parts: Rome, then DataPC.forge, then the others by name)."""
     forges = _forges(game)
+    from ac2editor import gameread
+    gameread.worlds_for(forges[0])                  # (AC2's schema first: a wrapped exe stops here, nothing read)
     key = "_".join(_stamp(p) for p in forges)
-    out = os.path.join(CACHE, f"personas_{game}_{zlib.crc32(key.encode()):08x}_v{VERSION}.json")
+    out = os.path.join(CACHE, f"personas_{game}_{zlib.crc32(key.encode()):08x}_v{VERSION}_l2.json")
     if os.path.exists(out):
         with open(out, encoding="utf-8") as fh:
             return json.load(fh)
-    seen, rows = set(), []
+    found = {}                                       # (name -> [(forge, uid)] in the forges' order)
     for p in forges:
         for name, uid in forge_index(p, log=log)["builders"]:
-            if name in seen:
-                continue
-            seen.add(name)
-            rows.append(dict(name=name.strip(), internal=name, kit=True, game=game, uid=uid, forge=os.path.basename(p),
-                             group=f"{GAMES[game][0]}: {_kind(name)} (read only)"))
+            found.setdefault(name, []).append((os.path.basename(p), uid))
+    objs, rows, left = {}, [], 0
+    for name, where in found.items():                # (the first copy whose tables give parts: leftovers - AC2's
+        for forge, uid in where:                     # builders in Revelations, their tables gone - aren't listed)
+            o = objs.get(forge) or objs.setdefault(forge, _Objects(game, forge, log=log))
+            look = _Look(o, {})
+            look.walk(uid)
+            if look.parts:
+                rows.append(dict(name=name.strip(), internal=name, kit=True, game=game, uid=uid, forge=forge,
+                                 group=f"{GAMES[game][0]}: {_kind(game, name)} (read only)"))
+                break
+        else:
+            left += 1
     rows.sort(key=lambda r: (r["group"], r["name"].lower()))
     for k, r in enumerate(rows):
-        r["id"] = FIRST_ID + k
+        r["id"] = GAME_IDS[game] + k
     os.makedirs(CACHE, exist_ok=True)
     with open(out + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(rows, fh, indent=1)
     os.replace(out + ".tmp", out)
-    log(f"characters: {len(rows)} {GAMES[game][0]} characters in {len(forges)} archives")
+    log(f"characters: {len(rows)} {GAMES[game][0]} characters in {len(forges)} archives ({left} without parts left out)")
     return rows
 
 
@@ -194,6 +221,8 @@ class _Objects:
         self.forges = [os.path.join(d, n) for n in names]
         self.indexes = [forge_index(p, log=log) for p in self.forges]
         self.records = {}
+        from ac2editor import gameread
+        self.codec = gameread.worlds_for(self.forges[0]).codec     # (Revelations', AC2's: Brotherhood's field names)
 
     def _record(self, k, i):
         key = (k, i)
@@ -224,11 +253,12 @@ class _Objects:
         got = self._find(uid)
         if got is None:
             return None
-        from ac2editor import newmap as N
-        try:
-            return N._Worlds().codec.decode(got[2]).obj
-        except Exception:  # noqa: BLE001
-            return None
+        for body in (got[2], got[2][:-4]):           # (Revelations' meshes: a u32 after what its schema reads)
+            try:
+                return self.codec.decode(body).obj
+            except Exception:  # noqa: BLE001
+                continue
+        return None
 
 
 # ------------------------------------------------------------------------------------------------ a character --
@@ -315,6 +345,30 @@ class _Look:
         return (", ".join(names[:3]) or "(no parts)") + f"  ({w})"
 
 
+SKIN_SCALE = {"AC2": 16.0}     # (m per 32767 of a skinned vertex: 10 in Brotherhood and Revelations, 16 in AC2 - the
+                               # same heads and bodies, MA_Brown_A, CG_Ufficiali_Body, are 1.600 times as big there)
+
+
+def _mesh(body, game="ACB"):
+    """ac2data._parse_mesh, a skinned mesh's positions in metres: vertex format 0 (32 bytes) and 1 (36: Revelations'
+    beards, more after the UVs) both q x 10 / 32767 (AC2's x 16: SKIN_SCALE; the map reader takes 1 as a static
+    format, scaled by w)."""
+    import numpy as np
+    from ac2editor import ac2data as D
+    got = D._parse_mesh(body)
+    md = body.find(D.B_MESH_DATA)
+    if isinstance(got, str) or body[md + 5] not in (0, 1):
+        return got
+    scale = np.float32(SKIN_SCALE.get(game, 10.0) / 32767.0)
+    stride = body[md + 6]
+    p = md + 11 + 32 * struct.unpack_from("<I", body, md + 7)[0]
+    p += 4 + 32 * struct.unpack_from("<I", body, p)[0]
+    n = struct.unpack_from("<I", body, p)[0] // stride
+    vb = np.frombuffer(body[p + 4:p + 4 + n * stride], np.uint8).reshape(n, stride)
+    raw = vb[:, :6].copy().view("<i2").reshape(n, 3).astype(np.float32)
+    return (raw * scale,) + tuple(got[1:])
+
+
 def _s21(x):
     x &= 0x1FFFFF
     return x - 0x200000 if x & 0x100000 else x
@@ -343,17 +397,86 @@ def mesh_bones(tree):
     return out
 
 
+FAR = 0.5          # (m: a move this long is always made - a body part away: hands 0.93, legs 0.57, neck 1.61, hair 1.71;
+                   # a shorter one only when it brings the part nearer the parts placed)
+
+
+def _near(pts, placed, rng):
+    """The median distance from (a sample of) pts to the nearest of (a sample of) placed."""
+    import numpy as np
+    a = pts[rng.choice(len(pts), min(len(pts), 200), replace=False)]
+    b = placed[rng.choice(len(placed), min(len(placed), 4000), replace=False)]
+    return float(np.median(np.sqrt(((a[:, None, :] - b[None, :, :]) ** 2).sum(-1)).min(1)))
+
+
 def offsets(meshes):
-    """[(vertices, {bone: (R, t)})] -> each mesh's move (3,) into the character's frame. Most parts are modelled in
-    it; some (the Universal hands, necks, hair, eyes - shared by bodies of other sizes) are modelled elsewhere, their
-    bones' inverse binds saying so: the same bone's R in every part, its t moved. The frame is the tallest part's;
-    each other part, taken in the order of the bones it shares with those placed, moves by the median of R (t - t0)
-    over them, and its other bones join (moved back into the frame)."""
+    """[(vertices, {bone: (R, t)})] -> each mesh's (rotation (3, 3), move (3,)) into the character's frame: its
+    vertices v go to rotation @ v + move. Most parts are modelled in that frame; some (the Universal hands, legs,
+    necks, hair, eyes - shared by bodies of other sizes) are modelled elsewhere, their bones' inverse binds saying
+    so: a bone's local point is R^T p + t in each part, so a part's point q is, in the frame,
+    R0 (R^T q + t - t0) = (R0 R^T) q + R0 (t - t0) (R0, t0: the bone in the parts placed). The frame is the tallest
+    part's; each other part, taken in the order of the bones it shares with those placed, turns by its first shared
+    bone's R0 R^T and moves by the median of R0 (t - t0) over them - a short move (under FAR) only when it brings the
+    part nearer the parts placed: some parts are bound on a slightly other pose but modelled in place (Desmond's head
+    and hands, 0.21 m off by their binds) - and its other bones join, brought into the frame."""
     import numpy as np
     n = len(meshes)
-    moves = [np.zeros(3) for _ in range(n)]
+    out = [(np.eye(3), np.zeros(3)) for _ in range(n)]
     if not n:
-        return moves
+        return out
+    rng = np.random.default_rng(0)
+    first = max(range(n), key=lambda k: float(np.ptp(meshes[k][0][:, 2])) if len(meshes[k][0]) else 0.0)
+    ref = dict(meshes[first][1])
+    placed = [np.asarray(meshes[first][0], np.float64)]
+    todo = set(range(n)) - {first}
+    while todo:
+        k = max(todo, key=lambda j: (sum(1 for b in meshes[j][1] if b in ref), -j))
+        todo.discard(k)
+        pts = np.asarray(meshes[k][0], np.float64)
+        bones = meshes[k][1]
+        shared = [b for b in bones if b in ref]
+        if shared and len(pts):
+            rot = ref[shared[0]][0] @ bones[shared[0]][0].T
+            if np.abs(rot - np.eye(3)).max() < 0.02:
+                rot = np.eye(3)
+            d = np.median([ref[b][0] @ ((bones[b][1] - ref[b][1]) / 65536.0) for b in shared], axis=0)
+            if np.linalg.norm(d) <= 0.005 and rot is not None and np.array_equal(rot, np.eye(3)):
+                pass
+            elif np.linalg.norm(d) > FAR or not np.array_equal(rot, np.eye(3)):
+                out[k] = (rot, d)
+            else:
+                body = np.concatenate(placed)
+                if _near(pts @ rot.T + d, body, rng) < _near(pts, body, rng):
+                    out[k] = (rot, d)
+        rot, d = out[k]
+        for b, (R, t) in bones.items():
+            ref.setdefault(b, (rot @ R, t - 65536.0 * (R.T @ rot.T @ d)))
+        if len(pts):
+            placed.append(pts @ rot.T + d)
+    return out
+    rng = np.random.default_rng(0)
+    first = max(range(n), key=lambda k: float(np.ptp(meshes[k][0][:, 2])) if len(meshes[k][0]) else 0.0)
+    ref = dict(meshes[first][1])
+    placed = [np.asarray(meshes[first][0], np.float64)]
+    todo = set(range(n)) - {first}
+    while todo:
+        k = max(todo, key=lambda j: (sum(1 for b in meshes[j][1] if b in ref), -j))
+        todo.discard(k)
+        pts = np.asarray(meshes[k][0], np.float64)
+        shared = [b for b in meshes[k][1] if b in ref]
+        if shared and len(pts):
+            d = np.median([meshes[k][1][b][0] @ ((meshes[k][1][b][1] - ref[b][1]) / 65536.0) for b in shared], axis=0)
+            if np.linalg.norm(d) > FAR:
+                moves[k] = d
+            elif np.linalg.norm(d) > 0.005:
+                body = np.concatenate(placed)
+                if _near(pts + d, body, rng) < _near(pts, body, rng):
+                    moves[k] = d
+        for b, (R, t) in meshes[k][1].items():
+            ref.setdefault(b, (R, t - 65536.0 * (R.T @ moves[k])))
+        if len(pts):
+            placed.append(pts + moves[k])
+    return moves
     first = max(range(n), key=lambda k: float(np.ptp(meshes[k][0][:, 2])) if len(meshes[k][0]) else 0.0)
     ref = dict(meshes[first][1])
     todo = set(range(n)) - {first}
@@ -364,7 +487,7 @@ def offsets(meshes):
         if not shared:
             continue
         d = np.median([meshes[k][1][b][0] @ ((meshes[k][1][b][1] - ref[b][1]) / 65536.0) for b in shared], axis=0)
-        moves[k] = d if np.abs(d).max() > 0.005 else np.zeros(3)
+        moves[k] = d if np.linalg.norm(d) > MOVED else np.zeros(3)
         for b, (R, t) in meshes[k][1].items():
             ref.setdefault(b, (R, t - 65536.0 * (R.T @ moves[k])))
     return moves
@@ -401,7 +524,8 @@ def character(pid, rows=None, log=print):
     from ac2editor import ac2data as D
     import numpy as np
     t0 = time.time()
-    who = next((p for p in personas(log=log) if p["id"] == pid), None)
+    game = game_of_id(pid)
+    who = next((p for p in personas(game, log=log) if p["id"] == pid), None) if game else None
     if who is None:
         raise ValueError(f"no singleplayer character {pid}")
     rows = {k: int(v) for k, v in (rows or {}).items()}
@@ -425,7 +549,7 @@ def character(pid, rows=None, log=print):
         mesh = objs.get(muid) if mesh_uid else (lod if lod[1] == T_MESH else None)
         if mesh is None:
             continue
-        got = D._parse_mesh(mesh[2])
+        got = _mesh(mesh[2], who["game"])
         if isinstance(got, str):
             log(f"characters: {lod[0]}: {got}")
             continue
@@ -451,8 +575,8 @@ def character(pid, rows=None, log=print):
                          triangles=int(len(tris)), textures=part_tex))
     if not parts:
         raise ValueError(f"{who['name']}: no parts found")
-    for p, mv in zip(parts, offsets(frames)):
-        p["verts"] = (p["verts"] + mv).astype(np.float32)
+    for p, (rot, mv) in zip(parts, offsets(frames)):
+        p["verts"] = (p["verts"] @ rot.T + mv).astype(np.float32)
     os.makedirs(folder, exist_ok=True)
     scene = os.path.join(folder, f"character_{sig:08x}_v{VERSION}.ac3s")
     import charview

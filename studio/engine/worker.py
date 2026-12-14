@@ -117,10 +117,11 @@ def cmd_personas(_a):
         found = charview.run_child(["personas"], log=log).get("personas", [])
     except Exception as e:  # noqa: BLE001  (no AC3MP set: the singleplayer games' still)
         err = e
-    try:
-        found += [dict(p, uid=None) for p in sp_chars.personas(log=log)]
-    except Exception as e:  # noqa: BLE001
-        log(f"characters: Brotherhood's not read ({e})")
+    for game in sp_chars.GAME_IDS:
+        try:
+            found += [dict(p, uid=None) for p in sp_chars.personas(game, log=log)]
+        except Exception as e:  # noqa: BLE001  (that game not set, or not read)
+            log(f"characters: {game}'s not read ({e})")
     if not found and err is not None:
         raise err
     return dict(personas=found)
