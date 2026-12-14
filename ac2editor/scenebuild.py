@@ -10,6 +10,7 @@ Supports:
 * Comprehensive read-back verification (`verify`).
 """
 import bisect
+import math
 import json
 import os
 import re
@@ -913,7 +914,8 @@ def build(req, log=print, out_root=None, stock=None):
     places = list(req.get("places") or [])
     crowd = req.get("crowd")
     start, rebuild_nav = req.get("player_start"), bool(req.get("rebuild_nav"))     # (new Brotherhood maps)
-    race_specs = req.get("races") or []
+    race_specs = [r for r in req.get("races") or [] if r.get("kind", "race") == "race"]
+    kill_specs = [r for r in req.get("races") or [] if r.get("kind") == "kill"]     # (kills.py: the editor's missions)
     guard_specs = [g for g in req.get("guards") or [] if g.get("kind") != "group"]
     people_specs = [dict(kind=g.get("type"), at=g.get("at"), facing=g.get("facing", 0))       # (factions.py's)
                     for g in req.get("guards") or [] if g.get("kind") == "group"]
@@ -935,7 +937,7 @@ def build(req, log=print, out_root=None, stock=None):
         usable_places, more = stock(usable_places)
         copies = copies + more
 
-    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs             and not guard_specs and not people_specs:
+    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs and not kill_specs             and not guard_specs and not people_specs:
         raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
 
     # Resolve library assets when placing
@@ -963,13 +965,16 @@ def build(req, log=print, out_root=None, stock=None):
     taken = templates.shared_ids(game_key, log=log)
     from . import acr, newmap
     new = newmap.base_of(img) if layout == "acb_sp" else None
-    if crowd is not None or start or race_specs or guard_specs or people_specs:
+    if crowd is not None or start or race_specs or kill_specs or guard_specs or people_specs:
         if new is None:
             raise ValueError("Civilian areas, races, guards, Ezio's start and rebuilt navigation are for new Studio "
                              "maps of Brotherhood.")
     if race_specs:
         from . import races
         race_specs = races.settings(race_specs)    # (what's wrong in them said at once)
+    if kill_specs:
+        from . import kills
+        kill_specs = kills.settings(kill_specs)
     if guard_specs:
         from . import guards
         guard_specs = guards.settings(guard_specs)
@@ -1825,7 +1830,7 @@ def build(req, log=print, out_root=None, stock=None):
             img, ri, new_links + datafile.compress(table + blob, first_chunk=len(table), pack=True)[4:] + c_tail,
         )
 
-    if crowd is not None or start:
+    if crowd is not None or start or guard_specs or people_specs or kill_specs:
         from . import crowds
     if start:
         start = [float(start[0]), float(start[1]), float(start[2]) + 0.15]      # (on the ground, not through it)
@@ -1833,20 +1838,36 @@ def build(req, log=print, out_root=None, stock=None):
         report.append("Ezio starts at {:.1f}, {:.1f}, {:.1f}".format(*start))
         if not crowds.solid_below(img, start):
             warnings.append("nothing solid under Ezio's start: the game starts with a fall")
+    standing = []                                # (where guards, targets and groups stand: navigation kept under them)
+    for g in guard_specs:
+        if g["kind"] == "post":
+            standing.append(g["at"])
+        else:                                    # (a patrol: along its path)
+            for p0, p1 in zip(g["points"], g["points"][1:]):
+                steps = max(1, int(math.dist(p0, p1) // 4))
+                standing += [[p0[k] + (p1[k] - p0[k]) * t / steps for k in range(3)] for t in range(steps)]
+            standing.append(g["points"][-1])
+    standing += [g["at"] for g in people_specs] + [p for k in kill_specs for p in k["points"]]
+    crowd_cells = set()
     if crowd is not None:
         crowd = crowds.settings(crowd)           # (apply fits their routes to the ground; verify reads those back)
+        crowd_cells = {c for z in crowd if z.rebuild or rebuild_nav for c in z.cells()}
         from . import ac2install
         empty = ac2install.original_of(os.path.basename(src), game_key)      # (the map before any build)
         empty = forge_write.ArchiveImage.read(empty) if os.path.exists(empty) and not os.path.samefile(empty, src) else None
-        segments = crowds.apply(img, new, crowd, taken, log=log, rebuild_all=rebuild_nav, notes=report, pristine=empty)
+        segments = crowds.apply(img, new, crowd, taken, log=log, rebuild_all=rebuild_nav, notes=report, pristine=empty,
+                                keep=standing)
         report.append(f"crowd: {segments} linked route segments" + (", navigation rebuilt" if rebuild_nav else ""))
 
     if race_specs:
         races.apply(img, new, race_specs, taken, log=log)
+    if kill_specs:
+        kills.apply(img, new, kill_specs, taken, log=log)
     if guard_specs:
         guards.apply(img, new, guard_specs, taken, log=log)
     if people_specs:
         factions.apply(img, new, people_specs, taken, log=log)
+    nav_cells = crowds.renavigate(img, new, crowds.cells_of(standing) - crowd_cells, standing, taken, log=log)         if standing else set()
 
     # AC2 engine safety warnings
     if max_cell_objs > CELL_OBJ_WARN:
@@ -1870,10 +1891,14 @@ def build(req, log=print, out_root=None, stock=None):
         report.append(crowds.verify(dest, crowd))
     if race_specs:
         report.append(races.verify(dest, race_specs))
+    if kill_specs:
+        report.append(kills.verify(dest, kill_specs))
     if guard_specs:
         report.append(guards.verify(dest, guard_specs))
     if people_specs:
         report.append(factions.verify(dest, people_specs))
+    if nav_cells:
+        report.append(crowds.verify_navigation(dest, nav_cells))
     if start and max(abs(a - b) for a, b in zip(newmap.player_start(dest), start)) > 1e-3:
         raise ValueError("Ezio's start does not read back.")
 

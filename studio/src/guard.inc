@@ -37,6 +37,24 @@ static int guard_type(const json& g) {
     return 0;
 }
 
+static bool soldier_combo(json& g, const char* label) {     // which soldier ("type"); -> changed (also race.inc's)
+    int type = guard_type(g);
+    bool changed = false;
+    ImGui::SetNextItemWidth(-110);
+    if (ImGui::BeginCombo(label, GUARD_TYPES[type][1])) {
+        for (int k = 0; k < IM_ARRAYSIZE(GUARD_TYPES); k++) {
+            if (ImGui::Selectable(GUARD_TYPES[k][1], k == type) && k != type) {
+                if (k) g["type"] = GUARD_TYPES[k][0]; else g.erase("type");
+                changed = true;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", GUARD_TYPES[k][2]);
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", GUARD_TYPES[type][2]);
+    return changed;
+}
+
 static const char* GROUP_TYPES[][3] = {             // name in the project, in the panel, what they are
     {"courtesans", "Courtesans", "4 courtesans. Ezio hires them: they follow him and draw the guards away."},
     {"thieves", "Thieves", "4 thieves. Ezio hires them: they follow him and lure the guards."},
@@ -260,19 +278,7 @@ void App::ui_guards() {                               // the Map panel's guards
     ImGui::SetNextItemWidth(-110);
     if (ImGui::SliderInt("Soldiers", &soldiers, 1, 4)) g["guards"] = soldiers;
     if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
-    int type = guard_type(g);
-    ImGui::SetNextItemWidth(-110);
-    if (ImGui::BeginCombo("Kind", GUARD_TYPES[type][1])) {
-        for (int k = 0; k < IM_ARRAYSIZE(GUARD_TYPES); k++) {
-            if (ImGui::Selectable(GUARD_TYPES[k][1], k == type) && k != type) {
-                if (k) g["type"] = GUARD_TYPES[k][0]; else g.erase("type");
-                edits.commit();
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", GUARD_TYPES[k][2]);
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", GUARD_TYPES[type][2]);
+    if (soldier_combo(g, "Kind")) edits.commit();
     bool respawn = g.value("respawn", true);
     if (ImGui::Checkbox("Respawn", &respawn)) {
         if (respawn) g.erase("respawn"); else g["respawn"] = false;

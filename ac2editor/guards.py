@@ -250,19 +250,25 @@ def apply(image, base, spec, taken, log=print):
         (_post if edit["kind"] == "post" else _patrol)(cp, n, edit)
 
     for soldier in dict.fromkeys(e["type"] for e in edits):   # (each soldier got ready with the HOME cell)
-        character, _, ready = TYPES[soldier]
-        block, i = ready or PRELOAD                          # (none in the room for him: the militia's, made his)
-        links, data, _, _, rows = cp.stock.block(block)
-        ready = cp.codec.decode(C.body(data, rows[i]))
-        ready.obj.fields["DataLayerFilter"].fields["LayerActions"] = []
-        ready.obj.fields["0x5C815D26"].id = C.id_bytes(character)
-        ready.obj.id = cp.fresh()
-        cp.add(ready, _ready(soldier), kind=N.FASTLOAD)
-        cp.outside.add((character, links.get(character, 1)))     # (Rome's: not linked in the room, as Rome links them)
+        ready(cp, soldier, _ready(soldier))
     posts = sum(e["kind"] == "post" for e in edits)
     cp.commit(log, f"guards: {posts} posts, {len(edits) - posts} patrols, "
                    f"{sum(e['guards'] for e in edits)} soldiers")
     return len(edits)
+
+
+def ready(cp, soldier, name):
+    """A soldier (one of TYPES) got ready with the HOME cell: his DynamicReferenceFastLoadData (the room's, or the
+    militia's made his) as `name`, and his record. Without them he never comes."""
+    character, _, kept = TYPES[soldier]
+    block, i = kept or PRELOAD                       # (none in the room for him: the militia's, made his)
+    links, data, _, _, rows = cp.stock.block(block)
+    tree = cp.codec.decode(C.body(data, rows[i]))
+    tree.obj.fields["DataLayerFilter"].fields["LayerActions"] = []
+    tree.obj.fields["0x5C815D26"].id = C.id_bytes(character)
+    tree.obj.id = cp.fresh()
+    cp.add(tree, name, kind=N.FASTLOAD)
+    cp.outside.add((character, links.get(character, 1)))     # (Rome's: not linked in the room, as Rome links them)
 
 
 def _ready(soldier):

@@ -164,10 +164,21 @@ With the singleplayer folder set:
     chosen one (the start: the whole race). **+ Points** adds more at the end.
   - In **Map**: the seconds, the points' size, and the messages when won and lost (the game's own phrases, in its
     language). A race that can't be built is red in the list.
+* **A kill mission on a new Brotherhood map**: in **Map**, under *Missions*, **+ New kill**, then click the ground: first
+  the start, then where the targets stand (1 to 8); **Enter** ends. In the game, walking into the start brings the
+  targets in (Borgia soldiers standing, marked on the map and counted on screen), shows "Kill the targets." and starts
+  the countdown; kill them all in time to win. It doesn't start again afterwards.
+  - In the viewport, drag the start and the targets to move them; **Delete** removes the chosen target (the start: the
+    whole mission). **+ Targets** adds more.
+  - In **Map**: the seconds (**0**: no time limit), which soldier the targets are (**Targets**: the guards' kinds), and
+    the messages when won and lost.
 * **Guards on a new Brotherhood map**: in **Map**, under *Guards and people*, **+ Post** then click the ground: Borgia soldiers
   standing there, turned to Ezio's start (the arrow; **Turned** in the panel changes it). **+ Patrol** then click the
   points they walk, in order; **Enter** ends. 1 to 4 soldiers each. In the game they come when Ezio is within 50 m
   and go when he is past 60 m; they warn him off and fight. No civilians are needed under them.
+  - They stand where you put them, on a block or a roof too: the game puts people on the walkable surface (the
+    navigation) under their place, and the build makes that from the collision in the 32 m squares where guards,
+    groups and targets stand.
   - **Kind**: which soldier - Militia (sword), Agile, Brute, Seeker (spear), Gunman, or Rome's own: Captain,
     Papal guard, Crossbowman (copied from Rome's archive when built).
   - **Respawn** (on by default): when Ezio goes past 60 m they go, even fighting or searching for him, and new calm

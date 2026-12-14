@@ -606,10 +606,11 @@ def copy_character_resources(image, stock, characters):
     return missing
 
 
-def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pristine=None):
+def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pristine=None, keep=()):
     """Build the civilian definitions after ordinary scene placement and collision edits. `rebuild_all`: the
     navigation of every zone's cells made from the collision. Routes that hit something go round it (the zones given as
-    Zone objects are changed, for verify). `notes`: gets what was changed."""
+    Zone objects are changed, for verify). `notes`: gets what was changed. `keep`: more points (guards, targets...)
+    whose walkable part stays in the rebuilt navigation even on a roof (navgen drops those otherwise)."""
     zones = settings(spec or [])
     if not zones:
         return 0
@@ -667,8 +668,8 @@ def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pr
     graph = crowd_routes.World("Brotherhood", nav, template, stock_world, fresh, create=rebuild)
     generator = None
     if rebuild:
-        keep = [tuple(p) for z in zones if z.rebuild or rebuild_all for p in z.path]
-        generator = graph.regenerate(md, rebuild, keep, log, KEEP_AREA if rebuild_all else 0)
+        held = [tuple(p) for z in zones if z.rebuild or rebuild_all for p in z.path] + [tuple(p) for p in keep]
+        generator = graph.regenerate(md, rebuild, held, log, KEEP_AREA if rebuild_all else 0)
     index = graph.mesh_index()
     ours = [zone.cells() <= rebuild for zone in zones]
     for number, zone in enumerate(zones, 1):
@@ -726,6 +727,91 @@ def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pr
         from . import rome
         rome.copy(image, missing, log=log)
     return len(paths)
+
+
+def cells_of(points, reach=4.0):
+    """The 32 m cells (crowd_routes' numbering) within `reach` m of points: where people stand (a post's guards stand
+    a few metres round it)."""
+    out = set()
+    for x, y, _ in points:
+        for dx in (-reach, 0, reach):
+            for dy in (-reach, 0, reach):
+                cx = int(np.floor((x + dx - crowd_routes.ORIGIN) / crowd_routes.SIZE))
+                cy = int(np.floor((y + dy - crowd_routes.ORIGIN) / crowd_routes.SIZE))
+                if 0 <= cx < crowd_routes.WIDTH and 0 <= cy < crowd_routes.WIDTH:
+                    out.add(cy * crowd_routes.WIDTH + cx)
+    return out
+
+
+def renavigate(image, base, cells, keep, taken, log=print):
+    """The navigation of `cells` made from the collision (as the civilians' cells), keeping the walkable part under
+    each of `keep` - so the people a map's guards, targets and groups bring in stand where they were put, on a block or
+    a roof too: the game puts them on the navigation under their place (SpawnPositionParams::IsPositionValid takes
+    the navmesh triangle there and its height - handoff §35). -> the cells rebuilt"""
+    cells = set(cells)
+    if not cells:
+        return set()
+    plain = {}
+    for i, sf in enumerate(image.files):
+        links, payload, tail = N.templates.split_links(sf.payload)
+        if payload is not None:
+            plain[i] = (links, N.datafile.decompress(payload), N.datafile.first_chunk_raw_size(payload), tail)
+    by_name = {N.templates.record_name(sf): i for i, sf in enumerate(image.files)}
+    used = set(taken)
+    prefix = re.escape(struct.pack("<H", base))
+    for _, data, _, _ in plain.values():
+        used.update(base << 16 | struct.unpack_from("<H", data, m.start() - 2)[0]
+                    for m in re.finditer(prefix, data) if m.start() >= 2)
+    candidates = (i for i in count(base << 16 | 0x6000) if i not in used)
+
+    def fresh():
+        i = next(candidates)
+        if i >= ((base + 1) << 16):
+            raise ValueError("The map is out of IDs for navigation data.")
+        return i
+
+    stock = N.forge_write.ArchiveImage.read(N._stock(N.BASE))
+    stock_by_name = {N.templates.record_name(sf): sf for sf in stock.files if N.templates.record_name(sf)}
+    worlds = N._Worlds()
+    _, donor, first, _ = unpack(bytes(stock_by_name[FLOW_DONOR].payload))
+    template = body(donor, next(r for r in N.templates.raw_objects(donor, first) if r[0] == FLOW_TEMPLATE))
+    nav = {}
+    for name, i in by_name.items():
+        if not N.templates._CELL_RE.match(name) or i not in plain:
+            continue
+        _, data, first, _ = plain[i]
+        row = next(((pos, row) for pos, row in enumerate(N.templates.raw_objects(data, first)) if row[2] == T_NAV), None)
+        if row:
+            nav[name] = (row[0], body(data, row[1]))
+    log(f"navigation: making {len(cells)} cell(s) of 32 m, where guards and targets stand, from the collision...")
+    graph = crowd_routes.World("Brotherhood", nav, template, worlds, fresh, create=cells)
+    graph.regenerate(collision_map(plain), cells, [tuple(float(v) for v in p) for p in keep], log)
+    managers, _ = graph.changes(True)
+    for c in managers:
+        i = by_name[crowd_routes.cell_name(c)]
+        N.forge_write.set_payload(image, i, packed(with_routes(plain[i], graph.managers[c], managers[c], [])))
+    return cells
+
+
+def verify_navigation(path, cells):
+    """Read back the navigation of rebuilt cells: each there, with the length it declares."""
+    want = {crowd_routes.cell_name(c) for c in cells}
+    found = set()
+    with N.Forge(path) as forge:
+        for rec in forge.records:
+            if rec.name not in want:
+                continue
+            _, data, first, _ = unpack(forge.read(rec))
+            for row in N.templates.raw_objects(data, first):
+                if row[2] == T_NAV:
+                    b = body(data, row)
+                    if struct.unpack_from("<I", data, row[3] + 4)[0] != crowd_routes.manager_declared_size(b):
+                        raise ValueError(f"{rec.name}: invalid navigation object length.")
+                    crowd_routes.read_manager(b)
+                    found.add(rec.name)
+    if found != want:
+        raise ValueError(f"Navigation missing in {sorted(want - found)}")
+    return f"navigation: {len(cells)} cell(s) rebuilt under guards and targets"
 
 
 def verify(path, spec):
