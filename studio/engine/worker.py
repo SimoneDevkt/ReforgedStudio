@@ -362,7 +362,7 @@ def cmd_nav(a):
     """The crowds' navmesh of a map for the viewport: edges by kind, waypoints and links, crowd routes."""
     path = os.path.abspath(a["archive"])
     from ac2editor import gameread
-    if gameread.game_of(path):                       # (Brotherhood, Revelations: read only - ac2editor/navread.py)
+    if gameread.game_of(path) or backends.for_archive(path).game == "AC1":    # (read only: ac2editor/navread.py)
         from ac2editor import navread
         return navread.cached(path, log=log)
     backends.require_cap(path, "navmesh", "Navmesh")
@@ -455,6 +455,10 @@ def cmd_gameplay(a):
 def cmd_people(a):
     """A Brotherhood singleplayer map's NPC groups (guards, factions, civilians) and civilian areas, to be shown."""
     path = os.path.abspath(a["archive"])
+    if backends.for_archive(path).game == "AC1":       # (its NPC traps: ac1_people.py)
+        import ac1_people
+        res = ac1_people.cached(path, log=log)
+        return dict(groups=res["groups"], areas=res["areas"])
     from ac2editor import npcview
     res = npcview.cached(path, log=log)
     return dict(groups=[g for g in res["groups"] if not g["name"].startswith("Studio_")], areas=res["areas"])
