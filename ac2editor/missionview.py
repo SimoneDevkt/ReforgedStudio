@@ -24,7 +24,8 @@ from forge import Forge
 
 VERSION = 5
 WORLD = "AssassinsCreed2_Rome"                      # (DataPC.forge's record of every mission)
-WORLDS = {"ACB": WORLD, "ACR": "AssassinsCreed2_FinalEpisode"}   # (Revelations': 585 missions, 69 groups)
+WORLDS = {"ACB": WORLD, "ACR": "AssassinsCreed2_FinalEpisode",   # (Revelations': 585 missions, 69 groups;
+          "AC2": "AssassinsCreed2"}                                 #  AC2's: 491)
 SLICES = "Game Bootstrap Settings"                  # (... and of what the menus say of them: titles, places, rewards)
 SLICE_TITLE, REWARD = "0xEAF7576F", "0x497D7765"
 TITLE, ABOUT, LABEL, TARGET, TEXT = "0xFA13F56D", "0xE1E68A24", "0xD812AF76", "0x4D2CE1F6", "0xE24F9AA8"

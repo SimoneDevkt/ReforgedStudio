@@ -53,8 +53,10 @@ def _managers(path):
     """-> each NavMeshManager's pieces [(vertices, triangles, indices)]: Brotherhood's and Revelations' (as the
     builder reads them), or AC1's."""
     from . import gameread
-    if gameread.game_of(path):
-        with Forge(path) as forge:
+    game = gameread.game_of(path)
+    if game:
+        read = (lambda body: CR.NAV.parse_manager(body)) if game == "AC2" else (lambda body: CR.read_manager(body)[0])
+        with Forge(path) as forge:                  # (AC2's: AC3MP's format, no byte after each MetaLink)
             for rec in forge.records:
                 if not rec.name.startswith("Cell"):
                     continue
@@ -64,7 +66,7 @@ def _managers(path):
                 for r in templates.raw_objects(d, first):
                     if r[2] == C.T_NAV:
                         try:
-                            m, _ = CR.read_manager(C.body(d, r))
+                            m = read(C.body(d, r))
                         except Exception:  # noqa: BLE001
                             continue
                         yield [(p.verts, p.tris, p.idx) for p in m.pieces]

@@ -358,6 +358,17 @@ class AC2Backend(ScimitarSPBackend):
     kind = "ac2"
     layout = "ac2"
 
+    def open_meta(self, path, title, cache, skipped):
+        meta = super().open_meta(path, title, cache, skipped)
+        meta["capabilities"]["navview"] = True         # (its navmesh's outline, shown: ac2editor.navread)
+        try:                                           # (people and missions need AC2's schema: an unwrapped exe)
+            from ac2editor import gameread
+            gameread.ac2_exe()
+            meta["capabilities"]["people"] = meta["capabilities"]["missions"] = True
+        except Exception:  # noqa: BLE001
+            pass
+        return meta
+
 
 class ACBSPBackend(ScimitarSPBackend):
     """Native Scimitar v25 backend for Assassin's Creed Brotherhood (singleplayer)."""

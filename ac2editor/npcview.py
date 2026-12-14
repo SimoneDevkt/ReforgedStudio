@@ -26,7 +26,7 @@ import numpy as np
 from . import ac2data as D, newmap as N, templates
 from forge import Forge
 
-VERSION = 1
+VERSION = 2
 SPAWNS, NPCS, REF, CHARACTER = "0x23CC8020", "0xB69F0958", "0xB7FAB88F", "0x80064669"
 PLACE, OFFSET = "0x43FE7B5C", "0x62701528"
 SELECTOR, POINTS = "0xCC0ED33B", "0x230AA510"
@@ -40,6 +40,11 @@ KINDS = {"GcLGuardPost": "post", "GcLPatrol": "patrol", "GcLBlockingGuards": "bl
          "GcLGroupManipulation": "hire", "GcLCrowdLife": "life", "GcLCivilianSocialize": "chat",
          "GcLCivilianPatrol": "patrol"}
 GROUND = {"life", "post", "blocking", "chat", "harassers", "hire"}    # (where people stand on the street, mostly)
+
+
+def _many(v):
+    """A list field's items (AC2 holds some of Brotherhood's lists as one value: a spawning's one SpawnNPCParams)."""
+    return [] if v is None else v if isinstance(v, list) else [v]
 
 
 def _obj(v):
@@ -104,6 +109,8 @@ def _characters(o):
         ref = _obj(x.fields.get(REF)) if REF in x.fields and "0x6FE4800B" in x.fields else None
         if ref is not None and _uid(ref.fields.get(CHARACTER)):
             found[_uid(ref.fields[CHARACTER])] += 1
+        elif "EntityBuilder" in x.fields and _uid(x.fields["EntityBuilder"]):    # (AC2's: a Ref to the character)
+            found[_uid(x.fields["EntityBuilder"])] += 1
     return found
 
 
@@ -116,16 +123,20 @@ def _group(e, name, schema):
             g = _obj(c.fields["Coordinator"])
             logic = _obj(g.fields.get("0x75A2E7D0")) if g is not None else None
     m = e.fields.get("GlobalMatrix")
-    if logic is None or not logic.fields.get(SPAWNS) or not isinstance(m, (bytes, bytearray)) or len(m) != 64:
+    if logic is None or not isinstance(m, (bytes, bytearray)) or len(m) != 64:
+        return None
+    # its spawnings: Brotherhood's in a list (0x23CC8020); AC2's often one (0x8200F4C0) - so all those inside it
+    specs = _many(logic.fields.get(SPAWNS)) or [x for x in _objects(logic) if x is not logic and x.type_hash == T_SPEC]
+    if not specs:
         return None
     m = struct.unpack("<16f", m)
     people, places = Counter(), []
-    for s in logic.fields[SPAWNS]:
+    for s in specs:
         s = _obj(s)
         if s is None:
             continue
         chars = Counter()
-        for n in s.fields.get(NPCS, []):
+        for n in _many(s.fields.get(NPCS)):
             chars += _characters(_obj(n)) if _obj(n) is not None else Counter()
         if chars:
             people[chars.most_common(1)[0][0]] += 1
@@ -205,7 +216,7 @@ def read(path, log=print):
     codec, schema = worlds.codec, worlds.schema
     t0 = time.time()
     names = {}
-    groups, paths, cells, duties = [], defaultdict(list), [], {}
+    groups, paths, cells, duties, inner = [], defaultdict(list), [], {}, {}
     coord, spec = struct.pack("<I", T_COORD), struct.pack("<I", T_SPEC)
     with Forge(path) as forge:
         names.update(_keys(forge))
@@ -232,30 +243,40 @@ def read(path, log=print):
                                 paths[g.pop("path_id")].append(g)
                 elif r[2] == T_LAYOUT:
                     try:
-                        cells += codec.decode(_body(d, r)).obj.fields.get("Cell", [])
+                        lay = codec.decode(_body(d, r)).obj
                     except Exception:  # noqa: BLE001
-                        pass
+                        continue
+                    cells += _many(lay.fields.get("Cell"))
+                    for o in _objects(lay):                     # (AC2's shapes are inside the layout, not rows)
+                        if o.type_hash == T_SHAPE and len(o.id or b"") == 4:
+                            inner[struct.unpack("<I", o.id)[0]] = o
                 elif r[2] == T_DUTY:
                     try:
                         duties[r[0]] = (r[1], codec.decode(_body(d, r)).obj)
                     except Exception:  # noqa: BLE001
                         pass
-        shapes = {_uid(s): None for c in cells for s in _obj(c).fields.get(SHAPES, [])}
-        for rec, d, rows in _rows(forge) if (paths or shapes) else ():      # (2: their shapes and paths)
+        def flat(o):
+            vs = [struct.unpack("<2f", v[:8]) for v in _many(o.fields.get("Vertices"))]
+            ix = [struct.unpack("<H", i)[0] for i in _many(o.fields.get("IndicesTriangles"))]
+            return [tuple(_r(vs[ix[k + j]])) for k in range(0, len(ix) - 2, 3) for j in range(3)
+                    if all(ix[k + q] < len(vs) for q in range(3))]
+
+        shapes = {_uid(s): None for c in cells for s in _many(_obj(c).fields.get(SHAPES))}
+        for k in shapes:
+            if k in inner:
+                shapes[k] = flat(inner[k])
+        missing = any(v is None for v in shapes.values())
+        for rec, d, rows in _rows(forge) if (paths or missing) else ():     # (2: their shapes and paths)
             for r in rows:
-                if r[0] in shapes and r[2] == T_SHAPE:
-                    o = codec.decode(_body(d, r)).obj
-                    vs = [struct.unpack("<2f", v[:8]) for v in o.fields.get("Vertices", [])]
-                    ix = [struct.unpack("<H", i)[0] for i in o.fields.get("IndicesTriangles", [])]
-                    shapes[r[0]] = [tuple(_r(vs[ix[k + j]])) for k in range(0, len(ix) - 2, 3) for j in range(3)
-                                    if all(ix[k + q] < len(vs) for q in range(3))]
+                if r[0] in shapes and r[2] == T_SHAPE and shapes[r[0]] is None:
+                    shapes[r[0]] = flat(codec.decode(_body(d, r)).obj)
                 elif r[0] in paths:
                     try:
                         o = codec.decode(_body(d, r)).obj
                     except Exception:  # noqa: BLE001
                         continue
                     pts = []
-                    for p in o.fields.get(POINTS, []):
+                    for p in _many(o.fields.get(POINTS)):
                         at = _obj(p).fields.get("GlobalPosition") if _obj(p) is not None else None
                         if isinstance(at, (bytes, bytearray)) and len(at) >= 12:
                             pts.append(_r(struct.unpack("<3f", at[:12])))
@@ -274,7 +295,7 @@ def read(path, log=print):
     for c in cells:
         c = _obj(c)
         name, duty = duties.get(_uid(c.fields.get(DUTY)), ("", None))
-        flat = [p for s in c.fields.get(SHAPES, []) for p in (shapes.get(_uid(s)) or [])]
+        flat = [p for s in _many(c.fields.get(SHAPES)) for p in (shapes.get(_uid(s)) or [])]
         tris = [flat[k:k + 3] for k in range(0, len(flat) - 2, 3)]
         edges = _outline(tris)
         if not edges:
@@ -289,7 +310,7 @@ def read(path, log=print):
             if isinstance(dens, (bytes, bytearray)) and len(dens) == 4:
                 area["density"] = round(struct.unpack("<f", dens)[0], 3)
             who = Counter()
-            for f in duty.fields.get(FRACTIONS, []):
+            for f in _many(duty.fields.get(FRACTIONS)):
                 f = _obj(f)
                 w = f.fields.get(WEIGHT)
                 w = struct.unpack("<f", w)[0] if isinstance(w, (bytes, bytearray)) and len(w) == 4 else 1.0

@@ -218,7 +218,7 @@ With the singleplayer folder set:
   cylinder) is outlined in orange. The story's memories show the title, place and reward the game's menus give;
   the few missions without one (cinematics) show the developers' working name in grey. Click a step to go to what it
   runs; hover it to see it on the map. The first time a map is read takes about 15 seconds (Rome).
-* **A Brotherhood, Revelations or AC1 map's navmesh (read only)**: **Show > The map's navmesh (walls and drops)** draws
+* **A Brotherhood, Revelations, AC2 or AC1 map's navmesh (read only)**: **Show > The map's navmesh (walls and drops)** draws
   where people can walk, as the outline of the map's navmesh: walls red, drops orange. The first time a city is read
   takes about half a minute (Constantinople); then it is kept.
 * **Revelations**: the people, missions and navmesh views above work on its maps too (Constantinople, Cappadocia,
@@ -226,6 +226,9 @@ With the singleplayer folder set:
 * **AC1**: **Show > People** draws its "NPC traps" - the soldiers' posts, patrols and blocks, archers, guard circles,
   harassers, vigilantes, carriers and scholars - where they stand, their kind read from their names (how many come,
   their paths and the civilian areas aren't read yet); **Show > The map's navmesh** works as above. No missions.
+* **AC2**: the people, missions and navmesh views above work on its maps too (Florence, Venice, Monteriggioni...).
+  People and missions read AC2's object schema from the game's exe (AssassinsCreedIIGame.exe): an exe whose code is
+  wrapped has none to read, and those two views then say so.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like
