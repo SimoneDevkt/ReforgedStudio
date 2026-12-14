@@ -456,6 +456,13 @@ def cmd_people(a):
     return dict(groups=[g for g in res["groups"] if not g["name"].startswith("Studio_")], areas=res["areas"])
 
 
+def cmd_missions(a):
+    """A Brotherhood singleplayer map's missions (DataPC.forge's, those with pieces in this map), to be shown."""
+    path = os.path.abspath(a["archive"])
+    from ac2editor import missionview
+    return missionview.cached(path, a.get("language") or "Italian", log=log)
+
+
 def cmd_map_check(a):
     """The spawn and boundary edits of a request checked as the build will (spawns.problems, the new boundaries):
     -> {errors, warnings, counts: {mode record: {kind label: n}}}."""
@@ -542,7 +549,7 @@ def main():
         if fn is None:
             send({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})
             continue
-        if cmd in ("nav_preview", "people") or cmd == "climb" and _aside(req):
+        if cmd in ("nav_preview", "people", "missions") or cmd == "climb" and _aside(req):
             threading.Thread(target=_answer, args=(fn, req, rid), daemon=True).start()
         else:
             _answer(fn, req, rid)

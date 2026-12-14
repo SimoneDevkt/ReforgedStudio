@@ -184,6 +184,13 @@ With the singleplayer folder set:
   the civilian areas' outlines in orange (grey where no one walks). Each has its dot, labelled when near (what it is
   and who comes: "Patrol, Leader x2"). Hover one for more. The first time a map is read takes up to half a minute
   (Rome); then it is kept.
+* **A Brotherhood map's missions (read only)**: **Show > Missions...** opens a window listing the missions that have
+  pieces in the map (Rome: the story, the guilds' contracts, Borgia towers, Leonardo's machines...; the VR Room: its
+  challenges), by group, with their titles in the game's words (Italian). Choose one: the camera goes over it, its
+  description and steps are listed in order (groups run in order or together, Scenes, coordinators - kill, go to,
+  talk to, follow... - and the messages the game shows), and its pieces are drawn on the map: Scenes violet,
+  coordinators yellow, who comes cyan, zones orange, map markers green. Click a step to go to what it runs; hover it
+  to see it on the map. The first time a map is read takes about 15 seconds (Rome).
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like

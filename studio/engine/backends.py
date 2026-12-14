@@ -360,6 +360,7 @@ class ACBSPBackend(ScimitarSPBackend):
         meta = super().open_meta(path, title, cache, skipped)
         meta["capabilities"]["crowd"] = newmap.is_new_archive(path)
         meta["capabilities"]["people"] = True          # (its guards and civilians, shown: ac2editor.npcview)
+        meta["capabilities"]["missions"] = True        # (its missions, shown: ac2editor.missionview)
         return meta
 
 

@@ -345,6 +345,20 @@ struct App {
     void people_lines(std::vector<LineVert>& rl);
     void people_draw(ImDrawList* dl);
     void ui_people_menu();
+    // a Brotherhood singleplayer map's missions, read only (missions.inc)
+    struct MissionThing { std::string name, record, role, logic, who; V3 at; int stages = 0; std::vector<V3> places, path; };
+    struct MissionStep { int d = 0, thing = -1; std::string kind, label, texts; };
+    struct MissionInfo { std::string name, group, title, about, records; std::vector<MissionStep> steps; std::vector<int> things; };
+    struct MissionView {
+        bool open = false, loaded = false, loading = false; std::string error;
+        std::vector<MissionInfo> list; std::vector<MissionThing> things; int sel = -1, hover_step = -1; char filter[96] = "";
+    } missionv;
+    bool missions_on() const { return scene && !workspace && scene_caps.missions && missionv.open && missionv.loaded && missionv.sel >= 0; }
+    void load_missions();
+    void mission_frame(const MissionInfo& m);
+    void ui_missions();
+    void missions_lines(std::vector<LineVert>& rl);
+    void missions_draw(ImDrawList* dl);
     // the climbing Build will generate (engine climbpreview.py), per object previewed - drawn dashed, moved with it
     struct GenClimb {
         int id = -1;                       // the object
@@ -527,7 +541,7 @@ struct App {
         std::string game = "AC3", edition = "MP", game_title = "Assassin's Creed III multiplayer";
         std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
         bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
-        bool map_settings = true, ground = true, spawns = true, live = true, climb = true, crowd = false, people = false;
+        bool map_settings = true, ground = true, spawns = true, live = true, climb = true, crowd = false, people = false, missions = false;
         int fake_cell_min = 0;
     } scene_caps, pending_caps;
     bool scene_readonly = false, pending_readonly = false;
@@ -739,6 +753,7 @@ struct App {
                 pending_caps.climb = cp.value("climb", true);
                 pending_caps.crowd = cp.value("crowd", false);
                 pending_caps.people = cp.value("people", false);
+                pending_caps.missions = cp.value("missions", false);
                 pending_caps.fake_cell_min = cp.value("fake_cell_min", 0);
                 pending_caps.test_hint = cp.value("test_hint", std::string("{title}"));
             }
@@ -795,6 +810,7 @@ struct App {
         climbv = ClimbView();
         peoplev = PeopleView();
         if (people_on()) load_people();
+        { bool keep = missionv.open; missionv = MissionView(); missionv.open = keep; }   // (ui_missions reads it again)
         gen_climb.clear();
         gen_climb_want = json();
         cant_remove.clear();
@@ -4846,6 +4862,7 @@ void App::ui() {
     ui_spa();
     ui_newmap();
     ui_imp();
+    ui_missions();
     save_settings();
     tg_tick();
     if (!chr.open) {
@@ -6407,6 +6424,7 @@ void App::ui_viewport() {
         }
         if (map_has_crowd() && ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
         ui_people_menu();
+        if (scene_caps.missions) ImGui::MenuItem("Missions (read only)...", nullptr, &missionv.open);
         if (map_has_nav()) {
             if (ImGui::MenuItem("The crowds' navmesh", nullptr, &show_nav) && show_nav) load_nav();
             if (ImGui::MenuItem("Navmesh waypoints and links", nullptr, &show_waypoints) && show_waypoints) load_nav();
@@ -6701,6 +6719,7 @@ void App::ui_viewport() {
     crowd_tick();
     crowd_draw(dl);
     people_draw(dl);
+    missions_draw(dl);
     // camera and picking
     bool over_gizmo = ImGuizmo::IsOver() || using_gizmo;
     walk_tick(hovered_vp);                            // (the walker drives the camera)
@@ -7320,6 +7339,11 @@ void App::draw_viewport() {
             if (draft.size() >= 2) ring(hull2d(draft), 0, rgba(1, 0.85f, 0.2f, 0.9f));
         }
         renderer.draw_lines(rl, true);
+    }
+    if (missions_on()) {                                  // the chosen mission's pieces (missions.inc)
+        std::vector<LineVert> ml;
+        missions_lines(ml);
+        renderer.draw_lines(ml, false);
     }
     if (people_on() && peoplev.loaded) {                  // a Brotherhood map's people (people.inc), behind what hides them
         std::vector<LineVert> pl;
@@ -10398,6 +10422,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 #include "race.inc"
 #include "guard.inc"
 #include "people.inc"
+#include "missions.inc"
 // the Characters workspace
 #include "charui.inc"
 // the first-run setup
