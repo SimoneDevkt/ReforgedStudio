@@ -196,7 +196,8 @@ def _post(cp, n, edit):
     cp.add(tree, f"{PREFIX}Post_{n}")
 
 
-def _patrol(cp, n, edit):
+def _patrol(cp, n, edit, prefix=PREFIX):
+    """A patrol (the room's, its path made `edit`'s points) -> its entity's tree; named `prefix`Patrol_`n`..."""
     block, name = PATROL
     points = edit["points"]
     tree = cp.stock.tree(block, name)
@@ -224,7 +225,7 @@ def _patrol(cp, n, edit):
     cp.renew(path.obj, {old: new})
     first = points[0]
     path.obj.fields["GlobalMatrix"] = struct.pack("<16f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *first, 1)
-    cp.add(path, f"{PREFIX}Path_{n}", kind=cp.stock.block(block)[3][PATH][2], active=False)
+    cp.add(path, f"{prefix}Path_{n}", kind=cp.stock.block(block)[3][PATH][2], active=False)
 
     cp.mine(holder, {old: new})
     cp.place(holder, first)
@@ -232,11 +233,12 @@ def _patrol(cp, n, edit):
     hi = [max(p[k] for p in points) - first[k] for k in range(3)]
     box = holder.obj.fields["BoundingVolume"]
     box.fields["Min"], box.fields["Max"] = struct.pack("<3f", *lo), struct.pack("<3f", *hi)
-    cp.add(holder, f"{PREFIX}PathHolder_{n}")
+    cp.add(holder, f"{prefix}PathHolder_{n}")
 
     cp.mine(tree, {old: new})
     cp.place(tree, first)
-    cp.add(tree, f"{PREFIX}Patrol_{n}")
+    cp.add(tree, f"{prefix}Patrol_{n}")
+    return tree
 
 
 def apply(image, base, spec, taken, log=print):

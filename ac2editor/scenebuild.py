@@ -916,7 +916,8 @@ def build(req, log=print, out_root=None, stock=None):
     start, rebuild_nav = req.get("player_start"), bool(req.get("rebuild_nav"))     # (new Brotherhood maps)
     race_specs = [r for r in req.get("races") or [] if r.get("kind", "race") == "race"]
     kill_specs = [r for r in req.get("races") or [] if r.get("kind") == "kill"]     # (kills.py: the editor's missions)
-    guard_specs = [g for g in req.get("guards") or [] if g.get("kind") != "group"]
+    guard_specs = [g for g in req.get("guards") or [] if g.get("kind") not in ("group", "zone")]
+    zone_specs = [g for g in req.get("guards") or [] if g.get("kind") == "zone"]       # (alert.py: restricted areas)
     people_specs = [dict(kind=g.get("type"), at=g.get("at"), facing=g.get("facing", 0))       # (factions.py's)
                     for g in req.get("guards") or [] if g.get("kind") == "group"]
     report, warnings = [], []
@@ -937,7 +938,7 @@ def build(req, log=print, out_root=None, stock=None):
         usable_places, more = stock(usable_places)
         copies = copies + more
 
-    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs and not kill_specs             and not guard_specs and not people_specs:
+    if not moves and not removes and not copies and not usable_places and crowd is None and not start and not race_specs and not kill_specs             and not guard_specs and not people_specs and not zone_specs:
         raise ValueError(f"Nothing to build for {game_key}: move, copy, remove, or place at least one object first.")
 
     # Resolve library assets when placing
@@ -965,7 +966,7 @@ def build(req, log=print, out_root=None, stock=None):
     taken = templates.shared_ids(game_key, log=log)
     from . import acr, newmap
     new = newmap.base_of(img) if layout == "acb_sp" else None
-    if crowd is not None or start or race_specs or kill_specs or guard_specs or people_specs:
+    if crowd is not None or start or race_specs or kill_specs or guard_specs or people_specs or zone_specs:
         if new is None:
             raise ValueError("Civilian areas, races, guards, Ezio's start and rebuilt navigation are for new Studio "
                              "maps of Brotherhood.")
@@ -981,6 +982,9 @@ def build(req, log=print, out_root=None, stock=None):
     if people_specs:
         from . import factions
         people_specs = factions.settings(people_specs)
+    if zone_specs:
+        from . import alert
+        zone_specs = alert.settings(zone_specs)
     world = None
     if layout == "acr_sp":
         world = acr.World(src, img, plain)
@@ -1847,7 +1851,7 @@ def build(req, log=print, out_root=None, stock=None):
                 steps = max(1, int(math.dist(p0, p1) // 4))
                 standing += [[p0[k] + (p1[k] - p0[k]) * t / steps for k in range(3)] for t in range(steps)]
             standing.append(g["points"][-1])
-    standing += [g["at"] for g in people_specs] + [p for k in kill_specs for p in k["points"]]
+    standing += [g["at"] for g in people_specs] + [p for k in kill_specs for t in k["targets"] for p in [t["at"], *t["path"]]]
     crowd_cells = set()
     if crowd is not None:
         crowd = crowds.settings(crowd)           # (apply fits their routes to the ground; verify reads those back)
@@ -1867,6 +1871,8 @@ def build(req, log=print, out_root=None, stock=None):
         guards.apply(img, new, guard_specs, taken, log=log)
     if people_specs:
         factions.apply(img, new, people_specs, taken, log=log)
+    if zone_specs:
+        alert.apply(img, new, zone_specs, taken, log=log)
     nav_cells = crowds.renavigate(img, new, crowds.cells_of(standing) - crowd_cells, standing, taken, log=log)         if standing else set()
 
     # AC2 engine safety warnings
@@ -1899,6 +1905,8 @@ def build(req, log=print, out_root=None, stock=None):
         report.append(factions.verify(dest, people_specs))
     if nav_cells:
         report.append(crowds.verify_navigation(dest, nav_cells))
+    if zone_specs:
+        report.append(alert.verify(dest, zone_specs))
     if start and max(abs(a - b) for a, b in zip(newmap.player_start(dest), start)) > 1e-3:
         raise ValueError("Ezio's start does not read back.")
 

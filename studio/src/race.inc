@@ -2,8 +2,10 @@
 // over. An entry of the project's "races": "start", "points", "seconds", "radius", "won" / "lost" (the ids of two of
 // the game's own phrases: it writes no others). The handles are the civilians' (crowd.inc): a race's "zone" there is
 // RACE0 - its number, its "pt" 0 the start, 1... the points. Included in main.cpp (struct App's members).
-// A kill mission ("kind": "kill", ac2editor/kills.py) is one of them too: its points the targets (1 to 8), "seconds" 0
-// for no time limit, "type" the soldier (guard.inc's GUARD_TYPES), no "radius".
+// A kill mission ("kind": "kill", ac2editor/kills.py) is one of them too: its points the targets (1 to 8), "targets"
+// each one's {"type" (guard.inc's GUARD_TYPES), "path" (the points he walks after his own; none: he stands)} in the
+// points' order, "seconds" 0 for no time limit, "notoriety" (true: Ezio notorious while it runs), no "radius". A walk's
+// handles are "pt" target * WALK + its point (crowd.inc).
 
 struct RacePhrase { int id; const char* text; };
 static const RacePhrase RACE_WON[] = {{0x4489A, "Race won."}, {0x4BBDE, "MISSION SUCCESSFUL"}, {0x45F44, "TRAINING COMPLETE"}, {0x4E182, "COMPLETE"}};
@@ -12,6 +14,7 @@ static const RacePhrase KILL_WON[] = {{0x48709, "STATUS: SUCCESS"}, {0x4BBDE, "M
 static const RacePhrase KILL_LOST[] = {{0x45E68, "DESYNCHRONIZED: Time expired."}, {0x4BBDF, "MISSION FAILED"}};
 static const int KILL_MAX = 8;
 static bool soldier_combo(json& g, const char* label);         // (guard.inc)
+static std::string guard_kind_name(const json& g);              // (guard.inc)
 static bool race_kill(const json& r) { return r.value("kind", std::string()) == "kill"; }
 
 json* App::races() {
@@ -25,7 +28,26 @@ json* App::race_of(int zone) {                        // a handle's race
     return rs && race_zone(zone) && i < (int)rs->size() ? &(*rs)[i] : nullptr;
 }
 
-static json& race_place(json& r, int pt) { return pt <= 0 ? r["start"] : r["points"][pt - 1]; }
+static json& kill_target(json& r, int k) {             // a kill target's own settings (made as needed)
+    json& ts = r["targets"];
+    if (!ts.is_array()) ts = json::array();
+    while ((int)ts.size() < k) ts.push_back(json::object());
+    if (!ts[k - 1].is_object()) ts[k - 1] = json::object();
+    return ts[k - 1];
+}
+static json kill_path(const json& r, int k) {          // the points target k walks (empty: he stands)
+    if (!r.contains("targets") || !r["targets"].is_array() || k < 1 || k > (int)r["targets"].size()) return json::array();
+    const json& t = r["targets"][k - 1];
+    return t.is_object() && t.contains("path") && t["path"].is_array() ? t["path"] : json::array();
+}
+static json& race_place(json& r, int pt) {
+    if (pt >= WALK) return kill_target(r, pt / WALK)["path"][pt % WALK];
+    return pt <= 0 ? r["start"] : r["points"][pt - 1];
+}
+static bool race_has(json& r, int pt) {
+    if (pt >= WALK) return pt / WALK <= (int)r["points"].size() && pt % WALK < (int)kill_path(r, pt / WALK).size();
+    return pt <= (int)r["points"].size();
+}
 
 // "" or what stops a race from building
 static std::string race_problem(json& r) {
@@ -56,6 +78,22 @@ void App::race_press() {                              // a click with a race's t
         race_cur = (int)rs.size() - 1;
         crowd_pick = RACE_MORE;
         status = "The start is there - now click where the targets stand (up to 8); Enter ends";
+    } else if (crowd_pick == KILL_WALK) {
+        json* r = race_of(RACE0 - race_cur);
+        if (!r || !race_kill(*r) || race_target < 1 || race_target > (int)(*r)["points"].size()) { crowd_pick = -1; return; }
+        json& path = kill_target(*r, race_target)["path"];
+        if (!path.is_array()) path = json::array();
+        V3 last = path.empty() ? crowd_pt((*r)["points"][race_target - 1]) : crowd_pt(path.back());
+        if (length(at - last) < 1) { status = "Points have to be at least 1 m apart"; return; }
+        path.push_back(crowd_json(at));
+        status = "Target " + std::to_string(race_target) + " walks " + std::to_string(path.size()) +
+                 " point(s) - Enter ends, Backspace drops the last one";
+        selection.clear();
+        crowd_sel = true;
+        crowd_sel_zone = RACE0 - race_cur;
+        crowd_sel_pt = race_target * WALK + (int)path.size() - 1;
+        edits.commit();
+        return;
     } else {
         json* r = race_of(RACE0 - race_cur);
         if (!r) { crowd_pick = -1; return; }
@@ -74,8 +112,16 @@ void App::race_press() {                              // a click with a race's t
 void App::race_delete(int zone, int pt) {             // a point, or (its start) the whole race
     json* r = race_of(zone);
     if (!r) return;
-    if (pt > 0 && pt <= (int)(*r)["points"].size()) {
+    if (pt >= WALK) {                                 // (a point of a target's walk)
+        if (race_has(*r, pt)) {
+            json& path = kill_target(*r, pt / WALK)["path"];
+            path.erase(path.begin() + pt % WALK);
+            status = "Point removed (Ctrl+Z brings it back)";
+        }
+    } else if (pt > 0 && pt <= (int)(*r)["points"].size()) {
         (*r)["points"].erase((*r)["points"].begin() + (pt - 1));
+        if (r->contains("targets") && (*r)["targets"].is_array() && pt <= (int)(*r)["targets"].size())
+            (*r)["targets"].erase((*r)["targets"].begin() + (pt - 1));      // (his own settings with him)
         status = "Point removed (Ctrl+Z brings it back)";
     } else {
         json& rs = *races();
@@ -97,6 +143,10 @@ void App::race_handles(std::vector<CrowdHandle>& out) {
             V3 p = crowd_pt(race_place(r, k));
             out.push_back({RACE0 - i, k, p, false});
             if (i == race_cur && k < n && !race_kill(r)) out.push_back({RACE0 - i, k + 1, (p + crowd_pt(race_place(r, k + 1))) * 0.5f, true});
+            if (k && race_kill(r)) {                  // (where the target walks)
+                json path = kill_path(r, k);
+                for (int j = 0; j < (int)path.size(); j++) out.push_back({RACE0 - i, k * WALK + j, crowd_pt(path[j]), false});
+            }
         }
     }
 }
@@ -123,6 +173,18 @@ void App::race_lines(std::vector<LineVert>& rl) {     // the course, on the grou
                 rl.push_back({crowd_pt(race_place(r, k - 1)) + up, line});
                 rl.push_back({c + up, line});
             }
+            if (k && kill) {                          // (a target's walk: his place, then its points)
+                json path = kill_path(r, k);
+                V3 prev = c;
+                for (auto& q : path) {
+                    V3 p = crowd_pt(q);
+                    rl.push_back({prev + up, line});
+                    rl.push_back({p + up, line});
+                    for (int a = 0; a < 24; a++)
+                        for (int e = a; e < a + 2; e++) rl.push_back({p + up + V3(0.5f * std::cos(e * 0.2618f), 0.5f * std::sin(e * 0.2618f), 0), line});
+                    prev = p;
+                }
+            }
         }
     }
 }
@@ -133,7 +195,7 @@ std::string App::race_label(const CrowdHandle& h, unsigned& col) {
     col = !h.pt && r ? IM_COL32(80, 255, 90, 255) : kill ? IM_COL32(255, 70, 55, 255) : IM_COL32(255, 215, 40, 255);
     if (!r || h.mid) return "";
     std::string race = races()->size() > 1 ? std::string(kill ? "Kill " : "Race ") + std::to_string(RACE0 - h.zone + 1) + " " : "";
-    if (kill) return !h.pt ? race + "Start" : "Target " + std::to_string(h.pt);
+    if (kill) return !h.pt ? race + "Start" : h.pt >= WALK ? "" : "Target " + std::to_string(h.pt);
     return !h.pt ? race + "Start" : h.pt == (int)(*r)["points"].size() ? "Finish" : std::to_string(h.pt);
 }
 
@@ -147,7 +209,8 @@ void App::ui_race() {                                 // the Map panel's races
             crowd_draft.clear();
             crowd_drag = false;
             if (!on) status = tool == RACE_NEW ? "Click the ground where the race starts"
-                            : tool == KILL_NEW ? "Click the ground where the mission starts" : "Click the next points; Enter ends";
+                            : tool == KILL_NEW ? "Click the ground where the mission starts"
+                            : tool == KILL_WALK ? "Click the points the target walks, in order; Enter ends" : "Click the next points; Enter ends";
         }
         if (on) ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
@@ -193,7 +256,47 @@ void App::ui_race() {                                 // the Map panel's races
     if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
     if (kill && ImGui::IsItemHovered()) ImGui::SetTooltip("The time to kill them all; 0: no time limit.");
     if (kill) {
-        if (soldier_combo(r, "Targets")) edits.commit();
+        if (r.contains("type")) {                     // (an older mission's one soldier for all: each target's now)
+            for (int k = 1; k <= n; k++)
+                if (!kill_target(r, k).contains("type") && r["type"] != "militia") kill_target(r, k)["type"] = r["type"];
+            r.erase("type");
+        }
+        bool most = r.value("notoriety", false);
+        if (ImGui::Checkbox("Notoriety at maximum while it runs", &most)) {
+            if (most) r["notoriety"] = true; else r.erase("notoriety");
+            edits.commit();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("From the moment Ezio walks into the start until the mission ends,\n"
+                                                      "he is notorious: the guards know him on sight.");
+        ImGui::TextUnformatted("Targets");
+        if (race_target < 1 || race_target > n) race_target = 1;
+        for (int k = 1; k <= n; k++) {
+            json path = kill_path(r, k);
+            json& t = kill_target(r, k);
+            std::string row = std::to_string(k) + ".  " + guard_kind_name(t) + (path.empty() ? ", standing" :
+                              ", walking " + std::to_string(path.size()) + " point(s)") + "##target" + std::to_string(k);
+            if (ImGui::Selectable(row.c_str(), k == race_target)) race_target = k;
+        }
+        if (n) {
+            ImGui::PushID("target");
+            json& t = kill_target(r, race_target);
+            if (soldier_combo(t, "Soldier")) edits.commit();
+            bool walking = crowd_pick == KILL_WALK;
+            if (walking) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.42f, 0.12f, 1));
+            if (ImGui::Button("+ Walk")) {
+                crowd_pick = walking ? -1 : KILL_WALK;
+                crowd_drag = false;
+                if (!walking) status = "Click the points target " + std::to_string(race_target) + " walks, in order; Enter ends";
+            }
+            if (walking) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Then click the ground: the points this target walks after his own place,\n"
+                                                          "in order (more after the last). To walk a round, put the last on his place.");
+            if (!kill_path(r, race_target).empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Stand still")) { t.erase("path"); edits.commit(); }
+            }
+            ImGui::PopID();
+        }
     } else {
         float radius = r.value("radius", 3.0f);
         ImGui::SetNextItemWidth(-110);

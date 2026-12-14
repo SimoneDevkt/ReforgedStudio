@@ -165,13 +165,17 @@ With the singleplayer folder set:
   - In **Map**: the seconds, the points' size, and the messages when won and lost (the game's own phrases, in its
     language). A race that can't be built is red in the list.
 * **A kill mission on a new Brotherhood map**: in **Map**, under *Missions*, **+ New kill**, then click the ground: first
-  the start, then where the targets stand (1 to 8); **Enter** ends. In the game, walking into the start brings the
-  targets in (Borgia soldiers standing, marked on the map and counted on screen), shows "Kill the targets." and starts
-  the countdown; kill them all in time to win. It doesn't start again afterwards.
-  - In the viewport, drag the start and the targets to move them; **Delete** removes the chosen target (the start: the
-    whole mission). **+ Targets** adds more.
-  - In **Map**: the seconds (**0**: no time limit), which soldier the targets are (**Targets**: the guards' kinds), and
-    the messages when won and lost.
+  the start, then where the targets are (1 to 8); **Enter** ends. In the game, walking into the start brings the
+  targets in (marked on the map and counted on screen), shows "Kill the targets." and starts the countdown; kill them
+  all in time to win. It doesn't start again afterwards.
+  - **Targets**: the list of the mission's targets; pick one (or click it in the viewport) to set its **Soldier** (the
+    guards' kinds) and whether it stands or walks: **+ Walk** then click the points it walks after its own place, in
+    order (**Enter** ends; to walk a round, put the last point on its place); **Stand still** takes the walk away.
+  - **Notoriety at maximum while it runs**: from the moment Ezio walks into the start until the mission ends, he is
+    notorious and the guards know him on sight.
+  - In the viewport, drag the start, the targets and their walks' points; **Delete** removes the chosen one (the
+    start: the whole mission). **+ Targets** adds more.
+  - In **Map**: the seconds (**0**: no time limit) and the messages when won and lost.
 * **Guards on a new Brotherhood map**: in **Map**, under *Guards and people*, **+ Post** then click the ground: Borgia soldiers
   standing there, turned to Ezio's start (the arrow; **Turned** in the panel changes it). **+ Patrol** then click the
   points they walk, in order; **Enter** ends. 1 to 4 soldiers each. In the game they come when Ezio is within 50 m
@@ -188,6 +192,8 @@ With the singleplayer folder set:
     post (**Turned**); **Kind** changes what they are.
   - In the viewport, drag the points to move them; drag a small point between two of a patrol to add one; **Delete**
     removes the chosen point (a post, or a patrol's last two: the whole thing). **+ Points** adds more at the end.
+  - **+ Restricted area** then click the ground: a box standing there (20 x 20 m, 8 m high at first; **Width**,
+    **Depth**, **Height** and **Turned** in the panel), drawn red. Guards who see Ezio inside take him for a trespasser.
 * **A Brotherhood map's people (read only)**: on any Brotherhood singleplayer map (Rome, the VR Room...), **Show >
   People** draws who is there, near the camera (**Within** sets how far), as the guards and civilians you place on a
   new map are drawn: guards in red (a post: its ring, pole and the arrow of where they look; a patrol: a ring at each

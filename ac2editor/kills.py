@@ -2,9 +2,12 @@
 
 Tried in the game (14 December 2026, handoff §34). A mission is a start ("go there" zone), targets and a time:
 
-    targets     copies of the room's assassination target (VRC_Combat_Assassination_Target_001): a GameplayCoordinator
-                whose GcLSocialize brings one soldier in, standing at its place; brought in as the guards are (Sphere:
-                when Ezio is within 50 m, never taken away - guards.py), off until the mission starts
+    targets     each its own soldier (one of guards.TYPES), standing or walking: standing, a copy of the room's
+                assassination target (VRC_Combat_Assassination_Target_001), a GameplayCoordinator whose GcLSocialize
+                brings one soldier in at its place; walking, a one-man patrol (guards._patrol: GcLPatrol, its path);
+                brought in as the guards are (Sphere: when Ezio is within 50 m, never taken away), off until the
+                mission starts. A selector's ContextID goes with the kind of coordinator it names (Rome's and the
+                room's: GcLSocialize 0x18166D2D, GcLPatrol 0x4A086486 - the room's kill list has a walking one too)
     kill        the room's GcLKillTarget (Coord_KillTarget_VRC_Assassinate): the targets in its list (0xAB26CED9), each a
                 ReferencingSpecification whose EntityAliasSelector names the target's GameplayCoordinator (SourceObject,
                 0xA4004281) and entity (SpawningClientEntity, 0x1B4FB326); on, it counts the dead ("Targets killed:
@@ -13,7 +16,8 @@ Tried in the game (14 December 2026, handoff §34). A mission is a start ("go th
     scene B     an NPCActor per target (SceneReferencingSource, the same selector) - a scene waits for its actors before
                 it starts, so it can't be the one that brings them in; stage k waits for target k+1's death
                 (DeathConditionClip), then won; a countdown and lost; both on to an empty last stage (a stage that
-                doesn't jump passes on into the next one: won into lost)
+                doesn't jump passes on into the next one: won into lost). With "notoriety", alert.NOTORIETY's clip
+                over the mission's stages: Ezio notorious while it runs
 
 Names of the fields, from AC2's program: 0xBF4C2013 ContextID (the room's, kept), 0x11234C04 AliasID, 0x0EA1C978 the
 entity that names them, 0xB696E194 a SceneReferencingSource's ReferencingSpecifications, 0x5F768715 a condition clip's
@@ -21,8 +25,9 @@ actors.
 """
 
 import math
+import struct
 
-from . import crowds as C, guards as G, newmap as N, races as R
+from . import alert, crowds as C, guards as G, newmap as N, races as R
 from ac3codec.codec import Ptr, clone
 from ac3editor import duplicate
 
@@ -35,13 +40,16 @@ REFERRER, SELECTOR, SPECS, WATCHED = "0x0EA1C978", "0xA9BE7A8F", "0xB696E194", "
 GO, GO_ONE = 0x4BC56, 0x4BC57                       # phrases: "Kill the targets.", "Kill the target."
 WON, LOST = 0x48709, 0x45E68                        # "STATUS: SUCCESS", "DESYNCHRONIZED: Time expired."
 SCENE_PART = N.ac2data._h("Scene")
+STANDING_CONTEXT, WALKING_CONTEXT = 0x18166D2D, 0x4A086486      # (ContextID: GcLSocialize's, GcLPatrol's)
 MAX_TARGETS = 8
 PREFIX = "Studio_Kill"
 
 
 def settings(spec):
-    """Validate the editor's kill missions: [{start: [x, y, z], points: [[x, y, z], ...] (the targets), seconds (0: no
-    time limit), type (a soldier of guards.TYPES), won, lost}]."""
+    """Validate the editor's kill missions: [{start: [x, y, z], points: [[x, y, z], ...] (where the targets are),
+    targets: [{type, path: [[x, y, z], ...]}] (each one's, in the points' order: his soldier - one of guards.TYPES, else
+    the mission's "type", else militia - and the points he walks after his own; none: he stands), seconds (0: no time
+    limit), notoriety (true: Ezio notorious while it runs), won, lost}] -> each with "targets" [{at, type, path}]."""
     out = []
     for n, edit in enumerate(spec, 1):
         try:
@@ -56,52 +64,73 @@ def settings(spec):
             raise ValueError(f"Kill mission {n}: from 1 to {MAX_TARGETS} targets.")
         if seconds and not 10 <= seconds <= 3600:
             raise ValueError(f"Kill mission {n}: the time must be between 10 seconds and an hour (0: none).")
-        soldier = str(edit.get("type", "militia"))
-        if soldier not in G.TYPES:
-            raise ValueError(f"Kill mission {n}: no soldier called {soldier!r} ({', '.join(G.TYPES)}).")
-        out.append(dict(start=places[0], points=places[1:], seconds=seconds, type=soldier, won=won, lost=lost))
+        default = str(edit.get("type", "militia"))
+        extra = edit.get("targets") or []
+        targets = []
+        for k, at in enumerate(places[1:], 1):
+            own = extra[k - 1] if k - 1 < len(extra) and isinstance(extra[k - 1], dict) else {}
+            soldier = str(own.get("type", default))
+            if soldier not in G.TYPES:
+                raise ValueError(f"Kill mission {n}, target {k}: no soldier called {soldier!r} ({', '.join(G.TYPES)}).")
+            try:
+                path = [[float(v) for v in p] for p in own.get("path") or []]
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Kill mission {n}, target {k}: a point of his path isn't three numbers.") from exc
+            if any(len(p) != 3 or not all(math.isfinite(v) for v in p) for p in path):
+                raise ValueError(f"Kill mission {n}, target {k}: a point of his path isn't three numbers.")
+            if any(math.dist(a, b) < 1 for a, b in zip([at, *path], path)):
+                raise ValueError(f"Kill mission {n}, target {k}: two points of his path are less than 1 m apart.")
+            targets.append(dict(at=at, type=soldier, path=path))
+        out.append(dict(start=places[0], points=places[1:], targets=targets, seconds=seconds,
+                        notoriety=bool(edit.get("notoriety", False)), won=won, lost=lost))
     return out
 
 
-def _selector(sel, target):
+def _selector(sel, target, context):
     """An EntityAliasSelector made to name a target: its coordinator, its entity, its first soldier."""
     _, coordinator, _ = R.coordinator_of(target)
     sel.fields[SOURCE].id = coordinator.id
     sel.fields[CLIENT].id = target.obj.id
     sel.fields[ALIAS] = b"\0\0\0\0"
+    sel.fields[CONTEXT] = struct.pack("<I", context)
 
 
 def _mission(cp, n, spec):
     stock, schema, fresh = cp.stock, cp.schema, cp.fresh
     world = C.id_bytes(cp.world)
 
-    targets = []
+    targets, contexts = [], []
     _, _, _, rows, _ = stock.block(BLOCK)
-    for k, at in enumerate(spec["points"], 1):
-        cp.needs(BLOCK, rows[TARGET][0])
-        t = stock.tree(BLOCK, TARGET)
-        place = R.obj(R.coordinator_of(t)[2].fields[G.SPAWNS][0])
-        if spec["type"] != "militia":                # (the room's target is one already)
-            G._soldier(cp, place, spec["type"])
-        G._sphere(cp, place, respawn=False)
-        cp.mine(t)
-        cp.place(t, at)
+    for k, target in enumerate(spec["targets"], 1):
+        if target["path"]:                           # (walking: a one-man patrol)
+            t = G._patrol(cp, k, dict(points=[target["at"], *target["path"]], type=target["type"], respawn=False,
+                                      guards=1), prefix=f"{PREFIX}_{n}_Walk")
+            contexts.append(WALKING_CONTEXT)
+        else:
+            cp.needs(BLOCK, rows[TARGET][0])
+            t = stock.tree(BLOCK, TARGET)
+            place = R.obj(R.coordinator_of(t)[2].fields[G.SPAWNS][0])
+            if target["type"] != "militia":          # (the room's target is one already)
+                G._soldier(cp, place, target["type"])
+            G._sphere(cp, place, respawn=False)
+            cp.mine(t)
+            cp.place(t, target["at"])
+            cp.add(t, f"{PREFIX}_{n}_Target_{k:02d}")
+            contexts.append(STANDING_CONTEXT)
         R.coordinator_of(t)[0].fields["Active"] = b"\0"
-        cp.add(t, f"{PREFIX}_{n}_Target_{k:02d}")
         targets.append(t)
 
     kill = stock.tree(BLOCK, KILL)
     model = R.coordinator_of(kill)[2].fields[TARGETS][0]
-    context = R.obj(R.obj(model).fields[SELECTOR]).fields[CONTEXT]
     cp.mine(kill)
     component, _, logic = R.coordinator_of(kill)
     logic.fields[TARGETS] = []
-    for t in targets:
+    for t, context in zip(targets, contexts):
         c = clone(model)
         o = R.obj(c)
         C.renew_objects(o, {i: fresh() for i in dict.fromkeys(duplicate.object_ids(o)) if any(i)})
         o.fields[REFERRER].id = kill.obj.id
-        _selector(R.obj(o.fields[SELECTOR]), t)
+        _selector(R.obj(o.fields[SELECTOR]), t, context)
         logic.fields[TARGETS].append(c)
     component.fields["Active"] = b"\0"
     cp.place(kill, spec["points"][0])
@@ -131,7 +160,7 @@ def _mission(cp, n, spec):
 
     npc_model = next(o for o in R.objects(stock.tree(N.HOME, ACTORS).obj) if schema.name_of(o.type_hash) == "NPCActor")
     npcs = []
-    for t in targets:
+    for t, context in zip(targets, contexts):
         x = clone(npc_model)
         b._new(x)
         x.fields["0x09B434E0"] = []
@@ -139,15 +168,15 @@ def _mission(cp, n, spec):
         x.fields["0xE5D58E97"].id = b"\0\0\0\0"
         ref = R.obj(R.obj(x.fields["Source"]).fields[SPECS][0])
         ref.fields[REFERRER].id = tree_b.obj.id
-        sel = R.obj(ref.fields[SELECTOR])
-        _selector(sel, t)
-        sel.fields[CONTEXT] = context
+        _selector(R.obj(ref.fields[SELECTOR]), t, context)
         b.part.fields["0xD887F5D3"].append(Ptr(R.OWNED, None, x))
         npcs.append(x)
 
     kill_actor = b.entity(kill.obj.id)
     target_actors = [b.entity(t.obj.id) for t in targets]
     b.message(GO if count > 1 else GO_ONE, 4, 0, won)
+    if spec["notoriety"]:                            # (Ezio notorious while the mission runs)
+        b.clip(alert.NOTORIETY, 0, won)
     if spec["seconds"]:
         b.countdown(spec["seconds"], 0, won)
         b.after(spec["seconds"], 0, won, then=lost)
@@ -176,13 +205,15 @@ def apply(image, base, spec, taken, log=print):
     cp = R.Copier(image, base, taken)
     for n, mission in enumerate(missions, 1):
         _mission(cp, n, mission)
-    for soldier in dict.fromkeys(m["type"] for m in missions):
+    for soldier in dict.fromkeys(t["type"] for m in missions for t in m["targets"]):
         G.ready(cp, soldier, f"{PREFIX}Ready_{soldier}")
     for fx in R.FXS:                                 # (the start marker's lights, as the races')
         lights, models = cp.stock.needs(R.LIGHTS, fx)
         cp.rows.update({i: (b, 0xFFFF) for i, b in lights.items()})
         cp.outside |= models
-    cp.commit(log, f"kill missions: {len(missions)} added, {sum(len(m['points']) for m in missions)} targets")
+    walking = sum(bool(t["path"]) for m in missions for t in m["targets"])
+    cp.commit(log, f"kill missions: {len(missions)} added, {sum(len(m['points']) for m in missions)} targets"
+                   f" ({walking} walking)")
     return len(missions)
 
 
@@ -203,11 +234,12 @@ def verify(path, spec):
     names = {r[1] for r in N.templates.raw_objects(record[1], record[2])}
     have = {N.templates.record_key(sf) for sf in image.files}
     for n, m in enumerate(missions, 1):
-        want = {f"{PREFIX}_{n}", f"{PREFIX}_{n}_Start", f"{PREFIX}_{n}_SceneStart", f"{PREFIX}_{n}_Scene",
-                f"{PREFIX}Ready_{m['type']}"} | {f"{PREFIX}_{n}_Target_{k:02d}" for k in range(1, len(m["points"]) + 1)}
+        want = {f"{PREFIX}_{n}", f"{PREFIX}_{n}_Start", f"{PREFIX}_{n}_SceneStart", f"{PREFIX}_{n}_Scene"}
+        for k, t in enumerate(m["targets"], 1):
+            want |= {f"{PREFIX}Ready_{t['type']}", f"{PREFIX}_{n}_WalkPatrol_{k}" if t["path"] else f"{PREFIX}_{n}_Target_{k:02d}"}
+            if G.TYPES[t["type"]][0] not in have:
+                raise ValueError(f"Kill mission {n}: target {k}'s soldier ({t['type']}) is missing from the map.")
         if not want <= names:
             raise ValueError(f"Kill mission {n} does not read back: {sorted(want - names)}")
-        if G.TYPES[m["type"]][0] not in have:
-            raise ValueError(f"Kill mission {n}: its soldier ({m['type']}) is missing from the map.")
     return "kill missions: " + ", ".join(
         f"{len(m['points'])} target(s)" + (f" in {m['seconds']:g} s" if m["seconds"] else "") for m in missions)

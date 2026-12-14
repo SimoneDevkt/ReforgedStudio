@@ -7,9 +7,14 @@
 static const int RACE0 = -100;                        // the races' handles (race.inc)
 static const int RACE_NEW = -7, RACE_MORE = -8;       // crowd_pick: the next click starts a race / adds a point
 static const int KILL_NEW = -13;                      //   / starts a kill mission (race.inc: one of "races", "kind": "kill")
+static const int KILL_WALK = -15;                     //   / adds a point to the chosen target's walk
+static const int WALK = 1000;                         // a kill target's walk: handle "pt" target * WALK + its point
+static int race_target = 1;                           // the kill target chosen in the Map panel (1...)
+static bool race_has(json& r, int pt);
 static const int GUARD0 = -1000;                      // the guards' handles (guard.inc)
 static const int GUARD_POST = -9, GUARD_PATROL = -10, GUARD_MORE = -11;     // crowd_pick: a post / a patrol / its points
 static const int GUARD_GROUP = -12;                                         //   / another group (guard.inc)
+static const int GUARD_ZONE = -14;                                          //   / a restricted area (guard.inc)
 static bool race_zone(int zone) { return zone <= RACE0 && zone > GUARD0; }
 static json& race_place(json& r, int pt);
 static json& guard_place(json& g, int pt);
@@ -181,8 +186,9 @@ bool App::crowd_press() {
         edits.commit();
         return true;
     }
-    if (crowd_pick == RACE_NEW || crowd_pick == RACE_MORE || crowd_pick == KILL_NEW) { race_press(); return true; }
-    if (crowd_pick == GUARD_POST || crowd_pick == GUARD_PATROL || crowd_pick == GUARD_MORE || crowd_pick == GUARD_GROUP) { guard_press(); return true; }
+    if (crowd_pick == RACE_NEW || crowd_pick == RACE_MORE || crowd_pick == KILL_NEW || crowd_pick == KILL_WALK) { race_press(); return true; }
+    if (crowd_pick == GUARD_POST || crowd_pick == GUARD_PATROL || crowd_pick == GUARD_MORE || crowd_pick == GUARD_GROUP ||
+        crowd_pick == GUARD_ZONE) { guard_press(); return true; }
     if (crowd_pick != -1) return false;
     const CrowdHandle* hit = nullptr;
     std::vector<CrowdHandle> hs = crowd_handles();
@@ -197,6 +203,7 @@ bool App::crowd_press() {
     crowd_drag = true;
     crowd_moved = false;
     if (race_zone(hit->zone)) race_cur = RACE0 - hit->zone;
+    if (race_zone(hit->zone) && hit->pt > 0 && !hit->mid) race_target = hit->pt < WALK ? hit->pt : hit->pt / WALK;
     if (hit->zone <= GUARD0) guard_cur = GUARD0 - hit->zone;
     if (hit->mid && hit->zone <= GUARD0) {
         auto& points = (*guard_of(hit->zone))["points"];
@@ -231,7 +238,7 @@ void App::crowd_tick() {                              // a handle being dragged
     }
     if (race_zone(crowd_sel_zone)) {
         json* r = race_of(crowd_sel_zone);
-        if (!r || crowd_sel_pt > (int)(*r)["points"].size()) { crowd_drag = false; return; }
+        if (!r || !race_has(*r, crowd_sel_pt)) { crowd_drag = false; return; }
         V3 at;
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             crowd_drag = false;
@@ -276,6 +283,18 @@ bool App::crowd_keys() {                              // -> the key was for the 
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
             json* g = guard_of(GUARD0 - guard_cur);
             if (g && !guard_post(*g) && (*g)["points"].size() > 1) { (*g)["points"].erase((*g)["points"].end() - 1); edits.commit(); }
+            crowd_sel = false;
+            return true;
+        }
+    }
+    if (crowd_pick == KILL_WALK) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) { crowd_pick = -1; return true; }
+        if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
+            json* r = race_of(RACE0 - race_cur);
+            if (r && r->contains("targets") && race_target <= (int)(*r)["targets"].size()) {
+                auto& path = (*r)["targets"][race_target - 1]["path"];
+                if (path.is_array() && !path.empty()) { path.erase(path.end() - 1); edits.commit(); }
+            }
             crowd_sel = false;
             return true;
         }
