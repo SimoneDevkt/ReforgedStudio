@@ -79,6 +79,29 @@ def coordinator_of(tree):
     raise ValueError("The game's race has no coordinator.")
 
 
+ICON = "0x3BA6037F"                                 # a GcLMCPlayerGoto's map icon (the start's: 1)
+
+
+def icon_of(edit, n, what="Race"):
+    """The start's map icon asked for (one of the game's, as Rome's coordinators use them), or None."""
+    icon = edit.get("icon")
+    if icon is None:
+        return None
+    try:
+        icon = int(icon)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what} {n}: its start's icon isn't a number.") from exc
+    if not 0 <= icon <= 255:
+        raise ValueError(f"{what} {n}: its start's icon must be from 0 to 255.")
+    return icon
+
+
+def set_icon(tree, icon):
+    """A "go there" start's map icon."""
+    if icon is not None:
+        coordinator_of(tree)[2].fields[ICON] = u32(icon)
+
+
 def settings(spec):
     """Validate the editor's races: [{start: [x, y, z], points: [[x, y, z], ...], seconds, radius, won, lost}]."""
     races = []
@@ -99,7 +122,8 @@ def settings(spec):
             raise ValueError(f"Race {n}: the points' size must be between 1 and 10 m.")
         if any(math.dist(a, b) < 2 * radius for a, b in zip(places, places[1:])):
             raise ValueError(f"Race {n}: two points in a row are closer than {2 * radius:g} m (twice their size).")
-        races.append(dict(start=places[0], points=places[1:], seconds=seconds, radius=radius, won=won, lost=lost))
+        races.append(dict(start=places[0], points=places[1:], seconds=seconds, radius=radius, won=won, lost=lost,
+                          icon=icon_of(edit, n)))
     return races
 
 
@@ -421,6 +445,7 @@ def apply(image, base, spec, taken, log=print, script=_script):
         start = mine(stock.tree(LIGHTS, START))
         place(start, race_spec["start"])
         coordinator_of(start)[0].fields["Active"] = b"\0"
+        set_icon(start, race_spec["icon"])
         add(start, f"Studio_RaceStart_{n}")
 
         scenes = []

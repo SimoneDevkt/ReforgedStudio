@@ -171,11 +171,19 @@ With the singleplayer folder set:
   - **Targets**: the list of the mission's targets; pick one (or click it in the viewport) to set its **Soldier** (the
     guards' kinds) and whether it stands or walks: **+ Walk** then click the points it walks after its own place, in
     order (**Enter** ends; to walk a round, put the last point on its place); **Stand still** takes the walk away.
+  - **Must die** (on by default): off, the target is one of the guards round the real one - he comes with the mission
+    but needn't be killed. Those that must die are drawn gold (and golden in Eagle Vision in the game); at least one.
+  - **Game mission (popup)**: a mission of the game's own runs it. Walking into the start shows the game's briefing -
+    one of the game's mission cards (**Popup**: its title, text and image, in the game's language) with **Accept** and,
+    if **Can be declined** is on, **Decline** (declining reloads the map) - and killing the targets ends it with the
+    game's synchronization. Installing the map also makes the game's mission list (DataPC.forge, one file for every
+    map) again from its original, with every installed map's missions; putting a map back takes its missions out.
   - **Notoriety at maximum while it runs**: from the moment Ezio walks into the start until the mission ends, he is
     notorious and the guards know him on sight.
   - In the viewport, drag the start, the targets and their walks' points; **Delete** removes the chosen one (the
     start: the whole mission). **+ Targets** adds more.
-  - In **Map**: the seconds (**0**: no time limit) and the messages when won and lost.
+  - In **Map**: the seconds (**0**: no time limit), the start's icon on the map (**Start's icon**, races too) and the
+    messages when won and lost.
 * **Guards on a new Brotherhood map**: in **Map**, under *Guards and people*, **+ Post** then click the ground: Borgia soldiers
   standing there, turned to Ezio's start (the arrow; **Turned** in the panel changes it). **+ Patrol** then click the
   points they walk, in order; **Enter** ends. 1 to 4 soldiers each. In the game they come when Ezio is within 50 m

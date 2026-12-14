@@ -25,6 +25,7 @@ actors.
 """
 
 import math
+import os
 import struct
 
 from . import alert, crowds as C, guards as G, newmap as N, races as R
@@ -80,9 +81,18 @@ def settings(spec):
                 raise ValueError(f"Kill mission {n}, target {k}: a point of his path isn't three numbers.")
             if any(math.dist(a, b) < 1 for a, b in zip([at, *path], path)):
                 raise ValueError(f"Kill mission {n}, target {k}: two points of his path are less than 1 m apart.")
-            targets.append(dict(at=at, type=soldier, path=path))
+            targets.append(dict(at=at, type=soldier, path=path, required=bool(own.get("required", True))))
+        if not any(t["required"] for t in targets):
+            raise ValueError(f"Kill mission {n}: at least one target must have to die (the others can be his guards).")
+        native = edit.get("native")
+        if native is not None:                       # (a mission of the game's own: natives.py)
+            try:
+                native = dict(card=int(native.get("card", 0x6F7DCC9B)), decline=bool(native.get("decline", True)))
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise ValueError(f"Kill mission {n}: its mission of the game isn't a card and a yes/no.") from exc
         out.append(dict(start=places[0], points=places[1:], targets=targets, seconds=seconds,
-                        notoriety=bool(edit.get("notoriety", False)), won=won, lost=lost))
+                        notoriety=bool(edit.get("notoriety", False)), won=won, lost=lost,
+                        icon=R.icon_of(edit, n, "Kill mission"), native=native))
     return out
 
 
@@ -95,11 +105,36 @@ def _selector(sel, target, context):
     sel.fields[CONTEXT] = struct.pack("<I", context)
 
 
-def _mission(cp, n, spec):
+def _step_clip(scene, model, mission, group, start, end):
+    """A ChangeMissionStepStateClip (`model`, Rome's CMM02_DeathChecker's) ending a group of steps of a mission of
+    ours (Action 0: done) - how the scene tells the game's mission (handoff §37)."""
+    o = clone(model)
+    scene._new(o)
+    o.fields["ControlledActor"] = Ptr(R.PARENT, scene.logic.id, None)
+    o.fields["0xFEE209A6"] = Ptr(R.PARENT, scene.part.id, None)
+    o.fields["0x5BA5C229"], o.fields["EndPoint"] = scene._link(scene.stages[start]), scene._link(scene.stages[end])
+    o.fields["0x7D880CB5"] = b"\0"
+    picker = R.obj(R.obj(o.fields["ActionChangeMissionStepState"]).fields["MissionStepPicker"])
+    picker.fields["Mission"].id = mission
+    picker.fields["MissionStep"].id = group
+    scene.stages[start].fields["0x1F35A153"].append(scene._link(o))
+    scene.stages[end].fields["0xDC5CB0B9"].append(scene._link(o))
+    scene.logic.fields["0x09B434E0"].append(Ptr(R.INSIDE, None, o))
+    return o
+
+
+MISSION_STATE = ("Scene_ResetMission_NewGroup", "MissionStateConditionClip", 0)
+IN_PROGRESS = 5                                     # (a Mission's state once accepted: Mission::EnterInProgress)
+
+
+def _mission(cp, n, spec, native=None):
+    """One kill mission. `native` {mission, intro, body (ids), ender (a ChangeMissionStepStateClip to copy)}: the game's
+    mission of ours (in DataPC.forge) runs it - Ezio in the start's zone ends its Intro (its briefing, Accept /
+    Decline), it in progress turns the targets on, them dead ends its Body. -> the kill coordinator's ids."""
     stock, schema, fresh = cp.stock, cp.schema, cp.fresh
     world = C.id_bytes(cp.world)
 
-    targets, contexts = [], []
+    targets, contexts, required = [], [], []
     _, _, _, rows, _ = stock.block(BLOCK)
     for k, target in enumerate(spec["targets"], 1):
         if target["path"]:                           # (walking: a one-man patrol)
@@ -119,6 +154,10 @@ def _mission(cp, n, spec):
             contexts.append(STANDING_CONTEXT)
         R.coordinator_of(t)[0].fields["Active"] = b"\0"
         targets.append(t)
+        required.append(target["required"])
+    guards = targets                                 # (all come and go with the mission; only those that must die
+    targets = [t for t, need in zip(guards, required) if need]           #  are in the kill's list and watched)
+    contexts = [c for c, need in zip(contexts, required) if need]
 
     kill = stock.tree(BLOCK, KILL)
     model = R.coordinator_of(kill)[2].fields[TARGETS][0]
@@ -139,23 +178,31 @@ def _mission(cp, n, spec):
     start = cp.mine(stock.tree(R.LIGHTS, R.START))
     cp.place(start, spec["start"])
     R.coordinator_of(start)[0].fields["Active"] = b"\0"
+    R.set_icon(start, spec["icon"])
     cp.add(start, f"{PREFIX}_{n}_Start")
 
     count = len(targets)
     won, lost = count + 1, count + 2
     keep = {C.id_bytes(i): b"\0\0\0\0" for i in (0xDB9DFF7B, 0xDB9DFF82, 0x7F456ECF)}
     tree_a, tree_b = cp.mine(stock.tree(N.HOME, R.SCENE), keep), cp.mine(stock.tree(N.HOME, R.SCENE), keep)
-    a = R._Scene(stock, schema, fresh, tree_a, 2, world)
+    a = R._Scene(stock, schema, fresh, tree_a, 3 if native else 2, world)
     b = R._Scene(stock, schema, fresh, tree_b, count + 3, world)
 
     start_actor = a.entity(start.obj.id)
     a.activate(start_actor, True, 0, 1)
     a.enters(start, 0, 1)
-    a.activate(start_actor, False, 1, 2)
-    for t in targets:
-        a.activate(a.entity(t.obj.id), True, 1, 2)
-    a.activate(a.entity(kill.obj.id), True, 1, 2)
-    on = a.activate(a.entity(tree_b.obj.id), True, 1, 2)
+    go = 1
+    if native:                                       # (stage 1: the Intro ended - the game's briefing; accepted -> 2)
+        _step_clip(a, native["ender"], native["mission"], native["intro"], 1, 2)
+        o = a._condition(a.clip((N.HOME, *MISSION_STATE), 1, 2), None, True)
+        o.fields["Mission"].id = native["mission"]
+        o.fields["0x0E04FA13"] = R.u32(IN_PROGRESS)
+        go = 2
+    a.activate(start_actor, False, go, go + 1)
+    for t in guards:
+        a.activate(a.entity(t.obj.id), True, go, go + 1)
+    a.activate(a.entity(kill.obj.id), True, go, go + 1)
+    on = a.activate(a.entity(tree_b.obj.id), True, go, go + 1)
     R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
 
     npc_model = next(o for o in R.objects(stock.tree(N.HOME, ACTORS).obj) if schema.name_of(o.type_hash) == "NPCActor")
@@ -173,7 +220,7 @@ def _mission(cp, n, spec):
         npcs.append(x)
 
     kill_actor = b.entity(kill.obj.id)
-    target_actors = [b.entity(t.obj.id) for t in targets]
+    target_actors = [b.entity(t.obj.id) for t in guards]
     b.message(GO if count > 1 else GO_ONE, 4, 0, won)
     if spec["notoriety"]:                            # (Ezio notorious while the mission runs)
         b.clip(alert.NOTORIETY, 0, won)
@@ -184,6 +231,8 @@ def _mission(cp, n, spec):
         o = b._condition(b.clip((N.HOME, DEATHS, "DeathConditionClip"), k, k + 1), None, True)
         o.fields[WATCHED] = [Ptr(R.PARENT, x.id, None)]
     b.after(0.1, count, won, then=won)
+    if native:                                       # (won: the game's mission's Body ended - it is completed)
+        _step_clip(b, native["ender"], native["mission"], native["body"], won, won + 1)
     for stage, text in ((won, spec["won"]), (lost, spec["lost"])):
         b.activate(kill_actor, False, stage, stage + 1)
         for t in target_actors:
@@ -194,17 +243,54 @@ def _mission(cp, n, spec):
     b.part.fields["Active"] = b"\0"
     cp.add(tree_a, f"{PREFIX}_{n}_SceneStart")
     cp.add(tree_b, f"{PREFIX}_{n}_Scene")
+    return dict(kill=_coordinator_ids(kill), start=_coordinator_ids(start))
 
 
-def apply(image, base, spec, taken, log=print):
-    """Add kill missions to a new map (settings' list), those of an earlier build taken out."""
+def _coordinator_ids(tree):
+    """What a mission's step names of an entity's coordinator: entity, component, coordinator, its outputs."""
+    component, coordinator, _ = R.coordinator_of(tree)
+    return dict(entity=tree.obj.id, component=component.id, coordinator=coordinator.id,
+                done=R.obj(coordinator.fields["0x67208CB6"]).id, failed=R.obj(coordinator.fields["0xB6D6A7EE"]).id)
+
+
+ROME = "DataPC_ACR_Rome.forge"
+ENDER = ("DataBlock_CMM02_Body", "CMM02_DeathChecker")  # (Rome's scene with a ChangeMissionStepStateClip)
+
+
+def _ender(cp):
+    """Rome's ChangeMissionStepStateClip, to copy (the game's mission told a group of its steps is done)."""
+    from . import ac2install
+    path = ac2install.original_of(ROME, "ACB")
+    if not os.path.exists(path):
+        path = os.path.join(ac2install.live_dir("ACB"), ROME)
+    rome = R._Stock.__new__(R._Stock)
+    rome.codec, rome.blocks = cp.codec, {}
+    rome.image = N.forge_write.ArchiveImage.read(path)
+    rome.files = {N.templates.record_name(sf): sf for sf in rome.image.files}
+    return next(o for o in R.objects(rome.tree(*ENDER).obj) if cp.schema.name_of(o.type_hash) == "ChangeMissionStepStateClip")
+
+
+def apply(image, base, spec, taken, log=print, natives_out=None):
+    """Add kill missions to a new map (settings' list), those of an earlier build taken out. `natives_out` (a list)
+    gets what each mission of the game's own needs in DataPC.forge (natives.py)."""
     missions = settings(spec)
     if not missions:
         return 0
     clear(image)
     cp = R.Copier(image, base, taken)
+    ender = _ender(cp) if any(m["native"] for m in missions) else None
+    k = 0
     for n, mission in enumerate(missions, 1):
-        _mission(cp, n, mission)
+        native = None
+        if mission["native"]:
+            from . import natives
+            native = dict(natives.plan(base, k, cp.codec), ender=ender)
+        ids = _mission(cp, n, mission, native=native)
+        if mission["native"]:
+            if natives_out is not None:
+                natives_out.append(dict(index=k, card=mission["native"]["card"], decline=mission["native"]["decline"],
+                                        start=natives._hex(ids["start"]), kill=natives._hex(ids["kill"])))
+            k += 1
     for soldier in dict.fromkeys(t["type"] for m in missions for t in m["targets"]):
         G.ready(cp, soldier, f"{PREFIX}Ready_{soldier}")
     for fx in R.FXS:                                 # (the start marker's lights, as the races')

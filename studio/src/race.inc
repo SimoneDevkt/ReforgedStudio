@@ -5,7 +5,11 @@
 // A kill mission ("kind": "kill", ac2editor/kills.py) is one of them too: its points the targets (1 to 8), "targets"
 // each one's {"type" (guard.inc's GUARD_TYPES), "path" (the points he walks after his own; none: he stands)} in the
 // points' order, "seconds" 0 for no time limit, "notoriety" (true: Ezio notorious while it runs), no "radius". A walk's
-// handles are "pt" target * WALK + its point (crowd.inc).
+// handles are "pt" target * WALK + its point (crowd.inc). A target's "required" false: one of his guards, who comes and
+// goes with the mission but needn't die (the kill's list - gold in Eagle Vision - is those who must). Both kinds of
+// mission take an "icon": their start's on the map (START_ICONS; none: 1). A kill mission's "native" {"card", "decline"}:
+// a mission of the game's own runs it (ac2editor/natives.py) - its briefing shows one of the game's cards (cards.inc),
+// Accept / Decline, and its end the game's synchronization; installing the map makes DataPC.forge again.
 
 struct RacePhrase { int id; const char* text; };
 static const RacePhrase RACE_WON[] = {{0x4489A, "Race won."}, {0x4BBDE, "MISSION SUCCESSFUL"}, {0x45F44, "TRAINING COMPLETE"}, {0x4E182, "COMPLETE"}};
@@ -13,6 +17,18 @@ static const RacePhrase RACE_LOST[] = {{0x45E68, "DESYNCHRONIZED: Time expired."
 static const RacePhrase KILL_WON[] = {{0x48709, "STATUS: SUCCESS"}, {0x4BBDE, "MISSION SUCCESSFUL"}, {0x4E182, "COMPLETE"}};
 static const RacePhrase KILL_LOST[] = {{0x45E68, "DESYNCHRONIZED: Time expired."}, {0x4BBDF, "MISSION FAILED"}};
 static const int KILL_MAX = 8;
+struct StartIcon { int id; const char* name; };
+static const StartIcon START_ICONS[] = {       // (the game's map icons as Rome's coordinators use them: 71 for the
+    {1, "Go there (default)"},                  //  courtesans' contracts' givers, 126 for Leonardo's...)
+    {35, "Assassins' contract"}, {71, "Courtesans' mission"}, {84, "Thieves' mission"}, {196, "Mercenaries' mission"},
+    {115, "Cristina's memory"}, {195, "Copernicus mission"}, {126, "Leonardo's machine"}, {49, "Fight club"},
+    {65, "Borgia tower"}, {64, "Borgia captain"}, {23, "Chest"}, {75, "Borgia flag"}, {89, "Feather"}, {24, "Viewpoint"},
+};
+static bool kill_required(const json& r, int k) {     // whether target k must die (else he is one of the guards)
+    if (!r.contains("targets") || !r["targets"].is_array() || k < 1 || k > (int)r["targets"].size()) return true;
+    const json& t = r["targets"][k - 1];
+    return !t.is_object() || t.value("required", true);
+}
 static bool soldier_combo(json& g, const char* label);         // (guard.inc)
 static std::string guard_kind_name(const json& g);              // (guard.inc)
 static bool race_kill(const json& r) { return r.value("kind", std::string()) == "kill"; }
@@ -52,7 +68,12 @@ static bool race_has(json& r, int pt) {
 // "" or what stops a race from building
 static std::string race_problem(json& r) {
     int n = (int)r["points"].size();
-    if (race_kill(r)) return n < 1 ? "it needs at least 1 target" : n > KILL_MAX ? "it has more than 8 targets" : "";
+    if (race_kill(r)) {
+        if (n < 1) return "it needs at least 1 target";
+        if (n > KILL_MAX) return "it has more than 8 targets";
+        for (int k = 1; k <= n; k++) if (kill_required(r, k)) return "";
+        return "at least one target must have to die";
+    }
     if (n < 2) return "it needs at least 2 points after the start";
     float apart = 2 * r.value("radius", 3.0f);
     for (int k = 0; k < n; k++)
@@ -161,9 +182,10 @@ void App::race_lines(std::vector<LineVert>& rl) {     // the course, on the grou
         int n = (int)r["points"].size();
         uint32_t line = kill ? (i == race_cur ? rgba(1, 0.25f, 0.2f) : rgba(0.75f, 0.3f, 0.25f, 0.7f))
                              : i == race_cur ? rgba(1, 0.85f, 0.15f) : rgba(0.75f, 0.65f, 0.3f, 0.7f);
+        uint32_t gold = i == race_cur ? rgba(1, 0.8f, 0.1f) : rgba(0.85f, 0.7f, 0.2f, 0.7f);
         for (int k = 0; k <= n; k++) {
             V3 c = crowd_pt(race_place(r, k)), up(0, 0, 0.15f);
-            uint32_t col = !k ? rgba(0.3f, 1, 0.35f) : line;
+            uint32_t col = !k ? rgba(0.3f, 1, 0.35f) : kill && kill_required(r, k) ? gold : line;
             float size = !k ? 1.55f : radius;
             for (int a = 0; a < 24; a++)
                 for (int e = a; e < a + 2; e++) rl.push_back({c + up + V3(size * std::cos(e * 0.2618f), size * std::sin(e * 0.2618f), 0), col});
@@ -192,10 +214,11 @@ void App::race_lines(std::vector<LineVert>& rl) {     // the course, on the grou
 std::string App::race_label(const CrowdHandle& h, unsigned& col) {
     json* r = race_of(h.zone);
     bool kill = r && race_kill(*r);
-    col = !h.pt && r ? IM_COL32(80, 255, 90, 255) : kill ? IM_COL32(255, 70, 55, 255) : IM_COL32(255, 215, 40, 255);
+    col = !h.pt && r ? IM_COL32(80, 255, 90, 255) : !kill ? IM_COL32(255, 215, 40, 255)
+        : h.pt < WALK && kill_required(*r, h.pt) ? IM_COL32(255, 200, 30, 255) : IM_COL32(255, 70, 55, 255);
     if (!r || h.mid) return "";
     std::string race = races()->size() > 1 ? std::string(kill ? "Kill " : "Race ") + std::to_string(RACE0 - h.zone + 1) + " " : "";
-    if (kill) return !h.pt ? race + "Start" : h.pt >= WALK ? "" : "Target " + std::to_string(h.pt);
+    if (kill) return !h.pt ? race + "Start" : h.pt >= WALK ? "" : (kill_required(*r, h.pt) ? "Target " : "Guard ") + std::to_string(h.pt);
     return !h.pt ? race + "Start" : h.pt == (int)(*r)["points"].size() ? "Finish" : std::to_string(h.pt);
 }
 
@@ -232,7 +255,11 @@ void App::ui_race() {                                 // the Map panel's races
         json& r = (*rs)[i];
         std::string bad = race_problem(r);
         int secs = (int)r.value("seconds", 60.0f);
-        std::string t = race_kill(r) ? std::to_string(i + 1) + ".  Kill " + std::to_string(r["points"].size()) + " target(s), " +
+        int must = 0;
+        for (int k = 1; k <= (int)r["points"].size(); k++) must += kill_required(r, k);
+        int escort = (int)r["points"].size() - must;
+        std::string t = race_kill(r) ? std::to_string(i + 1) + ".  Kill " + std::to_string(must) + " target(s)" +
+                                           (escort ? " among " + std::to_string(escort) + " guard(s)" : std::string()) + ", " +
                                            (secs ? std::to_string(secs) + " s" : std::string("no time limit")) + "##race" + std::to_string(i)
                                      : std::to_string(i + 1) + ".  Race, " + std::to_string(r["points"].size()) + " points, " +
                                            std::to_string(secs) + " s##race" + std::to_string(i);
@@ -261,6 +288,33 @@ void App::ui_race() {                                 // the Map panel's races
                 if (!kill_target(r, k).contains("type") && r["type"] != "militia") kill_target(r, k)["type"] = r["type"];
             r.erase("type");
         }
+        bool game = r.contains("native") && r["native"].is_object();
+        if (ImGui::Checkbox("Game mission (popup)", &game)) {
+            if (game) r["native"] = {{"card", KILL_CARDS[0].id}, {"decline", true}}; else r.erase("native");
+            edits.commit();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("A mission of the game's own runs it: walking into the start shows the game's\n"
+                                                      "briefing (a card's title, text and image) with Accept / Decline, and the end\n"
+                                                      "is the game's synchronization. Installing the map makes DataPC.forge again\n"
+                                                      "(the game's mission list, one for every map: its original is kept).");
+        if (game) {
+            json& nat = r["native"];
+            unsigned card = nat.value("card", KILL_CARDS[0].id);
+            int at = 0;
+            for (int k = 0; k < IM_ARRAYSIZE(KILL_CARDS); k++) if (KILL_CARDS[k].id == card) at = k;
+            ImGui::SetNextItemWidth(-110);
+            if (ImGui::BeginCombo("Popup", KILL_CARDS[at].name)) {
+                for (int k = 0; k < IM_ARRAYSIZE(KILL_CARDS); k++) {
+                    if (ImGui::Selectable(KILL_CARDS[k].name, k == at)) { nat["card"] = KILL_CARDS[k].id; edits.commit(); }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", KILL_CARDS[k].about);
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's card the briefing shows (in the game's language):\n%s", KILL_CARDS[at].about);
+            bool decline = nat.value("decline", true);
+            if (ImGui::Checkbox("Can be declined", &decline)) { nat["decline"] = decline; edits.commit(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: the briefing has only Accept.");
+        }
         bool most = r.value("notoriety", false);
         if (ImGui::Checkbox("Notoriety at maximum while it runs", &most)) {
             if (most) r["notoriety"] = true; else r.erase("notoriety");
@@ -273,14 +327,26 @@ void App::ui_race() {                                 // the Map panel's races
         for (int k = 1; k <= n; k++) {
             json path = kill_path(r, k);
             json& t = kill_target(r, k);
+            bool must = kill_required(r, k);
             std::string row = std::to_string(k) + ".  " + guard_kind_name(t) + (path.empty() ? ", standing" :
-                              ", walking " + std::to_string(path.size()) + " point(s)") + "##target" + std::to_string(k);
+                              ", walking " + std::to_string(path.size()) + " point(s)") + (must ? ", must die" : ", guard") +
+                              "##target" + std::to_string(k);
+            if (must) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.8f, 0.2f, 1));
             if (ImGui::Selectable(row.c_str(), k == race_target)) race_target = k;
+            if (must) ImGui::PopStyleColor();
         }
         if (n) {
             ImGui::PushID("target");
             json& t = kill_target(r, race_target);
             if (soldier_combo(t, "Soldier")) edits.commit();
+            bool must = kill_required(r, race_target);
+            if (ImGui::Checkbox("Must die", &must)) {
+                if (must) t.erase("required"); else t["required"] = false;
+                edits.commit();
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("On: the mission is won when every target that must die is dead\n"
+                                                          "(golden in Eagle Vision). Off: one of their guards, who comes with\n"
+                                                          "the mission but needn't be killed.");
             bool walking = crowd_pick == KILL_WALK;
             if (walking) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.42f, 0.12f, 1));
             if (ImGui::Button("+ Walk")) {
@@ -303,6 +369,21 @@ void App::ui_race() {                                 // the Map panel's races
         if (ImGui::SliderFloat("Point size", &radius, 1, 10, "%.1f m")) r["radius"] = radius;
         if (ImGui::IsItemDeactivatedAfterEdit()) edits.commit();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("How near a point Ezio has to come.");
+    }
+    {                                                 // (the start's icon on the map)
+        int icon = r.value("icon", 1), at = 0;
+        for (int k = 0; k < IM_ARRAYSIZE(START_ICONS); k++) if (START_ICONS[k].id == icon) at = k;
+        ImGui::SetNextItemWidth(-110);
+        if (ImGui::BeginCombo("Start's icon", START_ICONS[at].name)) {
+            for (int k = 0; k < IM_ARRAYSIZE(START_ICONS); k++)
+                if (ImGui::Selectable(START_ICONS[k].name, k == at)) {
+                    if (START_ICONS[k].id == 1) r.erase("icon"); else r["icon"] = START_ICONS[k].id;
+                    edits.commit();
+                }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The mark of the start on the map, one of the game's own\n"
+                                                      "(named after what Rome uses it for).");
     }
     auto phrase = [&](const char* label, const char* key, const RacePhrase* list, int count) {
         int id = r.value(key, list[0].id), at = 0;

@@ -328,11 +328,23 @@ class ScimitarSPBackend(Backend):
         return res
 
     def install(self, dest, log=print):
-        return dict(live=ac2install.install(dest, log=log, game=self.game))
+        out = dict(live=ac2install.install(dest, log=log, game=self.game))
+        if self.game == "ACB":                       # (a new map's missions of the game: DataPC.forge made again)
+            from ac2editor import natives
+            datapc = natives.on_install(dest, log=log)
+            if datapc:
+                out["datapc"] = datapc
+        return out
 
     def restore(self, archive, log=print):
         src, dest = ac2install.restore(os.path.basename(archive), game=self.game)
-        return dict(original=src, live=dest)
+        out = dict(original=src, live=dest)
+        if self.game == "ACB":
+            from ac2editor import natives
+            datapc = natives.on_restore(archive, log=log)
+            if datapc:
+                out["datapc"] = datapc
+        return out
 
     def status(self, archive):
         return ac2install.status(archive, game=self.game)

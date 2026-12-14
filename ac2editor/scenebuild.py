@@ -1865,8 +1865,9 @@ def build(req, log=print, out_root=None, stock=None):
 
     if race_specs:
         races.apply(img, new, race_specs, taken, log=log)
+    native_missions = []                        # (kills of the game's own: DataPC.forge's, at install - natives.py)
     if kill_specs:
-        kills.apply(img, new, kill_specs, taken, log=log)
+        kills.apply(img, new, kill_specs, taken, log=log, natives_out=native_missions)
     if guard_specs:
         guards.apply(img, new, guard_specs, taken, log=log)
     if people_specs:
@@ -1899,6 +1900,11 @@ def build(req, log=print, out_root=None, stock=None):
         report.append(races.verify(dest, race_specs))
     if kill_specs:
         report.append(kills.verify(dest, kill_specs))
+    if new is not None:
+        from . import crowds as _crowds, natives
+        natives.write_side(dest, new, _crowds.uid(newmap._Worlds().read(dest).obj), native_missions)
+        if native_missions:
+            report.append(f"missions of the game: {len(native_missions)} (DataPC.forge is made again when installed)")
     if guard_specs:
         report.append(guards.verify(dest, guard_specs))
     if people_specs:

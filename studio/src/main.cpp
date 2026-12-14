@@ -10419,6 +10419,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 // the Map panel and the map-wide gameplay edits (App's own code)
 #include "mapedit.inc"
 #include "crowd.inc"
+#include "cards.inc"
 #include "race.inc"
 #include "guard.inc"
 #include "people.inc"
