@@ -10,7 +10,7 @@ from itertools import count
 import numpy as np
 
 from . import crowd_routes, newmap as N
-from ac3codec.codec import clone
+from ac3codec.codec import Obj, clone
 from ac3editor import duplicate, mopp, navgen
 
 
@@ -22,6 +22,24 @@ BUILDER = 0x98970B21
 FOLEY = 0xA390811B
 CHARACTER_SETS = {"mixed": CHARACTERS, "women": {0x50BD5C5B, 0x50BD5DF4},
                   "men": {0x50BD674D, 0x50BD692C}}
+# Who lives in a zone, beyond the VR room's pilgrims (CHARACTER_SETS): the room's own EntityBuilders - a crowd kind,
+# its characters by weight, as Rome's districts have them (Rennaissance Avenue: rich, middle, poor) - or a character
+# record of its own (the monk). residents name: [(the block it is in, or None: a record, its id, weight)]. Each is a
+# CrowdFraction of the zone's CrowdDutyRegion (0x92290968, weight 0xAE0BB9A5), its SpawnNPCParams' DynamicReference
+# naming it (0x5C815D26, extra 0: an object - copied into HOME with what it uses -, 1: a record).
+PRESETS = {
+    "farmers": [("Cell00321_DataBlock", 0x580C8742, 1.0)],          # CR_C_Farmer
+    "townsfolk": [("Cell00162_DataBlock", 0x32526061, 1.0)],        # CR_C_Mid: farmers and townsfolk
+    "middle": [("Cell00021_DataBlock", 0x451CF91E, 1.0)],           # CR_F_Mid
+    "rich": [("Cell00321_DataBlock", 0x7BBE6222, 1.0)],             # CR_F_Rich
+    "poor": [("Cell00180_DataBlock", 0x1153DC6A, 1.0)],             # CR_S_Poor
+    "monks": [(None, 0xDED1080D, 1.0)],                             # CR_R_Monk_m_A
+    "cardinals": [(None, 0x8D041185, 1.0)],                         # CR_Vt_Cardinal: Rome's archive's (rome.py)
+    "vatican": [(None, 0x8D041185, 0.75), ("Cell00321_DataBlock", 0x7BBE6222, 0.25)],     # as Rome's Vatican Avenue
+    "city": [("Cell00321_DataBlock", 0x7BBE6222, 0.3), ("Cell00021_DataBlock", 0x451CF91E, 0.35),
+             ("Cell00180_DataBlock", 0x1153DC6A, 0.35)],
+}
+FRACTIONS, WEIGHT, DYNREF, DYNID = "0x92290968", "0xAE0BB9A5", "0x5C815D26", "0x80064669"
 FLOW_DONOR = "DataBlock_VRT_Nav_Basic"
 FLOW_TEMPLATE = 0xDA27F93D
 LAYOUT_LIST = "0x6DDA406F"
@@ -79,7 +97,7 @@ def settings(spec):
             raise ValueError("Crowd density must be between 0 and 0.5.")
         if not math.isfinite(width) or not 1 <= width <= 8:
             raise ValueError("Crowd path width must be between 1 and 8 m.")
-        if residents not in CHARACTER_SETS or not all(isinstance(v, bool) for v in (closed, bidir, rebuild, spawn_only)):
+        if residents not in CHARACTER_SETS and residents not in PRESETS or not all(isinstance(v, bool) for v in (closed, bidir, rebuild, spawn_only)):
             raise ValueError("Invalid crowd population or route option.")
         zones.append(Zone(lo, hi, density, path, width, closed, bidir, residents, rebuild, spawn_only))
     return zones
@@ -388,13 +406,80 @@ def renew_objects(tree, remap):
     duplicate.walk_values(tree, relink)
 
 
-def civilian_rows(source, codec, populations, fresh):
+def _needs(block, start):
+    """An object of an unpacked record and all it uses there -> ({id: row bytes}, {(record id, kind) it links to})."""
+    links, data, first, _ = block
+    rows = {r[0]: r for r in N.templates.raw_objects(data, first)}
+    links = dict(struct.iter_unpack("<II", links[4:]))
+    todo, got, outside = [start], {}, set()
+    while todo:
+        i = todo.pop()
+        if i in got:
+            continue
+        if i not in rows:
+            if i in links:
+                outside.add((i, links[i]))
+            continue
+        r = rows[i]
+        got[i] = data[r[3]:r[3] + r[4]]
+        todo += [j for j in N._ids(got[i]) if j != i and (j in rows or j in links)]
+    return got, outside
+
+
+def _preset(zone, duty, source, codec, fresh, blocks):
+    """A zone's CrowdDutyRegion with its PRESETS' fractions -> (its rows, the records they name)."""
+    links, data, first, _ = source
+    donor = {r[0]: r for r in N.templates.raw_objects(data, first)}
+    area = codec.decode(body(data, donor[DUTY]))
+    model = area.obj.fields[FRACTIONS][0]
+    ids = {i: id_bytes(fresh()) for i in dict.fromkeys(duplicate.object_ids(area.obj)) if i != area.obj.id}
+    ids[area.obj.id] = id_bytes(duty)
+    rows, outside, fractions = {}, set(), []
+    for block, who, weight in PRESETS[zone.residents]:
+        f = clone(model)
+        renew_objects(f, {i: id_bytes(fresh()) for i in dict.fromkeys(duplicate.object_ids(f))})
+        f.fields[WEIGHT] = struct.pack("<f", 100 * weight)
+
+        def name(o):
+            if isinstance(o, Obj) and DYNREF in o.fields and DYNID in o.fields:
+                o.fields[DYNREF].id = o.fields[DYNID].id = id_bytes(who)
+                o.fields[DYNREF].extra = 0 if block else 1
+        duplicate.walk_values(f, name)
+        fractions.append(f)
+        if block:
+            got, more = _needs(blocks(block), who)
+            rows.update({i: (b, 0xFFFF) for i, b in got.items()})
+            outside |= more
+        else:
+            kind = next((k for i, k in struct.iter_unpack("<II", links[4:]) if i == who), None)
+            if kind is None:                                # (Rome's: as Rome's cells link it)
+                from . import rome
+                with rome.Donor() as r:
+                    kind = r.link_kind(who)
+            if kind is None:
+                raise ValueError(f"The civilians' character {who:08X} is linked nowhere.")
+            outside.add((who, kind))
+    area.obj.fields[FRACTIONS] = []
+    renew_objects(area.obj, ids)
+    area.obj.fields[FRACTIONS] = fractions
+    for key in ("Density", "0xE7FD25FB"):
+        area.obj.fields[key] = struct.pack("<f", zone.density)
+    rows[duty] = (root_bytes(donor[DUTY][2], f"StudioCrowdPopulation_{zone.residents}", codec.encode(area)), 0xFFFF)
+    return rows, outside
+
+
+def civilian_rows(source, codec, populations, fresh, blocks=None):
     links, data, first, _ = source
     donor = {r[0]: r for r in N.templates.raw_objects(data, first)}
     foley = donor[FOLEY]
     rows = {FOLEY: (data[foley[3]:foley[3] + foley[4]], 0xFFFF)}
-    residents = set()
+    residents, more = set(), set()
     for zone, duty in populations:
+        if zone.residents in PRESETS:
+            got, outside = _preset(zone, duty, source, codec, fresh, blocks)
+            rows.update(got)
+            more |= outside
+            continue
         ids = CHARACTER_SETS[zone.residents]
         residents |= ids
         table = codec.decode(body(data, donor[BUILDER]))
@@ -422,7 +507,7 @@ def civilian_rows(source, codec, populations, fresh):
     external = [(i, kind) for i, kind in struct.iter_unpack("<II", links[4:]) if i in residents]
     if {i for i, _ in external} != residents:
         raise ValueError("The original crowd character resources are incomplete.")
-    return rows, external
+    return rows, sorted(set(external) | more)
 
 
 def with_routes(record, manager, body, paths):
@@ -492,15 +577,19 @@ def solid_below(image, at, reach=3.0):
 
 
 def copy_character_resources(image, stock, characters):
-    """Copy the VR Room's original character records and their archive-local references."""
+    """Copy the VR Room's original character records and their archive-local references -> the ones `stock` hasn't
+    (Rome's only: rome.copy)."""
     donors = {N.templates.record_key(sf): sf for sf in stock.files}
     have = {N.templates.record_key(sf) for sf in image.files}
-    todo = list(sorted(characters - have, reverse=True))
+    todo, missing = list(sorted(characters - have, reverse=True)), set()
     while todo:
         key = todo.pop()
         if key in have:
             continue
-        donor = donors[key]
+        donor = donors.get(key)
+        if donor is None:
+            missing.add(key)
+            continue
         links, data, first, _ = unpack(bytes(donor.payload))
         children = N._ids(links)
         for row in N.templates.raw_objects(data, first):
@@ -514,12 +603,14 @@ def copy_character_resources(image, stock, characters):
         meta[28:36] = added.meta[28:36]
         image.files[index] = added._replace(meta=meta, header=donor.header)
         have.add(key)
+    return missing
 
 
-def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pristine=None):
+def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pristine=None, keep=()):
     """Build the civilian definitions after ordinary scene placement and collision edits. `rebuild_all`: the
     navigation of every zone's cells made from the collision. Routes that hit something go round it (the zones given as
-    Zone objects are changed, for verify). `notes`: gets what was changed."""
+    Zone objects are changed, for verify). `notes`: gets what was changed. `keep`: more points (guards, targets...)
+    whose walkable part stays in the rebuilt navigation even on a roof (navgen drops those otherwise)."""
     zones = settings(spec or [])
     if not zones:
         return 0
@@ -577,8 +668,8 @@ def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pr
     graph = crowd_routes.World("Brotherhood", nav, template, stock_world, fresh, create=rebuild)
     generator = None
     if rebuild:
-        keep = [tuple(p) for z in zones if z.rebuild or rebuild_all for p in z.path]
-        generator = graph.regenerate(md, rebuild, keep, log, KEEP_AREA if rebuild_all else 0)
+        held = [tuple(p) for z in zones if z.rebuild or rebuild_all for p in z.path] + [tuple(p) for p in keep]
+        generator = graph.regenerate(md, rebuild, held, log, KEEP_AREA if rebuild_all else 0)
     index = graph.mesh_index()
     ours = [zone.cells() <= rebuild for zone in zones]
     for number, zone in enumerate(zones, 1):
@@ -618,12 +709,109 @@ def apply(image, base, spec, taken, log=print, rebuild_all=False, notes=None, pr
 
     home = by_name[N.HOME]
     source = unpack(bytes(stock_by_name["Cell00321_DataBlock"].payload))
-    rows, links = civilian_rows(source, codec, populations, fresh)
+    blocks = {}
+
+    def block(name):
+        if name not in blocks:
+            blocks[name] = unpack(bytes(stock_by_name[name].payload))
+        return blocks[name]
+    rows, links = civilian_rows(source, codec, populations, fresh, block)
+    record = changed.get(home, plain[home])                 # (what a crowd kind uses that HOME has already: the
+    have = row_bytes(record[1], record[2])                  #  room's own reactions, brought by guards or groups)
+    rows = {i: r for i, r in rows.items() if i not in have or i in {d for _, d in populations}}
     changed[home] = add_rows(changed.get(home, plain[home]), rows, tuple(i for _, i in populations), links)
     for i, record in changed.items():
         N.forge_write.set_payload(image, i, packed(record))
-    copy_character_resources(image, stock, {i for i, _ in links})
+    missing = copy_character_resources(image, stock, {i for i, _ in links})
+    if missing:                                             # (the cardinals: Rome's)
+        from . import rome
+        rome.copy(image, missing, log=log)
     return len(paths)
+
+
+def cells_of(points, reach=4.0):
+    """The 32 m cells (crowd_routes' numbering) within `reach` m of points: where people stand (a post's guards stand
+    a few metres round it)."""
+    out = set()
+    for x, y, _ in points:
+        for dx in (-reach, 0, reach):
+            for dy in (-reach, 0, reach):
+                cx = int(np.floor((x + dx - crowd_routes.ORIGIN) / crowd_routes.SIZE))
+                cy = int(np.floor((y + dy - crowd_routes.ORIGIN) / crowd_routes.SIZE))
+                if 0 <= cx < crowd_routes.WIDTH and 0 <= cy < crowd_routes.WIDTH:
+                    out.add(cy * crowd_routes.WIDTH + cx)
+    return out
+
+
+def renavigate(image, base, cells, keep, taken, log=print):
+    """The navigation of `cells` made from the collision (as the civilians' cells), keeping the walkable part under
+    each of `keep` - so the people a map's guards, targets and groups bring in stand where they were put, on a block or
+    a roof too: the game puts them on the navigation under their place (SpawnPositionParams::IsPositionValid takes
+    the navmesh triangle there and its height - handoff §35). -> the cells rebuilt"""
+    cells = set(cells)
+    if not cells:
+        return set()
+    plain = {}
+    for i, sf in enumerate(image.files):
+        links, payload, tail = N.templates.split_links(sf.payload)
+        if payload is not None:
+            plain[i] = (links, N.datafile.decompress(payload), N.datafile.first_chunk_raw_size(payload), tail)
+    by_name = {N.templates.record_name(sf): i for i, sf in enumerate(image.files)}
+    used = set(taken)
+    prefix = re.escape(struct.pack("<H", base))
+    for _, data, _, _ in plain.values():
+        used.update(base << 16 | struct.unpack_from("<H", data, m.start() - 2)[0]
+                    for m in re.finditer(prefix, data) if m.start() >= 2)
+    candidates = (i for i in count(base << 16 | 0x6000) if i not in used)
+
+    def fresh():
+        i = next(candidates)
+        if i >= ((base + 1) << 16):
+            raise ValueError("The map is out of IDs for navigation data.")
+        return i
+
+    stock = N.forge_write.ArchiveImage.read(N._stock(N.BASE))
+    stock_by_name = {N.templates.record_name(sf): sf for sf in stock.files if N.templates.record_name(sf)}
+    worlds = N._Worlds()
+    _, donor, first, _ = unpack(bytes(stock_by_name[FLOW_DONOR].payload))
+    template = body(donor, next(r for r in N.templates.raw_objects(donor, first) if r[0] == FLOW_TEMPLATE))
+    nav = {}
+    for name, i in by_name.items():
+        if not N.templates._CELL_RE.match(name) or i not in plain:
+            continue
+        _, data, first, _ = plain[i]
+        row = next(((pos, row) for pos, row in enumerate(N.templates.raw_objects(data, first)) if row[2] == T_NAV), None)
+        if row:
+            nav[name] = (row[0], body(data, row[1]))
+    log(f"navigation: making {len(cells)} cell(s) of 32 m, where guards and targets stand, from the collision...")
+    graph = crowd_routes.World("Brotherhood", nav, template, worlds, fresh, create=cells)
+    graph.regenerate(collision_map(plain), cells, [tuple(float(v) for v in p) for p in keep], log)
+    managers, _ = graph.changes(True)
+    for c in managers:
+        i = by_name[crowd_routes.cell_name(c)]
+        N.forge_write.set_payload(image, i, packed(with_routes(plain[i], graph.managers[c], managers[c], [])))
+    return cells
+
+
+def verify_navigation(path, cells):
+    """Read back the navigation of rebuilt cells: each there, with the length it declares."""
+    want = {crowd_routes.cell_name(c) for c in cells}
+    found = set()
+    with N.Forge(path) as forge:
+        for rec in forge.records:
+            if rec.name not in want:
+                continue
+            _, data, first, _ = unpack(forge.read(rec))
+            for row in N.templates.raw_objects(data, first):
+                if row[2] == T_NAV:
+                    b = body(data, row)
+                    if struct.unpack_from("<I", data, row[3] + 4)[0] != crowd_routes.manager_declared_size(b):
+                        raise ValueError(f"{rec.name}: invalid navigation object length.")
+                    crowd_routes.read_manager(b)
+                    found.add(rec.name)
+    if found != want:
+        raise ValueError(f"Navigation missing in {sorted(want - found)}")
+    return f"navigation: {len(cells)} cell(s) rebuilt under guards and targets"
 
 
 def verify(path, spec):
@@ -687,6 +875,15 @@ def verify(path, spec):
                         builder = codec.decode(body(home_data, home[i])).obj
                         types.update(uid(r.dyn[0][3]) for r in builder.fields["Rows"])
 
+            if zone.residents in PRESETS:
+                named = set()
+                duplicate.walk_values(duty[FRACTIONS], lambda o: named.add(uid(o.fields[DYNID]))
+                                      if isinstance(o, Obj) and DYNID in o.fields else None)
+                if named != {who for _, who, _ in PRESETS[zone.residents]}:
+                    raise ValueError(f"The built crowd isn't the chosen kind ({zone.residents}).")
+                if not all((who in home) if block else (who in files) for block, who, _ in PRESETS[zone.residents]):
+                    raise ValueError(f"The {zone.residents} crowd's characters are missing from the map.")
+                continue
             for value in duty.values():
                 duplicate.walk_values(value, residents)
             if types != CHARACTER_SETS[zone.residents] or not types <= files.keys():

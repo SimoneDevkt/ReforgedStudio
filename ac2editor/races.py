@@ -79,6 +79,29 @@ def coordinator_of(tree):
     raise ValueError("The game's race has no coordinator.")
 
 
+ICON = "0x3BA6037F"                                 # a GcLMCPlayerGoto's map icon (the start's: 1)
+
+
+def icon_of(edit, n, what="Race"):
+    """The start's map icon asked for (one of the game's, as Rome's coordinators use them), or None."""
+    icon = edit.get("icon")
+    if icon is None:
+        return None
+    try:
+        icon = int(icon)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what} {n}: its start's icon isn't a number.") from exc
+    if not 0 <= icon <= 255:
+        raise ValueError(f"{what} {n}: its start's icon must be from 0 to 255.")
+    return icon
+
+
+def set_icon(tree, icon):
+    """A "go there" start's map icon."""
+    if icon is not None:
+        coordinator_of(tree)[2].fields[ICON] = u32(icon)
+
+
 def settings(spec):
     """Validate the editor's races: [{start: [x, y, z], points: [[x, y, z], ...], seconds, radius, won, lost}]."""
     races = []
@@ -99,7 +122,8 @@ def settings(spec):
             raise ValueError(f"Race {n}: the points' size must be between 1 and 10 m.")
         if any(math.dist(a, b) < 2 * radius for a, b in zip(places, places[1:])):
             raise ValueError(f"Race {n}: two points in a row are closer than {2 * radius:g} m (twice their size).")
-        races.append(dict(start=places[0], points=places[1:], seconds=seconds, radius=radius, won=won, lost=lost))
+        races.append(dict(start=places[0], points=places[1:], seconds=seconds, radius=radius, won=won, lost=lost,
+                          icon=icon_of(edit, n)))
     return races
 
 
@@ -289,17 +313,8 @@ def _script(scene, spec, start, race, points):
         s.after(5, a, a + 1, then=0)
 
 
-def apply(image, base, spec, taken, log=print, script=_script):
-    """Add races to a new map (settings' list), those of an earlier build taken out."""
-    races = settings(spec)
-    if not races:
-        return 0
-    clear(image)
-    worlds = N._Worlds()
-    codec, schema = worlds.codec, worlds.schema
-    stock = _Stock(codec)
-    by_name = {N.templates.record_name(sf): i for i, sf in enumerate(image.files)}
-    home = by_name[N.HOME]
+def fresh_ids(image, base, taken):
+    """New object ids for a map (its own high half, none in use) -> (fresh() giving the next one's bytes, the World's id)."""
     used, world = set(taken), None
     prefix = re.escape(struct.pack("<H", base))
     for sf in image.files:
@@ -313,34 +328,82 @@ def apply(image, base, spec, taken, log=print, script=_script):
             world = next((r[0] for r in N.templates.raw_objects(data, N.datafile.first_chunk_raw_size(payload))
                           if r[2] == N.T_WORLD), None)
     ids = (i for i in count(base << 16 | 0x7000) if i not in used)
+    return (lambda: C.id_bytes(next(ids))), world
 
-    def fresh():
-        return C.id_bytes(next(ids))
 
-    stock_world = C.id_bytes(C.uid(worlds.read(N._stock(N.BASE)).obj))
-    nothing = stock.tree(BLOCK, POINT).obj.fields["ResetData"]
+class Copier:
+    """Entities of the VR room copied into a new map: made the map's, placed, gathered as rows of its HOME cell."""
 
-    def mine(tree, more=None):
+    def __init__(self, image, base, taken):
+        self.image = image
+        worlds = N._Worlds()
+        self.codec, self.schema = worlds.codec, worlds.schema
+        self.stock = _Stock(self.codec)
+        self.fresh, self.world = fresh_ids(image, base, taken)
+        self.stock_world = C.id_bytes(C.uid(worlds.read(N._stock(N.BASE)).obj))
+        self.nothing = self.stock.tree(BLOCK, POINT).obj.fields["ResetData"]
+        self.rows, self.active, self.outside = {}, [], set()
+
+    def renew(self, o, more=None):
+        """An object's own ids (and those inside it) new."""
+        remap = {i: self.fresh() for i in dict.fromkeys(duplicate.object_ids(o)) if any(i)}
+        remap[self.stock_world] = C.id_bytes(self.world)
+        remap.update(more or {})
+        C.renew_objects(o, remap)
+        return o
+
+    def mine(self, tree, more=None):
         """A copied entity made the map's: new ids, its own world, no data layer, nothing to put back when a mission
         starts again (that names the VR room's objects)."""
         tree.obj.fields["DataLayerFilter"].fields["LayerActions"] = []
-        tree.obj.fields["ResetData"] = clone(nothing)
-        remap = {i: fresh() for i in dict.fromkeys(duplicate.object_ids(tree.obj)) if any(i)}
-        remap[stock_world] = C.id_bytes(world)
-        remap.update(more or {})
-        C.renew_objects(tree.obj, remap)
+        tree.obj.fields["ResetData"] = clone(self.nothing)
+        self.renew(tree.obj, more)
         return tree
 
-    def place(tree, at):
-        m = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, *(float(v) for v in at), 1.0]
+    @staticmethod
+    def place(tree, at, facing=0.0):
+        """At a point, turned `facing` degrees about the vertical."""
+        c, s = math.cos(math.radians(facing)), math.sin(math.radians(facing))
+        m = [c, s, 0, 0, 0.0 - s, c, 0, 0, 0, 0, 1.0, 0, *(float(v) for v in at), 1.0]     # (0.0 - s: never -0.0)
         tree.obj.fields["GlobalMatrix"] = struct.pack("<16f", *m)
 
-    rows, active = {}, []
-
-    def add(tree, name):
+    def add(self, tree, name, kind=N.ac2data.T_ENTITY, active=True):
         i = C.uid(tree.obj)
-        rows[i] = (C.root_bytes(N.ac2data.T_ENTITY, name, codec.encode(tree)), 0xFFFF)
-        active.append(i)
+        self.rows[i] = (C.root_bytes(kind, name, self.codec.encode(tree)), 0xFFFF)
+        if active:
+            self.active.append(i)
+        return i
+
+    def needs(self, block, start):
+        """The objects of the VR room's `block` that `start` uses (sayings, reactions...), copied as they are."""
+        got, outside = self.stock.needs(block, start)
+        self.rows.update({i: (b, 0xFFFF) for i, b in got.items() if i != start})
+        self.outside |= outside
+
+    def commit(self, log, what):
+        """The gathered rows into the HOME cell, the records they name copied from the VR room."""
+        home = _home(self.image)
+        record = C.unpack(bytes(self.image.files[home].payload))
+        have = C.row_bytes(record[1], record[2])
+        rows = {i: r for i, r in self.rows.items() if i not in have}
+        record = C.add_rows(record, rows, [i for i in self.active if i in rows], self.outside)
+        N.forge_write.set_payload(self.image, home, C.packed(record))
+        missing = C.copy_character_resources(self.image, self.stock.image, {i for i, _ in self.outside})
+        if missing:                                         # (the room names them, Rome has them: the captain...)
+            from . import rome
+            rome.copy(self.image, missing, log=log)
+        log(what)
+
+
+def apply(image, base, spec, taken, log=print, script=_script):
+    """Add races to a new map (settings' list), those of an earlier build taken out."""
+    races = settings(spec)
+    if not races:
+        return 0
+    clear(image)
+    cp = Copier(image, base, taken)
+    codec, schema, stock, fresh, world = cp.codec, cp.schema, cp.stock, cp.fresh, cp.world
+    mine, place, add, rows = cp.mine, cp.place, cp.add, cp.rows
 
     def zone(tree, half):
         """How wide its TriggerComponent's zone is (a box)."""
@@ -382,6 +445,7 @@ def apply(image, base, spec, taken, log=print, script=_script):
         start = mine(stock.tree(LIGHTS, START))
         place(start, race_spec["start"])
         coordinator_of(start)[0].fields["Active"] = b"\0"
+        set_icon(start, race_spec["icon"])
         add(start, f"Studio_RaceStart_{n}")
 
         scenes = []
@@ -396,16 +460,11 @@ def apply(image, base, spec, taken, log=print, script=_script):
             s.part.fields["Active"] = b"\0" if k else b"\1"          # (the first one runs by itself)
             add(s.tree, f"Studio_RaceScene_{n}_{k + 1}")
 
-    record = C.unpack(bytes(image.files[home].payload))
-    have, outside = C.row_bytes(record[1], record[2]), set()
     for fx in FXS:
         lights, models = stock.needs(LIGHTS, fx)
-        rows.update({i: (b, 0xFFFF) for i, b in lights.items() if i not in have})
-        outside |= models
-    record = C.add_rows(record, rows, active, outside)
-    N.forge_write.set_payload(image, home, C.packed(record))
-    C.copy_character_resources(image, stock.image, {i for i, _ in outside})
-    log(f"races: {len(races)} added")
+        rows.update({i: (b, 0xFFFF) for i, b in lights.items()})
+        cp.outside |= models
+    cp.commit(log, f"races: {len(races)} added")
     return len(races)
 
 

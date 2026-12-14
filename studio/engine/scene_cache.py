@@ -69,6 +69,22 @@ class _W:
         self.f.write(np.ascontiguousarray(a, dtype=dtype).tobytes())
 
 
+def _merge(md, parts):
+    """Models drawn as one (an entity's several Visuals): (name, verts, tris, (uv, primitive per triangle, materials))."""
+    vs, ts, uvs, prims, mats, base = [], [], [], [], [], 0
+    for m in parts:
+        name, v, t = md.meshes[m]
+        uv, prim, mm = md.mesh_extra.get(m, (np.zeros((len(v), 2), np.float32), np.zeros(len(t), np.int32), []))
+        vs.append(v)
+        ts.append(np.asarray(t) + base)
+        uvs.append(uv)
+        prims.append(np.asarray(prim) + len(mats))
+        mats += list(mm) or [None]
+        base += len(v)
+    return (md.meshes[parts[0]][0], np.concatenate(vs).astype(np.float32), np.concatenate(ts).astype(np.uint32),
+            (np.concatenate(uvs).astype(np.float32), np.concatenate(prims).astype(np.int32), mats))
+
+
 def write(archive, md=None, log=print, is_ac2=False, tag=None, fixed_uids=None):
     """-> path of the archive's scene cache, made if missing."""
     fixed_uids = fixed_uids or set()
@@ -99,6 +115,13 @@ def write(archive, md=None, log=print, is_ac2=False, tag=None, fixed_uids=None):
         mat_index[mid] = len(materials)
         materials.append((mid, name, t))
     mesh_index = {uid: k for k, uid in enumerate(md.meshes)}
+    meshes = list(md.meshes.items())
+    merged = {}                     # (an entity with several Visuals: its models as one, under its first one's uid)
+    for e in md.entities:
+        parts = (e.mesh, *[m for m in getattr(e, "more", ()) if m in md.meshes]) if e.mesh in md.meshes else ()
+        if len(parts) > 1 and parts not in merged:
+            merged[parts] = len(meshes)
+            meshes.append((e.mesh, _merge(md, parts)))
     shape_index = {uid: k for k, uid in enumerate(md.shapes)}
 
     entities, records, rec_index = [], [], {}
@@ -144,10 +167,11 @@ def write(archive, md=None, log=print, is_ac2=False, tag=None, fixed_uids=None):
             w.u32(u32(mid))
             w.str(name)
             w.i32(t)
-        w.u32(len(md.meshes))
-        for uid, (name, v, t) in md.meshes.items():
-            uv, prim, mats = md.mesh_extra.get(uid, (np.zeros((len(v), 2), np.float32),
-                                                     np.zeros(len(t), np.int32), []))
+        w.u32(len(meshes))
+        for uid, mesh in meshes:
+            name, v, t = mesh[:3]
+            uv, prim, mats = mesh[3] if len(mesh) > 3 else md.mesh_extra.get(uid, (np.zeros((len(v), 2), np.float32),
+                                                                                  np.zeros(len(t), np.int32), []))
             order = np.argsort(prim, kind="stable")
             t, prim = t[order], prim[order]
             subs = []
@@ -180,7 +204,8 @@ def write(archive, md=None, log=print, is_ac2=False, tag=None, fixed_uids=None):
             w.u32(u32(e.uid))
             w.str(e.name)
             w.arr(np.asarray(e.matrix, np.float32), "<f4")
-            w.i32(mesh_index.get(e.mesh, -1))
+            parts = (e.mesh, *[m for m in getattr(e, "more", ()) if m in md.meshes]) if e.mesh in md.meshes else ()
+            w.i32(merged[parts] if len(parts) > 1 else mesh_index.get(e.mesh, -1))
             shp = [shape_index[s] for s in e.shapes if s in shape_index]
             w.u32(len(shp))
             if shp:

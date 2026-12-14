@@ -6,7 +6,20 @@
 
 static const int RACE0 = -100;                        // the races' handles (race.inc)
 static const int RACE_NEW = -7, RACE_MORE = -8;       // crowd_pick: the next click starts a race / adds a point
+static const int KILL_NEW = -13;                      //   / starts a kill mission (race.inc: one of "races", "kind": "kill")
+static const int KILL_WALK = -15;                     //   / adds a point to the chosen target's walk
+static const int WALK = 1000;                         // a kill target's walk: handle "pt" target * WALK + its point
+static int race_target = 1;                           // the kill target chosen in the Map panel (1...)
+static bool race_has(json& r, int pt);
+static const int GUARD0 = -1000;                      // the guards' handles (guard.inc)
+static const int GUARD_POST = -9, GUARD_PATROL = -10, GUARD_MORE = -11;     // crowd_pick: a post / a patrol / its points
+static const int GUARD_GROUP = -12;                                         //   / another group (guard.inc)
+static const int GUARD_ZONE = -14;                                          //   / a restricted area (guard.inc)
+static bool race_zone(int zone) { return zone <= RACE0 && zone > GUARD0; }
 static json& race_place(json& r, int pt);
+static json& guard_place(json& g, int pt);
+static bool guard_post(const json& g);
+static int guard_count(const json& g);
 
 json* App::crowd_zones() {
     auto it = edits.cur.map.find("crowd");
@@ -92,6 +105,7 @@ std::vector<App::CrowdHandle> App::crowd_handles() {
     std::vector<CrowdHandle> out;
     if (edits.cur.map.contains("player_start")) out.push_back({-2, -1, crowd_pt(edits.cur.map["player_start"]), false});
     race_handles(out);
+    guard_handles(out);
     json* zones = crowd_zones();
     if (!zones) return out;
     for (int i = 0; i < (int)zones->size(); i++) {
@@ -172,7 +186,9 @@ bool App::crowd_press() {
         edits.commit();
         return true;
     }
-    if (crowd_pick == RACE_NEW || crowd_pick == RACE_MORE) { race_press(); return true; }
+    if (crowd_pick == RACE_NEW || crowd_pick == RACE_MORE || crowd_pick == KILL_NEW || crowd_pick == KILL_WALK) { race_press(); return true; }
+    if (crowd_pick == GUARD_POST || crowd_pick == GUARD_PATROL || crowd_pick == GUARD_MORE || crowd_pick == GUARD_GROUP ||
+        crowd_pick == GUARD_ZONE) { guard_press(); return true; }
     if (crowd_pick != -1) return false;
     const CrowdHandle* hit = nullptr;
     std::vector<CrowdHandle> hs = crowd_handles();
@@ -186,8 +202,14 @@ bool App::crowd_press() {
     crowd_sel_pt = hit->pt;
     crowd_drag = true;
     crowd_moved = false;
-    if (hit->zone <= RACE0) race_cur = RACE0 - hit->zone;
-    if (hit->mid && hit->zone <= RACE0) {
+    if (race_zone(hit->zone)) race_cur = RACE0 - hit->zone;
+    if (race_zone(hit->zone) && hit->pt > 0 && !hit->mid) race_target = hit->pt < WALK ? hit->pt : hit->pt / WALK;
+    if (hit->zone <= GUARD0) guard_cur = GUARD0 - hit->zone;
+    if (hit->mid && hit->zone <= GUARD0) {
+        auto& points = (*guard_of(hit->zone))["points"];
+        points.insert(points.begin() + hit->pt, crowd_json(hit->p));
+        crowd_moved = true;
+    } else if (hit->mid && race_zone(hit->zone)) {
         auto& points = (*race_of(hit->zone))["points"];
         points.insert(points.begin() + (hit->pt - 1), crowd_json(hit->p));
         crowd_moved = true;
@@ -201,9 +223,22 @@ bool App::crowd_press() {
 
 void App::crowd_tick() {                              // a handle being dragged
     if (!crowd_drag) return;
-    if (crowd_sel_zone <= RACE0) {
+    if (crowd_sel_zone <= GUARD0) {
+        json* g = guard_of(crowd_sel_zone);
+        if (!g || crowd_sel_pt < 0 || crowd_sel_pt >= guard_count(*g)) { crowd_drag = false; return; }
+        V3 at;
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            crowd_drag = false;
+            if (crowd_moved) edits.commit();
+        } else if (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4) && mouse_hit(at)) {
+            crowd_moved = true;
+            guard_place(*g, crowd_sel_pt) = crowd_json(at);
+        }
+        return;
+    }
+    if (race_zone(crowd_sel_zone)) {
         json* r = race_of(crowd_sel_zone);
-        if (!r || crowd_sel_pt > (int)(*r)["points"].size()) { crowd_drag = false; return; }
+        if (!r || !race_has(*r, crowd_sel_pt)) { crowd_drag = false; return; }
         V3 at;
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             crowd_drag = false;
@@ -243,6 +278,27 @@ bool App::crowd_keys() {                              // -> the key was for the 
         if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) { crowd_finish(false); return true; }
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) { if (!crowd_draft.empty()) crowd_draft.pop_back(); return true; }
     }
+    if (crowd_pick == GUARD_MORE) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) { crowd_pick = -1; return true; }
+        if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
+            json* g = guard_of(GUARD0 - guard_cur);
+            if (g && !guard_post(*g) && (*g)["points"].size() > 1) { (*g)["points"].erase((*g)["points"].end() - 1); edits.commit(); }
+            crowd_sel = false;
+            return true;
+        }
+    }
+    if (crowd_pick == KILL_WALK) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) { crowd_pick = -1; return true; }
+        if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
+            json* r = race_of(RACE0 - race_cur);
+            if (r && r->contains("targets") && race_target <= (int)(*r)["targets"].size()) {
+                auto& path = (*r)["targets"][race_target - 1]["path"];
+                if (path.is_array() && !path.empty()) { path.erase(path.end() - 1); edits.commit(); }
+            }
+            crowd_sel = false;
+            return true;
+        }
+    }
     if (crowd_pick == RACE_MORE) {
         if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) { crowd_pick = -1; return true; }
         if (ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
@@ -258,7 +314,8 @@ bool App::crowd_keys() {                              // -> the key was for the 
 
 void App::crowd_delete() {                            // the chosen point, or the whole group
     crowd_sel = crowd_drag = false;
-    if (crowd_sel_zone <= RACE0) { race_delete(crowd_sel_zone, crowd_sel_pt); return; }
+    if (crowd_sel_zone <= GUARD0) { guard_delete(crowd_sel_zone, crowd_sel_pt); return; }
+    if (race_zone(crowd_sel_zone)) { race_delete(crowd_sel_zone, crowd_sel_pt); return; }
     if (crowd_sel_zone == -2) { edits.cur.map.erase("player_start"); edits.commit(); return; }
     json* zones = crowd_zones();
     if (!zones || crowd_sel_zone < 0 || crowd_sel_zone >= (int)zones->size()) return;
@@ -287,7 +344,8 @@ void App::crowd_draw(ImDrawList* dl) {                // the handles, over the s
         bool sel = crowd_sel && crowd_sel_zone == h.zone && crowd_sel_pt == h.pt && !h.mid;
         ImU32 col = !z ? IM_COL32(240, 80, 240, 255) : z->value("spawn_only", false) ? IM_COL32(255, 155, 40, 255) : IM_COL32(60, 190, 255, 255);
         std::string t;
-        if (h.zone <= RACE0) { unsigned rc = 0; t = race_label(h, rc); col = rc; }
+        if (race_zone(h.zone)) { unsigned rc = 0; t = race_label(h, rc); col = rc; }
+        if (h.zone <= GUARD0) { unsigned gc = 0; t = guard_label(h, gc); col = gc; }
         dl->AddCircleFilled(s, h.mid ? 4.0f : 7.0f, h.mid ? (col & 0x00FFFFFF) | 0x90000000 : col);
         dl->AddCircle(s, h.mid ? 4.0f : 7.0f, sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(0, 0, 0, 200), 0, sel ? 3.0f : 1.5f);
         if (h.zone == -2) t = "Ezio";
@@ -437,11 +495,33 @@ void App::ui_crowd() {                                // the Map panel's civilia
         z["spawn_only"] = does == 0;
         changed = true;
     }
-    const char* kinds[] = {"mixed", "women", "men"};
+    static const char* kinds[][3] = {                 // (ac2editor/crowds.py: CHARACTER_SETS, PRESETS)
+        {"mixed", "Pilgrims", "Country folk on the road, men and women (the VR room's own)."},
+        {"women", "Pilgrims: women", "Country women on the road."},
+        {"men", "Pilgrims: men", "Country men on the road."},
+        {"farmers", "Farmers", "Farmers, men and women."},
+        {"townsfolk", "Townsfolk", "Townsfolk and farmers, as on a small town's streets."},
+        {"poor", "Poor", "The poor: Rome's Tiber district."},
+        {"middle", "Middle class", "Shopkeepers and craftsmen: Rome's medieval streets."},
+        {"rich", "Rich", "The well-off: Rome's Renaissance avenues."},
+        {"city", "City (mixed)", "Rich, middle class and poor together, as on Rome's busy streets."},
+        {"monks", "Monks", "Monks."},
+        {"cardinals", "Cardinals", "Cardinals (Rome's: copied from Rome's archive)."},
+        {"vatican", "Vatican", "Mostly cardinals, some of the rich: Rome's Vatican Avenue."},
+    };
     std::string who = z.value("residents", std::string("mixed"));
-    int w = who == "women" ? 1 : who == "men" ? 2 : 0;
+    int w = 0;
+    for (int k = 0; k < IM_ARRAYSIZE(kinds); k++)
+        if (who == kinds[k][0]) w = k;
     ImGui::SetNextItemWidth(-110);
-    if (ImGui::Combo("Who", &w, "Men and women\0Women\0Men\0")) { z["residents"] = kinds[w]; changed = true; }
+    if (ImGui::BeginCombo("Who", kinds[w][1])) {
+        for (int k = 0; k < IM_ARRAYSIZE(kinds); k++) {
+            if (ImGui::Selectable(kinds[k][1], k == w) && k != w) { z["residents"] = kinds[k][0]; changed = true; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kinds[k][2]);
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kinds[w][2]);
     if (spot) {
         float r = z.value("radius", 3.0f);
         ImGui::SetNextItemWidth(-110);

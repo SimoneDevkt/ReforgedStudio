@@ -183,15 +183,59 @@ class ScimitarSPBackend(Backend):
                 e.record = EFFECTS
         qcap = ac2data.quadtree_level0_cap(path)
         if qcap > 0:
+            root = lambda e: e.record.startswith("Cell") and e.record[4:9].isdigit() and int(e.record[4:9]) >= qcap
+            ground = self._ground(md, root)
             for e in md.entities:
-                if e.record.startswith("Cell") and e.record[4:9].isdigit() and int(e.record[4:9]) >= qcap and (
+                if root(e) and (
                         "LargeMeshChunk (coarse)" in e.components
-                        or e.mesh in md.meshes and (self._stand_in(e.name, md.meshes[e.mesh][0]) or self._bare(md, e.mesh))):
+                        or e.mesh in md.meshes and (self._bare(md, e.mesh) or self._stand_in(e.name, md.meshes[e.mesh][0])
+                                                    and (self._lower(e.name, md.meshes[e.mesh][0])
+                                                         or self._over(md, e, ground)))):
                     e.record += FAR
         cache = scene_cache.write(path, md, log=log, is_ac2=True, tag=self.layout + "_far6")
         meta = self.open_meta(path, title_fn(path), cache, md.skipped)
         meta["capabilities"]["fake_cell_min"] = 0
         return meta
+
+    GROUND_CELL = 10.0
+
+    @classmethod
+    def _cells(cls, md, e):
+        """The 10 m squares a model's vertices fall in, in the world."""
+        M = np.asarray(e.matrix, np.float64).reshape(4, 4)
+        v = np.asarray(md.meshes[e.mesh][1], np.float64)
+        return {tuple(c) for c in np.floor((v @ M[:3, :2] + M[3, :2]) / cls.GROUND_CELL).astype(np.int64)}
+
+    @classmethod
+    def _ground(cls, md, root):
+        """Where the detailed cells have anything (each model's footprint, as the squares under its box; not the few
+        larger than 300 m), or None if they have nothing."""
+        box = {}
+        out = set()
+        for e in md.entities:
+            if e.mesh not in md.meshes or root(e):
+                continue
+            if e.mesh not in box:
+                v = np.asarray(md.meshes[e.mesh][1], np.float64)
+                lo, hi = v.min(0), v.max(0)
+                box[e.mesh] = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+            M = np.asarray(e.matrix, np.float64).reshape(4, 4)
+            w = box[e.mesh] @ M[:3, :2] + M[3, :2]
+            a, b = np.floor(w.min(0) / cls.GROUND_CELL).astype(int), np.floor(w.max(0) / cls.GROUND_CELL).astype(int)
+            if (b - a).max() * cls.GROUND_CELL > 300:
+                continue
+            out.update((x, y) for x in range(a[0], b[0] + 1) for y in range(a[1], b[1] + 1))
+        return out or None
+
+    @classmethod
+    def _over(cls, md, e, ground):
+        """Whether a stand-in of the root cell lies over the detailed ground, in place of what comes near (hidden, or
+        it flickers over it); the landscape beyond the map - Rome's countryside outside the walls, its far hills and
+        woods, named Fake / Matte too - is there only (the game draws it always). Without detailed ground: yes."""
+        if ground is None:
+            return True
+        cells = cls._cells(md, e)
+        return len(cells & ground) > 0.5 * len(cells)
 
     @staticmethod
     def _bare(md, mesh):
@@ -199,6 +243,11 @@ class ScimitarSPBackend(Backend):
         pics = [md.materials.get(m, (None, None))[1] for m in md.mesh_extra[mesh][2] if m]
         z = md.meshes[mesh][1][:, 2]
         return not any(pics) and float(z.max() - z.min()) > 30
+
+    @staticmethod
+    def _lower(name, mesh):
+        """A lower detail of something the cells have (St Peter's back, LOD2, over the detailed one): hidden, wherever."""
+        return bool(re.search(r"nullmesh|_LOD[1-9]", f"{name} {mesh}", re.I))
 
     @staticmethod
     def _stand_in(name, mesh):
@@ -279,11 +328,23 @@ class ScimitarSPBackend(Backend):
         return res
 
     def install(self, dest, log=print):
-        return dict(live=ac2install.install(dest, log=log, game=self.game))
+        out = dict(live=ac2install.install(dest, log=log, game=self.game))
+        if self.game == "ACB":                       # (a new map's missions of the game: DataPC.forge made again)
+            from ac2editor import natives
+            datapc = natives.on_install(dest, log=log)
+            if datapc:
+                out["datapc"] = datapc
+        return out
 
     def restore(self, archive, log=print):
         src, dest = ac2install.restore(os.path.basename(archive), game=self.game)
-        return dict(original=src, live=dest)
+        out = dict(original=src, live=dest)
+        if self.game == "ACB":
+            from ac2editor import natives
+            datapc = natives.on_restore(archive, log=log)
+            if datapc:
+                out["datapc"] = datapc
+        return out
 
     def status(self, archive):
         return ac2install.status(archive, game=self.game)
@@ -296,6 +357,17 @@ class AC2Backend(ScimitarSPBackend):
     edition = "SP"
     kind = "ac2"
     layout = "ac2"
+
+    def open_meta(self, path, title, cache, skipped):
+        meta = super().open_meta(path, title, cache, skipped)
+        meta["capabilities"]["navview"] = True         # (its navmesh's outline, shown: ac2editor.navread)
+        try:                                           # (people and missions need AC2's schema: an unwrapped exe)
+            from ac2editor import gameread
+            gameread.ac2_exe()
+            meta["capabilities"]["people"] = meta["capabilities"]["missions"] = True
+        except Exception:  # noqa: BLE001
+            pass
+        return meta
 
 
 class ACBSPBackend(ScimitarSPBackend):
@@ -310,6 +382,9 @@ class ACBSPBackend(ScimitarSPBackend):
         from ac2editor import newmap
         meta = super().open_meta(path, title, cache, skipped)
         meta["capabilities"]["crowd"] = newmap.is_new_archive(path)
+        meta["capabilities"]["people"] = True          # (its guards and civilians, shown: ac2editor.npcview)
+        meta["capabilities"]["missions"] = True        # (its missions, shown: ac2editor.missionview)
+        meta["capabilities"]["navview"] = True         # (its navmesh's outline, shown: ac2editor.navread)
         return meta
 
 
@@ -439,6 +514,9 @@ class ACRSPBackend(Backend):
         result = acr_sp.run_viewer("open", path, log=log)
         meta = self.open_meta(path, acrlib.title(path), result["cache"], result["skipped"])
         meta["readonly"] = not self.can("build") or acr_sp_edit.inside(path, os.path.join(WORK, "builds", "ACR", "SP"))
+        meta["capabilities"]["people"] = True          # (Brotherhood's views read its objects too: ac2editor.gameread)
+        meta["capabilities"]["missions"] = True
+        meta["capabilities"]["navview"] = True
         return meta
 
     def climb_data(self, path, log=print):
@@ -508,9 +586,14 @@ def extra_backends():
     return list(_BACKENDS)
 
 
+GAME_ORDER = ("AC1", "AC2", "ACB", "ACR")         # (the Maps list's order, from the top; AC3 multiplayer after them)
+
+
 def extra_maps(title_fn):
+    """The other games' maps, game by game in GAME_ORDER (not _BACKENDS' order: that one picks an archive's backend)."""
     out = []
-    for b in _BACKENDS:
+    rank = {g: k for k, g in enumerate(GAME_ORDER)}
+    for b in sorted(_BACKENDS, key=lambda b: rank.get(b.game, len(rank))):
         out.extend(b.list_maps(title_fn))
     return out
 
@@ -556,6 +639,7 @@ class AC1SPBackend(Backend):
         log(f"AC1: {result['visible']} visible entities, {result['editable']} experimental edit targets")
         meta = self.open_meta(path, ac1_sp.world_name(path), result["cache"], result["skipped"])
         meta["capabilities"].update(build=ac1_sp.experimental(), install=ac1_sp.experimental())
+        meta["capabilities"].update(people=True, navview=True)    # (read only: ac1_people.py, ac2editor/navread.py)
         meta["readonly"] = not ac1_sp.experimental()
         return meta
 

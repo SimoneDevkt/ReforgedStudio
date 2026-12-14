@@ -108,14 +108,31 @@ def cmd_library(a):
 
 
 def cmd_personas(_a):
-    """The game's personas (charview.py, in a child process)."""
+    """The game's personas (charview.py, in a child process), then the singleplayer games' characters (sp_chars.py,
+    read only; ids from sp_chars.FIRST_ID)."""
     import charview
-    return charview.run_child(["personas"], log=log)
+    import sp_chars
+    found, err = [], None
+    try:
+        found = charview.run_child(["personas"], log=log).get("personas", [])
+    except Exception as e:  # noqa: BLE001  (no AC3MP set: the singleplayer games' still)
+        err = e
+    for game in sp_chars.GAME_IDS:
+        try:
+            found += [dict(p, uid=None) for p in sp_chars.personas(game, log=log)]
+        except Exception as e:  # noqa: BLE001  (that game not set, or not read)
+            log(f"characters: {game}'s not read ({e})")
+    if not found and err is not None:
+        raise err
+    return dict(personas=found)
 
 
 def cmd_character(a):
     """One persona's default look and weapon as a scene cache the app draws."""
     import charview
+    import sp_chars
+    if int(a["persona"]) >= sp_chars.FIRST_ID:                     # (a singleplayer game's: read only)
+        return sp_chars.character(int(a["persona"]), a.get("rows") or {}, log=log)
     return charview.run_child(["character", str(int(a["persona"])), json.dumps(a.get("rows") or {}),
                                json.dumps(a.get("colours") or {}), json.dumps(a.get("meshes") or {}),
                                json.dumps(a.get("weapons") or {}), json.dumps(a.get("materials") or {})], log=log)
@@ -361,6 +378,10 @@ def cmd_select_building(a):
 def cmd_nav(a):
     """The crowds' navmesh of a map for the viewport: edges by kind, waypoints and links, crowd routes."""
     path = os.path.abspath(a["archive"])
+    from ac2editor import gameread
+    if gameread.game_of(path) or backends.for_archive(path).game == "AC1":    # (read only: ac2editor/navread.py)
+        from ac2editor import navread
+        return navread.cached(path, log=log)
     backends.require_cap(path, "navmesh", "Navmesh")
     import navview
     return navview.nav_data(path)
@@ -446,6 +467,25 @@ def cmd_gameplay(a):
         return dict(objects=[], templates=[])
     import gameplayview
     return gameplayview.data(path)
+
+
+def cmd_people(a):
+    """A Brotherhood singleplayer map's NPC groups (guards, factions, civilians) and civilian areas, to be shown."""
+    path = os.path.abspath(a["archive"])
+    if backends.for_archive(path).game == "AC1":       # (its NPC traps: ac1_people.py)
+        import ac1_people
+        res = ac1_people.cached(path, log=log)
+        return dict(groups=res["groups"], areas=res["areas"])
+    from ac2editor import npcview
+    res = npcview.cached(path, log=log)
+    return dict(groups=[g for g in res["groups"] if not g["name"].startswith("Studio_")], areas=res["areas"])
+
+
+def cmd_missions(a):
+    """A Brotherhood singleplayer map's missions (DataPC.forge's, those with pieces in this map), to be shown."""
+    path = os.path.abspath(a["archive"])
+    from ac2editor import missionview
+    return missionview.cached(path, a.get("language") or "English", log=log)
 
 
 def cmd_map_check(a):
@@ -534,7 +574,7 @@ def main():
         if fn is None:
             send({"id": rid, "ok": False, "error": f"unknown command {cmd!r}"})
             continue
-        if cmd == "nav_preview" or cmd == "climb" and _aside(req):
+        if cmd in ("nav_preview", "people", "missions") or cmd == "climb" and _aside(req):
             threading.Thread(target=_answer, args=(fn, req, rid), daemon=True).start()
         else:
             _answer(fn, req, rid)

@@ -239,7 +239,7 @@ json Edits::request(bool carry_ground) const {
     if (!sp_move.empty() || !sp_remove.empty() || !sp_add.empty())
         req["spawns"] = {{"move", sp_move}, {"remove", sp_remove}, {"add", sp_add}};
     // the Map panel's settings and boundary edits (only what was changed)
-    for (const char* k : {"settings", "boundaries", "crowd", "player_start", "races"}) {
+    for (const char* k : {"settings", "boundaries", "crowd", "player_start", "races", "guards"}) {
         auto it = cur.map.find(k);
         if (it != cur.map.end() && !it->is_null() && !it->empty())
             req[std::string(k) == "settings" ? "map_settings" : k] = *it;
@@ -372,6 +372,25 @@ std::string Edits::apply_project(const json& j) {
             else problems += "invalid race; ";
         }
         if (!ok.empty()) cur.map["races"] = ok;
+    }
+    if (j.contains("guards") && j["guards"].is_array()) {
+        auto place = [](const json& v) {
+            return v.is_array() && v.size() == 3 && std::all_of(v.begin(), v.end(), [](const json& e) { return e.is_number(); });
+        };
+        json ok = json::array();
+        for (auto& g : j["guards"]) {
+            std::string kind = g.is_object() ? g.value("kind", std::string()) : "";
+            bool good = kind == "post" || kind == "group" || kind == "zone" ? g.contains("at") && place(g["at"]) && (!g.contains("facing") || g["facing"].is_number())
+                      : kind == "patrol" && g.contains("points") && g["points"].is_array() && !g["points"].empty() &&
+                            std::all_of(g["points"].begin(), g["points"].end(), place);
+            if (good && g.contains("guards") && !g["guards"].is_number()) good = false;
+            if (good && g.contains("type") && !g["type"].is_string()) good = false;
+            if (good && g.contains("respawn") && !g["respawn"].is_boolean()) good = false;
+            if (good && g.contains("size") && !place(g["size"])) good = false;      // (a restricted area's: width, depth, height)
+            if (good) ok.push_back(g);
+            else problems += "invalid guards; ";
+        }
+        if (!ok.empty()) cur.map["guards"] = ok;
     }
     if (j.contains("crowd")) {
         auto numbers = [](const json& v, size_t n) {

@@ -73,6 +73,7 @@ class Entity:
     group: str | None = None
     record: str = ""         # the archive record it came from (a Cell, the World, a game-mode DataBlock)
     layer: int | None = None  # data-layer filter index (per-mode objects), None = always there
+    more: list = field(default_factory=list)  # (AC2 / ACB) the LOD0 Meshes of its other Visuals, drawn with `mesh`
 
 
 @dataclass

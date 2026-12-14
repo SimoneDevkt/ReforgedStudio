@@ -148,8 +148,9 @@ With the singleplayer folder set:
   **+ People walking** then click the points of their route: **Enter** ends it, a click on the first point makes a loop.
   - In the viewport, drag the points (and Ezio's start) to move them; drag a small point between two to add one;
     **Delete** removes the chosen one.
-  - In **Map**, each group's number of people (about: the game decides who appears), standing or walking, men or women,
-    its spread, or its route's width, loop and direction. **Duplicate** copies a group beside it.
+  - In **Map**, each group's number of people (about: the game decides who appears), standing or walking, who they
+    are (**Who**: pilgrims, farmers, townsfolk, the poor, the middle class, the rich, a city's mix of the three,
+    monks, cardinals, or the Vatican's mix of cardinals and the rich - cardinals copied from Rome's archive), its spread, or its route's width, loop and direction. **Duplicate** copies a group beside it.
   - **View > Navmesh** (**N**) shows or hides where people will be able to walk, before building: round the groups and
     where the camera looks (**Shift+N**: there, now). It follows your changes. Blue: the ground; red: its edges; orange:
     drops; yellow: a route as the build will change it. A group that can't be built is red in the list.
@@ -163,6 +164,71 @@ With the singleplayer folder set:
     chosen one (the start: the whole race). **+ Points** adds more at the end.
   - In **Map**: the seconds, the points' size, and the messages when won and lost (the game's own phrases, in its
     language). A race that can't be built is red in the list.
+* **A kill mission on a new Brotherhood map**: in **Map**, under *Missions*, **+ New kill**, then click the ground: first
+  the start, then where the targets are (1 to 8); **Enter** ends. In the game, walking into the start brings the
+  targets in (marked on the map and counted on screen), shows "Kill the targets." and starts the countdown; kill them
+  all in time to win. It doesn't start again afterwards.
+  - **Targets**: the list of the mission's targets; pick one (or click it in the viewport) to set its **Soldier** (the
+    guards' kinds) and whether it stands or walks: **+ Walk** then click the points it walks after its own place, in
+    order (**Enter** ends; to walk a round, put the last point on its place); **Stand still** takes the walk away.
+  - **Must die** (on by default): off, the target is one of the guards round the real one - he comes with the mission
+    but needn't be killed. Those that must die are drawn gold (and golden in Eagle Vision in the game); at least one.
+  - **Game mission (popup)**: a mission of the game's own runs it. Walking into the start shows the game's briefing -
+    one of the game's mission cards (**Popup**: its title, text and image, in the game's language) with **Accept** and,
+    if **Can be declined** is on, **Decline** (declining reloads the map) - and killing the targets ends it with the
+    game's synchronization. Installing the map also makes the game's mission list (DataPC.forge, one file for every
+    map) again from its original, with every installed map's missions; putting a map back takes its missions out.
+  - **Notoriety at maximum while it runs**: from the moment Ezio walks into the start until the mission ends, he is
+    notorious and the guards know him on sight.
+  - In the viewport, drag the start, the targets and their walks' points; **Delete** removes the chosen one (the
+    start: the whole mission). **+ Targets** adds more.
+  - In **Map**: the seconds (**0**: no time limit), the start's icon on the map (**Start's icon**, races too) and the
+    messages when won and lost.
+* **Guards on a new Brotherhood map**: in **Map**, under *Guards and people*, **+ Post** then click the ground: Borgia soldiers
+  standing there, turned to Ezio's start (the arrow; **Turned** in the panel changes it). **+ Patrol** then click the
+  points they walk, in order; **Enter** ends. 1 to 4 soldiers each. In the game they come when Ezio is within 50 m
+  and go when he is past 60 m; they warn him off and fight. No civilians are needed under them.
+  - They stand where you put them, on a block or a roof too: the game puts people on the walkable surface (the
+    navigation) under their place, and the build makes that from the collision in the 32 m squares where guards,
+    groups and targets stand.
+  - **Kind**: which soldier - Militia (sword), Agile, Brute, Seeker (spear), Gunman, or Rome's own: Captain,
+    Papal guard, Crossbowman (copied from Rome's archive when built).
+  - **Respawn** (on by default): when Ezio goes past 60 m they go, even fighting or searching for him, and new calm
+    ones are back at their places when he comes within 50 m. Off: once they have come they stay.
+  - **+ Group** (pick the kind beside it, then click the ground): courtesans, thieves or mercenaries Ezio can hire,
+    harassers (minstrels and beggars), a herald or an official who lowers his notoriety, or a horse to ride. Drawn violet, turned like a
+    post (**Turned**); **Kind** changes what they are.
+  - In the viewport, drag the points to move them; drag a small point between two of a patrol to add one; **Delete**
+    removes the chosen point (a post, or a patrol's last two: the whole thing). **+ Points** adds more at the end.
+  - **+ Restricted area** then click the ground: a box standing there (20 x 20 m, 8 m high at first; **Width**,
+    **Depth**, **Height** and **Turned** in the panel), drawn red. Guards who see Ezio inside take him for a trespasser.
+* **A Brotherhood map's people (read only)**: on any Brotherhood or Revelations singleplayer map (Rome, the VR Room, Constantinople...), **Show >
+  People** draws who is there, near the camera (**Within** sets how far), as the guards and civilians you place on a
+  new map are drawn: guards in red (a post: its ring, pole and the arrow of where they look; a patrol: a ring at each
+  point and its path), thieves, courtesans, mercenaries and the like in violet, civilians at their spots in blue, and
+  the civilian areas' outlines in orange (grey where no one walks). Each has its dot, labelled when near (what it is
+  and who comes: "Patrol, Leader x2"). Hover one for more. The first time a map is read takes up to half a minute
+  (Rome); then it is kept.
+* **A Brotherhood map's missions (read only)**: **Show > Missions...** opens a window listing the missions that have
+  pieces in the map (Rome: the story, the guilds' contracts, Borgia towers, Leonardo's machines...; the VR Room: its
+  challenges), by group, with their titles in the game's words (English). Choose one: the camera goes over it, its
+  description and steps are listed in order (groups run in order or together, Scenes, coordinators - kill, go to,
+  talk to, follow... - and the messages the game shows), and its pieces are drawn on the map: Scenes violet,
+  coordinators yellow, who comes cyan, zones orange, map markers green; a zone's shape (box, sphere, slice of a
+  cylinder) is outlined in orange. The story's memories show the title, place and reward the game's menus give;
+  the few missions without one (cinematics) show the developers' working name in grey. Click a step to go to what it
+  runs; hover it to see it on the map. The first time a map is read takes about 15 seconds (Rome).
+* **A Brotherhood, Revelations, AC2 or AC1 map's navmesh (read only)**: **Show > The map's navmesh (walls and drops)** draws
+  where people can walk, as the outline of the map's navmesh: walls red, drops orange. The first time a city is read
+  takes about half a minute (Constantinople); then it is kept.
+* **Revelations**: the people, missions and navmesh views above work on its maps too (Constantinople, Cappadocia,
+  the dens...), in the same way.
+* **AC1**: **Show > People** draws its "NPC traps" - the soldiers' posts, patrols and blocks, archers, guard circles,
+  harassers, vigilantes, carriers and scholars - where they stand, their kind read from their names (how many come,
+  their paths and the civilian areas aren't read yet); **Show > The map's navmesh** works as above. No missions.
+* **AC2**: the people, missions and navmesh views above work on its maps too (Florence, Venice, Monteriggioni...).
+  People and missions read AC2's object schema from the game's exe (AssassinsCreedIIGame.exe): an exe whose code is
+  wrapped has none to read, and those two views then say so.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like
@@ -214,6 +280,14 @@ Install refuses.
 * **Changes** (bottom): every change in one list, with undo; **Build** (Ctrl+B) makes a test DataPC; **Test in game**
   (F5) builds, installs, starts the game and puts the original back when it closes.
 * **Test builds** (bottom): your builds, to install or delete.
+* **Brotherhood's, Revelations' and AC2's characters (read only)**: below AC3's personas, *Brotherhood: guards /
+  citizens / courtesans / unique / Ezio / horses ...*, *Revelations: ...* and *AC2: ...* list every character of each
+  game's maps and its shared DataPC, each once (AC2's need its object schema, read from AssassinsCreedIIGame.exe: an
+  exe whose code is wrapped has none, and AC2's are then left out - the Log says so). Open one to see it as the game builds it: each part's model in its
+  bind pose with its colour map. The Inspector's **Look** lists the character's tables that offer other parts (the
+  heads, the hats, the dresses... with each row's weight): pick a row to see it. Skin, eye and garment tints aren't
+  applied, parts the game switches by state (Ezio's hood up and down, the parachute) are all drawn - untick them in
+  Parts - and nothing can be changed, built or animated. The first time the list is read takes about half a minute.
 
 ## Files
 
