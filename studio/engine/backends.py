@@ -373,6 +373,7 @@ class ACBSPBackend(ScimitarSPBackend):
         meta["capabilities"]["crowd"] = newmap.is_new_archive(path)
         meta["capabilities"]["people"] = True          # (its guards and civilians, shown: ac2editor.npcview)
         meta["capabilities"]["missions"] = True        # (its missions, shown: ac2editor.missionview)
+        meta["capabilities"]["navview"] = True         # (its navmesh's outline, shown: ac2editor.navread)
         return meta
 
 
@@ -502,6 +503,9 @@ class ACRSPBackend(Backend):
         result = acr_sp.run_viewer("open", path, log=log)
         meta = self.open_meta(path, acrlib.title(path), result["cache"], result["skipped"])
         meta["readonly"] = not self.can("build") or acr_sp_edit.inside(path, os.path.join(WORK, "builds", "ACR", "SP"))
+        meta["capabilities"]["people"] = True          # (Brotherhood's views read its objects too: ac2editor.gameread)
+        meta["capabilities"]["missions"] = True
+        meta["capabilities"]["navview"] = True
         return meta
 
     def climb_data(self, path, log=print):
@@ -571,9 +575,14 @@ def extra_backends():
     return list(_BACKENDS)
 
 
+GAME_ORDER = ("AC1", "AC2", "ACB", "ACR")         # (the Maps list's order, from the top; AC3 multiplayer after them)
+
+
 def extra_maps(title_fn):
+    """The other games' maps, game by game in GAME_ORDER (not _BACKENDS' order: that one picks an archive's backend)."""
     out = []
-    for b in _BACKENDS:
+    rank = {g: k for k, g in enumerate(GAME_ORDER)}
+    for b in sorted(_BACKENDS, key=lambda b: rank.get(b.game, len(rank))):
         out.extend(b.list_maps(title_fn))
     return out
 

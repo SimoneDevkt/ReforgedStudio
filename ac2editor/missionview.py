@@ -22,8 +22,9 @@ from collections import Counter
 from . import ac2data as D, loctext, newmap as N, npcview as V, templates
 from forge import Forge
 
-VERSION = 4
+VERSION = 5
 WORLD = "AssassinsCreed2_Rome"                      # (DataPC.forge's record of every mission)
+WORLDS = {"ACB": WORLD, "ACR": "AssassinsCreed2_FinalEpisode"}   # (Revelations': 585 missions, 69 groups)
 SLICES = "Game Bootstrap Settings"                  # (... and of what the menus say of them: titles, places, rewards)
 SLICE_TITLE, REWARD = "0xEAF7576F", "0x497D7765"
 TITLE, ABOUT, LABEL, TARGET, TEXT = "0xFA13F56D", "0xE1E68A24", "0xD812AF76", "0x4D2CE1F6", "0xE24F9AA8"
@@ -37,12 +38,12 @@ ROLES = (("Scene", "scene"), ("GameplayCoordinator", "coordinator"), ("SceneSpaw
 
 
 def _datapc(archive):
-    """Brotherhood's DataPC.forge: beside the archive, else the game's."""
+    """The game's DataPC.forge (Brotherhood's or Revelations'): beside the archive, else the game's."""
     here = os.path.join(os.path.dirname(os.path.abspath(archive)), "DataPC.forge")
     if os.path.exists(here):
         return here
-    from . import ac2install
-    return os.path.join(ac2install.live_dir("ACB"), "DataPC.forge")
+    from . import ac2install, gameread
+    return os.path.join(ac2install.live_dir(gameread.game_of(archive) or "ACB"), "DataPC.forge")
 
 
 def _text(o, phrases):
@@ -50,7 +51,8 @@ def _text(o, phrases):
     if o is None or TEXT not in o.fields:
         return None
     i = struct.unpack("<I", o.fields[TEXT])[0]
-    return None if i == 0xFFFFFFFF else phrases.get(i) or None
+    text = None if i == 0xFFFFFFFF else phrases.get(i) or None
+    return text.strip("{}") or None if text else None      # (English has a few in braces: "{GHOSTS}", "{THE APPLE}")
 
 
 def _working(o):
@@ -105,11 +107,11 @@ def _named(o):
     return out
 
 
-def missions(datapc, schema, codec, language="Italian", cache=None):
+def missions(datapc, schema, codec, language="Italian", cache=None, world=WORLD):
     """Every mission: [{name, group, title, about, steps: [...], named: {uids}}]."""
     phrases = loctext.phrases(datapc, language, cache=cache)
     with Forge(datapc) as f:
-        rec = next(r for r in f.records if r.name == WORLD)
+        rec = next(r for r in f.records if r.name == world)
         d, first = D.decompress_record(f.read(rec))
     rows = list(templates.raw_objects(d, first))
     names = {r[0]: r[1] for r in rows}
@@ -280,10 +282,12 @@ def _mission_records(m, everything):
 def read(path, language="Italian", log=print):
     """The map's missions -> {"missions": [...], "things": [...]} (the module's docstring)."""
     from ac3editor.mapdata import CACHE
-    worlds = N._Worlds()
+    from . import gameread
+    worlds = gameread.worlds_for(path)              # (Brotherhood's, or Revelations' with Brotherhood's field names)
     codec, schema = worlds.codec, worlds.schema
     t0 = time.time()
-    all_missions = missions(_datapc(path), schema, codec, language, cache=os.path.join(CACHE, "acb_text"))
+    all_missions = missions(_datapc(path), schema, codec, language, cache=os.path.join(CACHE, "acb_text"),
+                            world=WORLDS[gameread.game_of(path) or "ACB"])
     with Forge(path) as forge:
         recs = [r.name for r in forge.records]
         where = {}                                          # (uid -> record: the entities and groups, and their children)

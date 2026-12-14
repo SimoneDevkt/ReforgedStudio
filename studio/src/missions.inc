@@ -40,7 +40,7 @@ void App::load_missions() {
     missionv.loading = true;
     std::string archive = scene->archive;
     status = "Missions: reading them (the first time, up to a minute)...";
-    engine.request("missions", {{"archive", archive}, {"language", "Italian"}}, [this, archive](bool ok, const json& r, const std::string& e) {
+    engine.request("missions", {{"archive", archive}, {"language", "English"}}, [this, archive](bool ok, const json& r, const std::string& e) {
         missionv.loading = false;
         if (!scene || scene->archive != archive) return;
         if (!ok) { missionv.error = e; status = "Missions: " + e; return; }

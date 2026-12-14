@@ -142,7 +142,7 @@ def known_maps():
         imp = []
     import backends
     extra = backends.extra_maps(title)
-    return sorted(ported, key=lambda m: m["title"].lower()) + imp + spa + stock + extra
+    return extra + sorted(ported, key=lambda m: m["title"].lower()) + imp + spa + stock    # (AC1, AC2, ACB, ACR, then AC3MP)
 
 
 def ac2_maps():

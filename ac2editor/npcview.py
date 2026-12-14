@@ -200,7 +200,8 @@ def _outline(tris):
 
 def read(path, log=print):
     """The map's groups and civilian areas -> {"groups": [...], "areas": [...]} (see the module's docstring)."""
-    worlds = N._Worlds()
+    from . import gameread
+    worlds = gameread.worlds_for(path)              # (Brotherhood's, or Revelations' with Brotherhood's field names)
     codec, schema = worlds.codec, worlds.schema
     t0 = time.time()
     names = {}

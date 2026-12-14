@@ -202,7 +202,7 @@ With the singleplayer folder set:
     removes the chosen point (a post, or a patrol's last two: the whole thing). **+ Points** adds more at the end.
   - **+ Restricted area** then click the ground: a box standing there (20 x 20 m, 8 m high at first; **Width**,
     **Depth**, **Height** and **Turned** in the panel), drawn red. Guards who see Ezio inside take him for a trespasser.
-* **A Brotherhood map's people (read only)**: on any Brotherhood singleplayer map (Rome, the VR Room...), **Show >
+* **A Brotherhood map's people (read only)**: on any Brotherhood or Revelations singleplayer map (Rome, the VR Room, Constantinople...), **Show >
   People** draws who is there, near the camera (**Within** sets how far), as the guards and civilians you place on a
   new map are drawn: guards in red (a post: its ring, pole and the arrow of where they look; a patrol: a ring at each
   point and its path), thieves, courtesans, mercenaries and the like in violet, civilians at their spots in blue, and
@@ -211,13 +211,18 @@ With the singleplayer folder set:
   (Rome); then it is kept.
 * **A Brotherhood map's missions (read only)**: **Show > Missions...** opens a window listing the missions that have
   pieces in the map (Rome: the story, the guilds' contracts, Borgia towers, Leonardo's machines...; the VR Room: its
-  challenges), by group, with their titles in the game's words (Italian). Choose one: the camera goes over it, its
+  challenges), by group, with their titles in the game's words (English). Choose one: the camera goes over it, its
   description and steps are listed in order (groups run in order or together, Scenes, coordinators - kill, go to,
   talk to, follow... - and the messages the game shows), and its pieces are drawn on the map: Scenes violet,
   coordinators yellow, who comes cyan, zones orange, map markers green; a zone's shape (box, sphere, slice of a
   cylinder) is outlined in orange. The story's memories show the title, place and reward the game's menus give;
   the few missions without one (cinematics) show the developers' working name in grey. Click a step to go to what it
   runs; hover it to see it on the map. The first time a map is read takes about 15 seconds (Rome).
+* **A Brotherhood or Revelations map's navmesh (read only)**: **Show > The map's navmesh (walls and drops)** draws
+  where people can walk, as the outline of the map's navmesh: walls red, drops orange. The first time a city is read
+  takes about half a minute (Constantinople); then it is kept.
+* **Revelations**: the people, missions and navmesh views above work on its maps too (Constantinople, Cappadocia,
+  the dens...), in the same way.
 * **A singleplayer area as a new map**: **File > New map from a singleplayer area**. Choose a singleplayer map, drag
   the area (20 - 160 m a side), check its preview and street level, pick the host map whose systems it takes over, and
   **Convert**. Minutes later the new map is in the Maps list under *From singleplayer areas*: open it and edit it like

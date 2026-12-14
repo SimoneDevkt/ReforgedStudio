@@ -542,11 +542,13 @@ struct App {
         std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
         bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
         bool map_settings = true, ground = true, spawns = true, live = true, climb = true, crowd = false, people = false, missions = false;
+        bool navview = false;                     // (the navmesh's outline, read only: Brotherhood, Revelations)
         int fake_cell_min = 0;
     } scene_caps, pending_caps;
     bool scene_readonly = false, pending_readonly = false;
     bool map_readonly() const { return scene != nullptr && !workspace && (scene_readonly || !scene_caps.build); }
     bool map_has_nav() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.navmesh; }
+    bool map_views_nav() const { return map_has_nav() || (scene != nullptr && !workspace && scene_caps.navview); }
     bool map_has_crowd() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.crowd; }
     bool map_has_blend() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.blend; }
     bool map_has_ground() const { return scene != nullptr && !workspace && !map_readonly() && scene_caps.ground; }
@@ -754,6 +756,7 @@ struct App {
                 pending_caps.crowd = cp.value("crowd", false);
                 pending_caps.people = cp.value("people", false);
                 pending_caps.missions = cp.value("missions", false);
+                pending_caps.navview = cp.value("navview", false);
                 pending_caps.fake_cell_min = cp.value("fake_cell_min", 0);
                 pending_caps.test_hint = cp.value("test_hint", std::string("{title}"));
             }
@@ -805,7 +808,7 @@ struct App {
         draft.clear();
         navv = NavView();
         sel_route = -1;
-        if (map_has_nav() && (show_nav || show_waypoints || show_routes)) load_nav();
+        if (map_views_nav() && (show_nav || show_waypoints || show_routes)) load_nav();
         blendv = BlendView();
         climbv = ClimbView();
         peoplev = PeopleView();
@@ -1036,7 +1039,7 @@ struct App {
         return scene && k >= 0 && k < (int)edits.cur.regions.size() && !edits.cur.regions[k].removed;
     }
     void load_nav() {
-        if (!map_has_nav() || navv.loaded || navv.loading) return;
+        if (!map_views_nav() || navv.loaded || navv.loading) return;
         navv.loading = true;
         std::string archive = scene->archive;
         engine.request("nav", {{"archive", archive}}, [this, archive](bool ok, const json& r, const std::string& e) {
@@ -6425,6 +6428,11 @@ void App::ui_viewport() {
         if (map_has_crowd() && ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
         ui_people_menu();
         if (scene_caps.missions) ImGui::MenuItem("Missions (read only)...", nullptr, &missionv.open);
+        if (!map_has_nav() && map_views_nav() &&
+            ImGui::MenuItem("The map's navmesh (walls and drops, read only)", nullptr, &show_nav) && show_nav) {
+            load_nav();
+            status = "Navmesh: reading the map's (a city takes a minute the first time)...";
+        }
         if (map_has_nav()) {
             if (ImGui::MenuItem("The crowds' navmesh", nullptr, &show_nav) && show_nav) load_nav();
             if (ImGui::MenuItem("Navmesh waypoints and links", nullptr, &show_waypoints) && show_waypoints) load_nav();

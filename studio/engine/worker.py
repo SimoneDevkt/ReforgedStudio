@@ -361,6 +361,10 @@ def cmd_select_building(a):
 def cmd_nav(a):
     """The crowds' navmesh of a map for the viewport: edges by kind, waypoints and links, crowd routes."""
     path = os.path.abspath(a["archive"])
+    from ac2editor import gameread
+    if gameread.game_of(path):                       # (Brotherhood, Revelations: read only - ac2editor/navread.py)
+        from ac2editor import navread
+        return navread.cached(path, log=log)
     backends.require_cap(path, "navmesh", "Navmesh")
     import navview
     return navview.nav_data(path)
@@ -460,7 +464,7 @@ def cmd_missions(a):
     """A Brotherhood singleplayer map's missions (DataPC.forge's, those with pieces in this map), to be shown."""
     path = os.path.abspath(a["archive"])
     from ac2editor import missionview
-    return missionview.cached(path, a.get("language") or "Italian", log=log)
+    return missionview.cached(path, a.get("language") or "English", log=log)
 
 
 def cmd_map_check(a):
