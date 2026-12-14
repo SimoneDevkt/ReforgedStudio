@@ -222,6 +222,7 @@ void App::chr_pick_entity(int k) {
 void App::chr_test_in_game() {
     if (tg_state) { status = "Already testing - quit AC3 (the original DataPC comes back) or Build > Stop testing"; return; }
     if (chr.loaded_id < 0) { status = "Characters: choose a persona first"; return; }
+    if (chr_ro()) { status = "Characters: a singleplayer game's characters are read only"; return; }
     if (chr_edit_count() == 0) { status = "Characters: nothing to test - change a colour, a material, a weapon or a mesh first"; return; }
     if (!tg_dry && process_running(L"AC3MP.exe")) { status = "AC3 is running - close it first (the DataPC can't be swapped under a running game)"; return; }
     if (chr.building || chr.colour_dirty > 0 || chr.loading) { status = "Characters: wait for the preview / build to finish"; return; }
@@ -300,14 +301,20 @@ void App::ui_chr_personas() {
     static const char* G[] = {"AC3", "Earlier ports (the Jester, Ezio...)", "Revelations ports", "Brotherhood ports",
                               "Black Flag ports", "Other"};
     bool unbuilt = chr_unbuilt();
-    for (int g = 0; g < 6; g++) {
+    std::vector<std::string> sp_groups;              // (the singleplayer games' characters: sp_chars.py, by game and kind)
+    for (auto& p : chr.personas) {
+        std::string gname = p.value("group", std::string());
+        if (!gname.empty() && std::find(sp_groups.begin(), sp_groups.end(), gname) == sp_groups.end()) sp_groups.push_back(gname);
+    }
+    for (int g = 0; g < 6 + (int)sp_groups.size(); g++) {
         bool header = false;
         for (auto& p : chr.personas) {
             int id = p.value("id", 0);
-            if (group(id) != g) continue;
-            std::string label = std::to_string(id) + "  " + p.value("name", std::string());
+            std::string gname = p.value("group", std::string());
+            if (g < 6 ? (!gname.empty() || group(id) != g) : gname != sp_groups[g - 6]) continue;
+            std::string label = gname.empty() ? std::to_string(id) + "  " + p.value("name", std::string()) : p.value("name", std::string());
             if (!contains_ci(label, chr.filter)) continue;
-            if (!header) { ImGui::SeparatorText(G[g]); header = true; }
+            if (!header) { ImGui::SeparatorText(g < 6 ? G[g] : sp_groups[g - 6].c_str()); header = true; }
             bool here = chr.loaded_id == id;
             if (here && unbuilt) label += "  *";
             if (chr.loading && chr.sel == id) label += "  (reading...)";
@@ -360,7 +367,7 @@ void App::ui_chr_tree() {
                                  : chr.meshes.contains(nm) || (chr.materials.contains(nm) && !chr.materials[nm].empty());
             bool picked = weapon ? chr.pick == CharUI::PICK_WEAPON : (chr.pick == CharUI::PICK_PART && chr.pick_part == nm);
             ImGuiTreeNodeFlags f = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
-            if (weapon) f |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+            if (weapon || chr_ro()) f |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
             if (picked) f |= ImGuiTreeNodeFlags_Selected;
             if (edited) ImGui::PushStyleColor(ImGuiCol_Text, CHR_EDITED);
             std::string label = nm + (edited ? "  *" : "") + (chr.new_looks.count(nm) ? "  (new look)" : "");
@@ -368,7 +375,7 @@ void App::ui_chr_tree() {
             if (edited) ImGui::PopStyleColor();
             if (ImGui::IsItemHovered()) hov = (int)k;
             if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) chr_pick_entity((int)k);
-            if (open && !weapon) {
+            if (open && !weapon && !chr_ro()) {
                 chr_mat_read(nm);
                 if (!chr.mat_cache.contains(nm)) ImGui::TextDisabled("reading its materials...");
                 else {
@@ -413,6 +420,10 @@ void App::ui_chr_view() {
         return r;
     };
     bool have = chr.scene && renderer.scene_ready(SLOT_CHAR);
+    if (chr_ro()) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Read only: a singleplayer game's character, in its bind pose (no clips, weapons or builds)");
+    } else {
     ImGui::BeginDisabled(!have);
     // the clip
     if (!chr.animated) {
@@ -478,6 +489,7 @@ void App::ui_chr_view() {
         ImGui::EndDisabled();
     }
     ImGui::NewLine();
+    }
 
     ImVec2 avail = ImGui::GetContentRegionAvail();
     ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -625,22 +637,40 @@ void App::ui_chr_look(const json& in) {
     ImGui::SeparatorText("Look");
     json want = chr_obj(in, "rows");
     bool changed = false;
-    static const char* ORDER[] = {"Main", "Secondary", "Head", "Belt", "Legs", "Costume", "Weather", "Colours"};
+    // the slots: AC3MP's kit tables, or a singleplayer character's tables that hold parts (table_order: sp_chars.py)
+    std::vector<std::string> order = {"Main", "Secondary", "Head", "Belt", "Legs", "Costume", "Weather", "Colours"};
+    if (in.contains("table_order") && in["table_order"].is_array()) {
+        order.clear();
+        for (auto& t : in["table_order"]) order.push_back(t.get<std::string>());
+    }
+    if (chr_ro() && order.empty()) ImGui::TextDisabled("One look: none of its tables has another row with parts.");
     if (ImGui::BeginTable("##look", 2, ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("slot", ImGuiTableColumnFlags_WidthFixed, 90);
+        ImGui::TableSetupColumn("slot", ImGuiTableColumnFlags_WidthFixed, chr_ro() ? 170.0f : 90.0f);
         ImGui::TableSetupColumn("row", ImGuiTableColumnFlags_WidthStretch);
-        for (const char* slot : ORDER) {
+        for (auto& slot : order) {
             if (!chr_obj(in, "tables").contains(slot)) continue;
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(std::string(slot) == "Colours" ? "Colour scheme" : slot);
+            ImGui::TextUnformatted(slot == "Colours" ? "Colour scheme" : slot.c_str());
+            if (chr_ro() && ImGui::IsItemHovered())
+                ImGui::SetTooltip("A table of the character: the game picks one of its rows by weight (%% beside each);\n"
+                                  "the row drawn here is the heaviest, or the one the character fixes");
             ImGui::TableNextColumn();
             changed |= chr_row_combo(in, slot, want, -1);
         }
         ImGui::EndTable();
     }
     if (changed && !chr.loading) chr_load(chr.loaded_id, want);
+    if (chr_ro()) {
+        ImGui::SeparatorText("Read only");
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("A singleplayer game's character, shown as it is built: each part's model in its bind pose and "
+                            "its colour map. Skin, eye and garment tints aren't applied; parts the game switches by state "
+                            "(hood up or down, a parachute) are all drawn - untick them in Parts. Nothing here can be changed.");
+        ImGui::PopTextWrapPos();
+        return;
+    }
     ImGui::SeparatorText("Edit");
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("Click a part in the view or in Parts: its mesh (Blender), materials and colours. Every change goes "
@@ -686,6 +716,11 @@ void App::ui_chr_part(const json& in) {
         ImGui::SeparatorText(("Look (" + slot + " row)").c_str());
         json want = chr_obj(in, "rows");
         if (chr_row_combo(in, slot, want, -1) && !chr.loading) chr_load(chr.loaded_id, want);
+    }
+    if (chr_ro()) {
+        ImGui::TextDisabled("From the table %s (read only)", slot.c_str());
+        if (ImGui::Button("Back to the look")) chr_pick(CharUI::PICK_PERSONA);
+        return;
     }
     // its colours in the scheme (the columns its file holds)
     if (in.value("colour_edit", json()).is_object()) {
@@ -1129,6 +1164,7 @@ void App::ui_chr_weapons(const json& in) {
 void App::ui_chr_changes() {
     ImGui::Begin("Changes###chr_changes");
     if (chr.loaded_id < 0) { ImGui::TextDisabled("Choose a persona (Personas)."); ImGui::End(); return; }
+    if (chr_ro()) { ImGui::TextDisabled("Read only: a singleplayer game's character can't be changed or built."); ImGui::End(); return; }
     const json& in = chr.info;
     int n = chr_edit_count();
     bool unbuilt = chr_unbuilt();

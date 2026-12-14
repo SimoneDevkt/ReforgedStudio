@@ -108,14 +108,30 @@ def cmd_library(a):
 
 
 def cmd_personas(_a):
-    """The game's personas (charview.py, in a child process)."""
+    """The game's personas (charview.py, in a child process), then the singleplayer games' characters (sp_chars.py,
+    read only; ids from sp_chars.FIRST_ID)."""
     import charview
-    return charview.run_child(["personas"], log=log)
+    import sp_chars
+    found, err = [], None
+    try:
+        found = charview.run_child(["personas"], log=log).get("personas", [])
+    except Exception as e:  # noqa: BLE001  (no AC3MP set: the singleplayer games' still)
+        err = e
+    try:
+        found += [dict(p, uid=None) for p in sp_chars.personas(log=log)]
+    except Exception as e:  # noqa: BLE001
+        log(f"characters: Brotherhood's not read ({e})")
+    if not found and err is not None:
+        raise err
+    return dict(personas=found)
 
 
 def cmd_character(a):
     """One persona's default look and weapon as a scene cache the app draws."""
     import charview
+    import sp_chars
+    if int(a["persona"]) >= sp_chars.FIRST_ID:                     # (a singleplayer game's: read only)
+        return sp_chars.character(int(a["persona"]), a.get("rows") or {}, log=log)
     return charview.run_child(["character", str(int(a["persona"])), json.dumps(a.get("rows") or {}),
                                json.dumps(a.get("colours") or {}), json.dumps(a.get("meshes") or {}),
                                json.dumps(a.get("weapons") or {}), json.dumps(a.get("materials") or {})], log=log)

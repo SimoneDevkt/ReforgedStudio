@@ -2236,7 +2236,7 @@ struct App {
             if (chr.animated) { chr.animated = false; chr_load_anim(chr.clip); }
             // an edited .glb already beside a part's export (saved from Blender, or made by a script)
             // offers "Use the edit" without exporting the part again
-            for (size_t k = 0; k < r.value("part_names", json::array()).size(); k++) {
+            for (size_t k = 0; !r.value("readonly", false) && k < r.value("part_names", json::array()).size(); k++) {
                 std::string part = r["part_names"][k].get<std::string>();
                 if (r["part_slots"][k].get<std::string>() == "Weapon" || chr.exports.contains(part)) continue;
                 engine.request("char_edited", {{"part", part}}, [this, part, id](bool ok2, const json& e2, const std::string&) {
@@ -2332,8 +2332,10 @@ struct App {
             chr.installed = r.value("installed", json()).is_string() ? r["installed"].get<std::string>() : "";
         });
     }
+    // a singleplayer game's character (sp_chars.py): read only - no clip, weapons, materials, meshes, builds
+    bool chr_ro() const { return chr.info.is_object() && chr.info.value("readonly", false); }
     void chr_build() {
-        if (chr.building || chr.loaded_id < 0) return;
+        if (chr.building || chr.loaded_id < 0 || chr_ro()) return;
         if (!chr.build_name[0]) { std::string nm = chr_auto_name(); strncpy_s(chr.build_name, nm.c_str(), sizeof chr.build_name - 1); }
         chr.building = true;
         chr.build_msg = "Building " + std::string(chr.build_name) + "...";
@@ -4986,7 +4988,7 @@ void App::ui_menu() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Build")) {
-            if (ImGui::MenuItem("Test in game", "F5", false, chr_edit_count() > 0 && !tg_state)) chr_test_in_game();
+            if (ImGui::MenuItem("Test in game", "F5", false, chr_edit_count() > 0 && !tg_state && !chr_ro())) chr_test_in_game();
             if (ImGui::MenuItem("Stop testing", nullptr, false, tg_state != 0)) { tg_state = 0; status = "Stopped watching the game"; }
             ImGui::MenuItem("Put the original DataPC back when the game closes", nullptr, &tg_restore);
             ImGui::Separator();
