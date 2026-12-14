@@ -22,8 +22,10 @@ from collections import Counter
 from . import ac2data as D, loctext, newmap as N, npcview as V, templates
 from forge import Forge
 
-VERSION = 1
+VERSION = 4
 WORLD = "AssassinsCreed2_Rome"                      # (DataPC.forge's record of every mission)
+SLICES = "Game Bootstrap Settings"                  # (... and of what the menus say of them: titles, places, rewards)
+SLICE_TITLE, REWARD = "0xEAF7576F", "0x497D7765"
 TITLE, ABOUT, LABEL, TARGET, TEXT = "0xFA13F56D", "0xE1E68A24", "0xD812AF76", "0x4D2CE1F6", "0xE24F9AA8"
 SCENES, SCENE = "0xD9F63944", "0x02564067"     # (a Scene step: its SceneSpawners; its Scene entity)
 SKIP_STEP = {"MissionStepActionPack", "MissionStepSequenceScheduler", "MissionStepConcurrentScheduler",
@@ -49,6 +51,13 @@ def _text(o, phrases):
         return None
     i = struct.unpack("<I", o.fields[TEXT])[0]
     return None if i == 0xFFFFFFFF else phrases.get(i) or None
+
+
+def _working(o):
+    """A UIString's own text (0xCAD7F9D2, UTF-16): the developers' working name where there is no phrase."""
+    o = V._obj(o)
+    b = o.fields.get("0xCAD7F9D2") if o is not None else None
+    return bytes(b).decode("utf-16-le", "replace").strip() if isinstance(b, (bytes, bytearray)) and b else ""
 
 
 def _label(o):
@@ -104,6 +113,7 @@ def missions(datapc, schema, codec, language="Italian", cache=None):
         d, first = D.decompress_record(f.read(rec))
     rows = list(templates.raw_objects(d, first))
     names = {r[0]: r[1] for r in rows}
+    slices = _slices(datapc, schema, codec, phrases)
     out = []
     for r in rows:
         if schema.name_of(r[2]) != "Mission":
@@ -113,9 +123,133 @@ def missions(datapc, schema, codec, language="Italian", cache=None):
         except Exception:  # noqa: BLE001
             continue
         g = t.fields.get("Group")
-        out.append(dict(name=r[1], group=names.get(V._uid(g) or int.from_bytes(getattr(g, "link", b"\0" * 4) or b"\0" * 4, "little"), ""),
-                        title=_text(t.fields.get(TITLE), phrases) or "", about=_text(t.fields.get(ABOUT), phrases) or "",
+        info = slices.get(r[0], {})
+        out.append(dict(name=r[1], group=names.get(V._uid(g) or int.from_bytes(getattr(g, "link", None) or bytes(4), "little"), ""),
+                        title=_text(t.fields.get(TITLE), phrases) or info.get("title", ""),
+                        about=_text(t.fields.get(ABOUT), phrases) or info.get("about", ""),
+                        place=info.get("place", ""), reward=info.get("reward", 0), working=_working(t.fields.get(TITLE)),
                         steps=_steps(t, schema, phrases), named=_named(t)))
+    return out
+
+
+def _slices(datapc, schema, codec, phrases):
+    """What the game's menus say of a mission (DataPC.forge, "Game Bootstrap Settings": MainSliceInfo for the story's
+    memories, CrowdMissionSliceInfo for the others): {mission uid: {title, about, place, reward}}. The story's Missions
+    have no title of their own (-1, and a working name: "Tiber Party"); this one is what the game shows."""
+    out = {}
+    with Forge(datapc) as f:
+        rec = next((r for r in f.records if r.name == SLICES), None)
+        if rec is None:
+            return out
+        d, first = D.decompress_record(f.read(rec))
+    for r in templates.raw_objects(d, first):
+        if schema.name_of(r[2]) not in ("MainSliceInfo", "CrowdMissionSliceInfo"):
+            continue
+        try:
+            o = codec.decode(V._body(d, r)).obj
+        except Exception:  # noqa: BLE001
+            continue
+        uid = V._uid(o.fields.get("Mission"))
+        if not uid:
+            continue
+        reward = V._obj(o.fields.get(REWARD))
+        money = reward.fields.get("Money") if reward is not None else None
+        info = dict(title=_text(o.fields.get(SLICE_TITLE), phrases) or "", about=_text(o.fields.get("Description"), phrases) or "",
+                    place=_text(o.fields.get("Location"), phrases) or "",
+                    reward=struct.unpack("<I", money)[0] if isinstance(money, (bytes, bytearray)) and len(money) == 4 else 0)
+        if any(info.values()):
+            out.setdefault(uid, info)
+    return out
+
+
+ZONE_KIND, SPHERE_R, SPHERE_AT = "0xB2BEBD77", "0xA03FA36F", "0xDF0DFFEF"
+BOX_AT, BOX_HALF = "0x4530124B", "0xB52A1080"
+SECTOR_R, SECTOR_ANGLE, SECTOR_HALF_H = "0x1F981F05", "0x5053BCFA", "0x98DFA0E4"
+
+
+def _own(o, schema, top=True):
+    """An entity's objects, not those of the entities inside it (an EntityGroup's children)."""
+    if not top and schema.name_of(o.type_hash) == "Entity":
+        return
+    yield o
+    for v in o.fields.values():
+        for x in (v if isinstance(v, list) else [v]):
+            y = V._obj(x)
+            if y is not None and hasattr(y, "fields"):
+                yield from _own(y, schema, False)
+
+
+def _vec(b, n=3):
+    return struct.unpack_from(f"<{n}f", b) if isinstance(b, (bytes, bytearray)) and len(b) >= 4 * n else (0.0,) * n
+
+
+def _zones(e, m, schema):
+    """An entity's TriggerZones drawn as lines, in the world: [x, y, z, x, y, z, ...] (pairs of ends). The kind
+    (0xB2BEBD77): 1 a sphere (radius 0xA03FA36F, centre 0xDF0DFFEF), 3 a box (centre 0x4530124B, half sizes
+    0xB52A1080), 4 a slice of a cylinder (radius 0x1F981F05, angle 0x5053BCFA about the entity's forward, half height
+    0x98DFA0E4, centre 0xDF0DFFEF); all in the entity's frame (its GlobalMatrix). Checked against the bounding
+    volumes (handoff §30)."""
+    import math
+
+    def world(x, y, z):
+        return (m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13],
+                m[2] * x + m[6] * y + m[10] * z + m[14])
+
+    out = []
+
+    def seg(a, b):
+        out.extend(round(v, 2) for v in (*world(*a), *world(*b)))
+
+    def ring(c, r, axes, start=0.0, sweep=2 * math.pi, n=32):
+        pts = []
+        for k in range(n + 1):
+            t = start + sweep * k / n
+            u, v = math.cos(t) * r, math.sin(t) * r
+            pts.append(tuple(c[i] + u * axes[0][i] + v * axes[1][i] for i in range(3)))
+        for a, b in zip(pts, pts[1:]):
+            seg(a, b)
+        return pts
+
+    X, Y, Z = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+    for z in _own(e, schema):
+        if schema.name_of(z.type_hash) != "TriggerZone":
+            continue
+        kind = struct.unpack("<I", z.fields[ZONE_KIND])[0] if isinstance(z.fields.get(ZONE_KIND), (bytes, bytearray)) else 0
+        if kind == 1:
+            c, r = _vec(z.fields.get(SPHERE_AT)), _vec(z.fields.get(SPHERE_R), 1)[0]
+            if r > 0:
+                ring(c, r, (X, Y))
+                ring(c, r, (X, Z))
+                ring(c, r, (Y, Z))
+        elif kind == 3:
+            c, h = _vec(z.fields.get(BOX_AT)), _vec(z.fields.get(BOX_HALF))
+            corner = lambda i, j, k: (c[0] + i * h[0], c[1] + j * h[1], c[2] + k * h[2])  # noqa: E731
+            for i in (-1, 1):
+                for j in (-1, 1):
+                    seg(corner(i, j, -1), corner(i, j, 1))
+                    seg(corner(-1, i, j), corner(1, i, j))
+                    seg(corner(i, -1, j), corner(i, 1, j))
+        elif kind == 4:
+            c, r = _vec(z.fields.get(SPHERE_AT)), _vec(z.fields.get(SECTOR_R), 1)[0]
+            ang, hh = _vec(z.fields.get(SECTOR_ANGLE), 1)[0], _vec(z.fields.get(SECTOR_HALF_H), 1)[0]
+            if r <= 0:
+                continue
+            full = ang >= 2 * math.pi - 0.01
+            start = math.pi / 2 - ang / 2
+            ends = []
+            for dz in (-hh, hh):
+                cz = (c[0], c[1], c[2] + dz)
+                pts = ring(cz, r, (X, Y), start, min(ang, 2 * math.pi))
+                ends.append((cz, pts))
+                if not full:
+                    seg(cz, pts[0])
+                    seg(cz, pts[-1])
+            (c0, p0), (c1, p1) = ends
+            for k in range(0, len(p0), 8):
+                seg(p0[k], p1[k])
+            if not full:
+                seg(p0[-1], p1[-1])
+                seg(c0, c1)
     return out
 
 
@@ -187,6 +321,9 @@ def read(path, language="Italian", log=print):
                     m = struct.unpack("<16f", m)
                     role, logic, stages = role or ("object", "", 0)
                     th = dict(name=name, record=rec.name, role=role, logic=logic, at=V._r(m[12:15]))
+                    zone = _zones(e, m, schema)
+                    if zone:
+                        th["zone"] = zone
                     if stages:
                         th["stages"] = stages
                     g = V._group(e, name, schema) if role == "coordinator" else None
@@ -227,7 +364,7 @@ def read(path, language="Italian", log=print):
             continue
         steps = [dict(d=d, kind=k.replace("MissionStep", "").replace("MissionAction", "Action: "), label=lab,
                       thing=index.get(t, -1) if t else -1, texts=tx) for d, k, lab, t, tx in m["steps"]]
-        out.append(dict(name=m["name"], group=m["group"], title=m["title"], about=m["about"],
+        out.append(dict(name=m["name"], group=m["group"], title=m["title"], about=m["about"], place=m["place"], reward=m["reward"], working=m["working"],
                         records=sorted(m["records"]), steps=steps, things=mine))
     log(f"missions of {os.path.basename(path)}: {len(out)} of {len(all_missions)}, {len(things)} pieces "
         f"({time.time() - t0:.0f} s)")

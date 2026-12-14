@@ -58,6 +58,10 @@ void App::load_missions() {
                     t.who += (t.who.empty() ? "" : ", ") + std::to_string(k.get<int>()) + " " + who;
             if (j.contains("places")) for (auto& p : j["places"]) t.places.push_back(v3(p));
             if (j.contains("path")) for (auto& p : j["path"]) t.path.push_back(v3(p));
+            if (j.contains("zone")) {                    // (pairs of ends: the zone's outline, missionview._zones)
+                const auto& z = j["zone"];
+                for (size_t k = 0; k + 2 < z.size(); k += 3) t.zone.push_back(V3(z[k].get<float>(), z[k + 1].get<float>(), z[k + 2].get<float>()));
+            }
             missionv.things.push_back(std::move(t));
         }
         for (auto& j : r["missions"]) {
@@ -66,6 +70,9 @@ void App::load_missions() {
             m.group = j.value("group", std::string());
             m.title = j.value("title", std::string());
             m.about = j.value("about", std::string());
+            m.place = j.value("place", std::string());
+            m.working = j.value("working", std::string());
+            m.reward = j.value("reward", 0);
             for (auto& rec : j["records"]) m.records += (m.records.empty() ? "" : ", ") + rec.get<std::string>();
             for (auto& s : j["steps"]) {
                 MissionStep st;
@@ -118,14 +125,15 @@ void App::ui_missions() {                             // the window (Show > Miss
     bool open_group = false;
     for (int i = 0; i < (int)missionv.list.size(); i++) {
         auto& m = missionv.list[i];
-        if (!f.empty() && low(m.name + " " + m.title + " " + m.group).find(f) == std::string::npos) continue;
+        if (!f.empty() && low(m.name + " " + m.title + " " + m.group + " " + m.working).find(f) == std::string::npos) continue;
         if (m.group != group) {
             if (open_group) ImGui::TreePop();
             group = m.group;
             open_group = ImGui::TreeNodeEx((group.empty() ? std::string("(no group)") : group).c_str(), f.empty() ? 0 : ImGuiTreeNodeFlags_DefaultOpen);
         }
         if (!open_group) continue;
-        std::string label = (m.title.empty() ? m.name : m.title + "  (" + m.name + ")") + "##m" + std::to_string(i);
+        std::string label = (m.title.empty() ? m.name + (m.working.empty() || m.working == m.name ? "" : "  - " + m.working)
+                                             : m.title + "  (" + m.name + ")") + "##m" + std::to_string(i);
         if (ImGui::Selectable(label.c_str(), missionv.sel == i)) {
             missionv.sel = missionv.sel == i ? -1 : i;
             if (missionv.sel >= 0) mission_frame(m);
@@ -139,6 +147,11 @@ void App::ui_missions() {                             // the window (Show > Miss
         ImGui::TextColored(ImVec4(1, 0.85f, 0.3f, 1), "%s", m.title.empty() ? m.name.c_str() : m.title.c_str());
         ImGui::SameLine();
         ImGui::TextDisabled("%s, %s", m.name.c_str(), m.group.c_str());
+        if (m.title.empty() && !m.working.empty() && m.working != m.name) ImGui::TextDisabled("working name: %s", m.working.c_str());
+        if (!m.place.empty() || m.reward) {
+            std::string pr = m.place + (!m.place.empty() && m.reward ? ", " : "") + (m.reward ? "reward " + std::to_string(m.reward) + " florins" : "");
+            ImGui::TextDisabled("%s", pr.c_str());
+        }
         if (!m.about.empty()) ImGui::TextWrapped("%s", m.about.c_str());
         ImGui::TextDisabled("%d pieces in this map; records: %s", (int)m.things.size(), m.records.empty() ? "-" : m.records.c_str());
         if (ImGui::SmallButton("Show it all")) mission_frame(m);
@@ -189,6 +202,8 @@ void App::missions_lines(std::vector<LineVert>& rl) {   // the chosen mission's 
         rl.push_back({t.at + V3(0, 0, k == hot ? 12.0f : 5.0f), col});
         for (size_t q = 1; q < t.path.size(); q++) { rl.push_back({t.path[q - 1] + up, col}); rl.push_back({t.path[q] + up, col}); }
         for (V3 p : t.places) { rl.push_back({p, col}); rl.push_back({p + V3(0, 0, 2), col}); }
+        uint32_t zc = k == hot ? rgba(1, 0.55f, 0.2f, 1) : rgba(1, 0.55f, 0.2f, 0.75f);   // its zones' outline, orange
+        for (size_t q = 0; q + 1 < t.zone.size(); q += 2) { rl.push_back({t.zone[q], zc}); rl.push_back({t.zone[q + 1], zc}); }
     }
 }
 

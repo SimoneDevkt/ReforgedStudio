@@ -346,9 +346,9 @@ struct App {
     void people_draw(ImDrawList* dl);
     void ui_people_menu();
     // a Brotherhood singleplayer map's missions, read only (missions.inc)
-    struct MissionThing { std::string name, record, role, logic, who; V3 at; int stages = 0; std::vector<V3> places, path; };
+    struct MissionThing { std::string name, record, role, logic, who; V3 at; int stages = 0; std::vector<V3> places, path, zone; };
     struct MissionStep { int d = 0, thing = -1; std::string kind, label, texts; };
-    struct MissionInfo { std::string name, group, title, about, records; std::vector<MissionStep> steps; std::vector<int> things; };
+    struct MissionInfo { std::string name, group, title, about, place, working, records; int reward = 0; std::vector<MissionStep> steps; std::vector<int> things; };
     struct MissionView {
         bool open = false, loaded = false, loading = false; std::string error;
         std::vector<MissionInfo> list; std::vector<MissionThing> things; int sel = -1, hover_step = -1; char filter[96] = "";
