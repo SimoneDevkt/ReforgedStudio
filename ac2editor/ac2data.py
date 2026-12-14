@@ -35,7 +35,7 @@ from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 5
+AC2_CACHE_VERSION = 6
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -361,6 +361,21 @@ def _parse_components(buf):
     return visual, shapes, comps
 
 
+def _other_visuals(buf):
+    """What the Visual components after the first name, those switched on: an entity may have several - a tree its
+    foliage (a RealTreeMesh, not read) and its trunk, a fountain its jet and its basin, a garden its beds."""
+    out = []
+    vp = buf.find(B_VISUAL)
+    vp = buf.find(B_VISUAL, vp + 4) if vp >= 0 else -1
+    while vp >= 0:
+        if vp + 11 <= len(buf) and buf[vp + 4] != 0 and buf[vp + 5] == 1:
+            oid = struct.unpack_from("<I", buf, vp + 7)[0]
+            if oid and _uid_bytes(oid) not in out:
+                out.append(_uid_bytes(oid))
+        vp = buf.find(B_VISUAL, vp + 4)
+    return out
+
+
 def _parse_entity(oid, name, body, rec_name, group=None, mat_off=10):
     if len(body) < mat_off + 64 or body[:2] != UID_MARK:
         return None
@@ -368,7 +383,8 @@ def _parse_entity(oid, name, body, rec_name, group=None, mat_off=10):
     if not _plausible_matrix(m):
         return None
     visual, shapes, comps = _parse_components(body[mat_off + 64:])
-    return Entity(name, _uid_bytes(oid), m, None, visual, shapes, comps, group=group, record=rec_name, layer=None)
+    return Entity(name, _uid_bytes(oid), m, None, visual, shapes, comps, group=group, record=rec_name, layer=None,
+                  more=_other_visuals(body[mat_off + 64:]))
 
 
 def _parse_entity_group(oid, name, body, rec_name, mat_off=10):
@@ -399,13 +415,15 @@ def _parse_entity_group(oid, name, body, rec_name, mat_off=10):
 
     head_end = starts[0][0] if starts else len(body)
     h_vis, h_shapes, h_comps = _parse_components(body[mat_off + 64:head_end])
-    out.append(Entity(name, _uid_bytes(oid), m, None, h_vis, h_shapes, h_comps, group=None, record=rec_name, layer=None))
+    out.append(Entity(name, _uid_bytes(oid), m, None, h_vis, h_shapes, h_comps, group=None, record=rec_name, layer=None,
+                      more=_other_visuals(body[mat_off + 64:head_end])))
 
     for idx, (s_off, c_oid, cm) in enumerate(starts):
         e_off = starts[idx + 1][0] if idx + 1 < len(starts) else len(body)
         c_vis, c_shapes, c_comps = _parse_components(body[s_off + mat_off + 64:e_off])
         out.append(Entity(f"{name}/{idx}", _uid_bytes(c_oid), cm, None, c_vis, c_shapes, c_comps,
-                          group=name, record=rec_name, layer=None))
+                          group=name, record=rec_name, layer=None,
+                          more=_other_visuals(body[s_off + mat_off + 64:e_off])))
     return out
 
 
@@ -780,11 +798,19 @@ def load(archive, use_cache=True, log=print, layout=None):
     used = set()
     for e in md.entities:
         mid = lods.get(e.visual, e.visual)
+        more = [m for m in (lods.get(v, v) for v in e.more) if m in raw_meshes and m != mid]
         if mid in raw_meshes:
             e.mesh = mid
             used.add(mid)
         elif e.visual is not None:
             skip(f"visual is a {kinds.get(mid, 'object outside this archive')}")
+            if more:                                # (a tree: its foliage not read, its trunk drawn)
+                e.mesh = more.pop(0)
+                used.add(e.mesh)
+                if "VisualOff" in e.components:     # (that was the first Visual's: this one is on)
+                    e.components.remove("VisualOff")
+        e.more = list(dict.fromkeys(more))
+        used.update(e.more)
     md.meshes = {k: v for k, v in raw_meshes.items() if k in used}
     md.mesh_extra = {k: v for k, v in md.mesh_extra.items() if k in used}
 
