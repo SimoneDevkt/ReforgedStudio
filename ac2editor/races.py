@@ -35,8 +35,10 @@ WON, LOST = 0x4489A, 0x45E68                        # phrases: "Race won.", "DES
 FXS = (0x7D880E21, 0xD07F7894)                      # FX_Goto_Race, FX_Goto_ACR_Black
 DONE = "0x67208CB6"
 COORDINATOR = N.ac2data._h("GameplayCoordinatorComponent")
+SCENE_PART = N.ac2data._h("Scene")
 ACTIVATE, DEACTIVATE = 0, 1
-JUMP, ONWARD = 2, 9                                 # a condition's ConditionType (0: another scene launched)
+JUMP, ONWARD, TRIGGER = 2, 9, 3                     # a condition's ConditionType (0: another scene launched; 3: fires
+                                                    #  the condition's Output, a SceneOutput: a MissionStepScene waits on it)
 OWNED, PARENT, NONE, INSIDE, LINK = 0, 2, 3, 4, 5   # a Ptr's status
 
 
@@ -268,6 +270,23 @@ class _Scene:
         o.fields["0x8DAC7A8F"] = o.fields["0xB1A145D6"] = f32(seconds)
         return o
 
+    def output(self, scene_output, seconds, start, end):
+        """When a condition holds (an always-true one: `seconds` after `start`), fires one of the scene's SceneOutputs:
+        a Mission of the game's own (its MissionStepScene, natives.py) waits on it - done or failed (handoff §46)."""
+        o = self._condition(self.clip((N.HOME, FAIL, "AlwaysTrueConditionClip", 0), start, end), None, True)
+        o.fields["0x9BA7A3A1"] = u32(TRIGGER)
+        o.fields["0x8DAC7A8F"] = o.fields["0xB1A145D6"] = f32(seconds)
+        o.fields["Output"] = Ptr(PARENT, scene_output, None)
+        return o
+
+    def new_output(self):
+        """One more SceneOutput in the scene (the template's own is the first) -> its id."""
+        lst = self.part.fields["0xC3C896C0"]
+        p = clone(lst[0])
+        p.obj.id = self.fresh()
+        lst.append(p)
+        return p.obj.id
+
     def countdown(self, seconds, start, end):
         """The timer on screen, going down (the combat's: the races' VRMissionTimerClip always goes up)."""
         o = self.clip((N.HOME, ABORT, "TimerClip"), start, end)
@@ -342,7 +361,7 @@ class Copier:
         self.fresh, self.world = fresh_ids(image, base, taken)
         self.stock_world = C.id_bytes(C.uid(worlds.read(N._stock(N.BASE)).obj))
         self.nothing = self.stock.tree(BLOCK, POINT).obj.fields["ResetData"]
-        self.rows, self.active, self.outside = {}, [], set()
+        self.rows, self.active, self.outside, self.pending = {}, [], set(), []
 
     def renew(self, o, more=None):
         """An object's own ids (and those inside it) new."""
@@ -367,9 +386,12 @@ class Copier:
         m = [c, s, 0, 0, 0.0 - s, c, 0, 0, 0, 0, 1.0, 0, *(float(v) for v in at), 1.0]     # (0.0 - s: never -0.0)
         tree.obj.fields["GlobalMatrix"] = struct.pack("<16f", *m)
 
-    def add(self, tree, name, kind=N.ac2data.T_ENTITY, active=True):
+    def add(self, tree, name, kind=N.ac2data.T_ENTITY, active=True, defer=False):
         i = C.uid(tree.obj)
-        self.rows[i] = (C.root_bytes(kind, name, self.codec.encode(tree)), 0xFFFF)
+        if defer:                                          # (a scene: encoded at commit, after `exclusive` adds its clips)
+            self.pending.append((i, kind, name, tree))
+        else:
+            self.rows[i] = (C.root_bytes(kind, name, self.codec.encode(tree)), 0xFFFF)
         if active:
             self.active.append(i)
         return i
@@ -382,6 +404,9 @@ class Copier:
 
     def commit(self, log, what):
         """The gathered rows into the HOME cell, the records they name copied from the VR room."""
+        for i, kind, name, tree in self.pending:
+            self.rows[i] = (C.root_bytes(kind, name, self.codec.encode(tree)), 0xFFFF)
+        self.pending = []
         home = _home(self.image)
         record = C.unpack(bytes(self.image.files[home].payload))
         have = C.row_bytes(record[1], record[2])
@@ -392,16 +417,20 @@ class Copier:
         if missing:                                         # (the room names them, Rome has them: the captain...)
             from . import rome
             rome.copy(self.image, missing, log=log)
-        log(what)
+        if what:
+            log(what)
 
 
-def apply(image, base, spec, taken, log=print, script=_script):
-    """Add races to a new map (settings' list), those of an earlier build taken out."""
+def apply(image, base, spec, taken, log=print, script=_script, cp=None, gates=None, commit=True):
+    """Add races to a new map (settings' list), those of an earlier build taken out. `cp` (a Copier) and `commit`
+    let another module (kills) build with the same one and wire the missions' exclusivity before committing;
+    `gates` (a list) gets what `exclusive` needs of each race."""
     races = settings(spec)
     if not races:
         return 0
     clear(image)
-    cp = Copier(image, base, taken)
+    if cp is None:
+        cp = Copier(image, base, taken)
     codec, schema, stock, fresh, world = cp.codec, cp.schema, cp.stock, cp.fresh, cp.world
     mine, place, add, rows = cp.mine, cp.place, cp.add, cp.rows
 
@@ -458,14 +487,46 @@ def apply(image, base, spec, taken, log=print, script=_script):
         script(scene, race_spec, start, race, zones)
         for k, s in enumerate(scenes):
             s.part.fields["Active"] = b"\0" if k else b"\1"          # (the first one runs by itself)
-            add(s.tree, f"Studio_RaceScene_{n}_{k + 1}")
+            add(s.tree, f"Studio_RaceScene_{n}_{k + 1}", defer=True)
+        if gates is not None and scenes:                             # (what `exclusive` needs: start and stage ranges)
+            won, lost = len(race_spec["points"]) + 2, len(race_spec["points"]) + 3
+            gates.append(dict(kind="race", start=start.obj.id, scene=scenes[0].tree.obj.id,
+                              hide=[(scenes[0], 1, 2)],
+                              restore=[(scenes[0], won, won + 1), (scenes[0], lost, lost + 1)]))
 
     for fx in FXS:
         lights, models = stock.needs(LIGHTS, fx)
         rows.update({i: (b, 0xFFFF) for i, b in lights.items()})
         cp.outside |= models
-    cp.commit(log, f"races: {len(races)} added")
+    what = f"races: {len(races)} added"
+    if commit:
+        cp.commit(log, what)
+    else:
+        log(what)
     return len(races)
+
+
+def exclusive(gates, log=print):
+    """The missions of a map are exclusive, as the game's own (handoff §47): while one runs, the others' start points
+    hide (their start coordinator off) and their start scenes stop (so their zones can't start them); at its end those
+    scenes are launched again from stage 0, which turns their start markers back on."""
+    n_clips = 0
+    for m in gates:
+        for n in gates:
+            if n is m:
+                continue
+            for sc, lo, hi in m["hide"]:
+                sc.activate(sc.entity(n["start"]), False, lo, hi)           # (the start's coordinator: marker off)
+                o = sc.activate(sc.entity(n["scene"]), False, lo, hi)       # (its start scene: no longer listening)
+                obj(o.fields["Action"]).fields["0xEAFA0DDF"] = [u32(SCENE_PART)]
+                n_clips += 2
+            for sc, lo, hi in m["restore"]:
+                o = sc.activate(sc.entity(n["scene"]), True, lo, hi)        # (launched again: stage 0, marker on)
+                obj(o.fields["Action"]).fields["0xEAFA0DDF"] = [u32(SCENE_PART)]
+                n_clips += 1
+    if log:
+        log(f"missions: {len(gates)} exclusive, {n_clips} start/stop clips")
+    return n_clips
 
 
 def _home(image):

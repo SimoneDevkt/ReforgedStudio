@@ -1863,11 +1863,18 @@ def build(req, log=print, out_root=None, stock=None):
                                 keep=standing)
         report.append(f"crowd: {segments} linked route segments" + (", navigation rebuilt" if rebuild_nav else ""))
 
+    mission_gates = []                          # (what makes the missions exclusive: races.exclusive, handoff §47)
+    mcp = races.Copier(img, new, taken) if (race_specs or kill_specs) else None
     if race_specs:
-        races.apply(img, new, race_specs, taken, log=log)
+        races.apply(img, new, race_specs, taken, log=log, cp=mcp, gates=mission_gates, commit=False)
     native_missions = []                        # (kills of the game's own: DataPC.forge's, at install - natives.py)
     if kill_specs:
-        kills.apply(img, new, kill_specs, taken, log=log, natives_out=native_missions)
+        kills.apply(img, new, kill_specs, taken, log=log, natives_out=native_missions, cp=mcp, gates=mission_gates,
+                    commit=False)
+    if mission_gates:
+        races.exclusive(mission_gates, log=log)
+    if mcp is not None:
+        mcp.commit(log, "")
     if guard_specs:
         guards.apply(img, new, guard_specs, taken, log=log)
     if people_specs:

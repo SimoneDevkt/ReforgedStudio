@@ -11,13 +11,18 @@ A Mission of ours is a copy of Rome's CMM01 ("RED-HANDED"), in DataPC's "Assassi
     Intro (0xD639250B)        one MissionStepCoordinator on the map's start: it never ends by itself, so the mission
                               stays Available; the map's scene ends the group (ChangeMissionStepStateClip, Action 0)
                               when Ezio walks into the start's zone -> the briefing
-    Body (0xD60C6719)         one MissionStepCoordinator on the map's GcLKillTarget; the scene ends the group when the
-                              targets are dead -> the mission is completed (the game's synchronization)
+    Body (0xD60C6719)         one MissionStepScene on the map's kill scene: its done SceneOutput (the scene's own; fired by
+                              a condition when the targets are dead) ends the step -> the mission is completed (the
+                              game's synchronization); its failed SceneOutput (a second output, fired on the time
+                              over) fails the step -> the mission fails (handoff §46). An older map's Body (a
+                              MissionStepCoordinator on the GcLKillTarget) stays as it was: one with "kill" and no
+                              "scene" in its sidecar.
     0x5CF304CE/0xAF4A40C4     the Intro's and Body's DataLayers: none; 0xEA9CE045 (CMM01's portal in Rome): none
     0x13049267                1: it can be declined (0: only Accept); Constraints: none; action packs emptied
-in a group of ours (a copy of FIGHT CLUB, which has no conditions) at the end of the MissionRoot. Its card (what
-the briefing shows) is a copy of one of the game's CrowdMissionSliceInfo ("Game Bootstrap Settings") naming it, in
-the SECRET LOCATIONS list. Its states: 1 Locked, 3 Available, 5 InProgress, 6 Completed.
+in a group of ours (a copy of ContextualTutorials_Rome: no real conditions, always open) at the end of the
+MissionRoot. Its card (what the briefing shows) is a copy of one of the game's CrowdMissionSliceInfo ("Game
+Bootstrap Settings") naming it, in the SECRET LOCATIONS list. Its states: 1 Locked, 3 Available, 5 InProgress,
+6 Completed, 7 Failed.
 
 Ids: a map's missions take its own high half (the base of its ids) from 0xF000, 0x100 apiece; the shared group
 0xFFF0 of the first map's base.
@@ -34,7 +39,9 @@ from ac3editor import duplicate
 DATAPC = "DataPC.forge"
 MISSIONS_RECORD, CARDS_RECORD = "AssassinsCreed2_Rome", "Game Bootstrap Settings"
 TEMPLATE = 0x2B72E475                               # CMM01
-FREE_GROUP = "FIGHT CLUB"                           # (a group with no conditions: always open)
+FREE_GROUP = "ContextualTutorials_Rome"            # (a group always open - its condition names mission 0, as FIGHT
+                                                    #  CLUB's did; not a guild's, trying to drop the "Complete 10 Guild
+                                                    #  Challenges." line shown after CMM01's completion - handoff §46)
 CARD_LIST = 0x6555BDB1                              # SECRET LOCATIONS
 DEFAULT_CARD = 0x6F7DCC9B                           # CMM01's own: "RED-HANDED"
 WORLD, MISSIONS, GROUPS, CARD_ITEMS = "0x9F9CE485", "Missions", "0x5E11C412", "0x24988E36"
@@ -129,6 +136,20 @@ def _point(step, ids, schema):
     return step
 
 
+def _scene_point(step, ids, schema):
+    """A MissionStepScene made to name a map's scene: the scene's entity and Scene, and its done and failed
+    SceneOutputs (handoff §46: the scene fires them when the targets are dead / the time is over)."""
+    o = R.obj(step)
+    o.fields["0xD812AF76"] = b"Body"
+    o.fields["0x02564067"].id = _b(ids["entity"])
+    o.fields["0x91737F59"].id = _b(ids["scene"])
+    o.fields["0xE6843DD8"].id = _b(ids["done"])
+    o.fields["0xB6D6A7EE"].id = _b(ids["fail"])
+    o.fields["0xD9F63944"] = []
+    o.fields["0x640F653C"].id = b"\0\0\0\0"
+    return step
+
+
 def _b(v):
     return v if isinstance(v, (bytes, bytearray)) else C.id_bytes(int(v, 16) if isinstance(v, str) else v)
 
@@ -145,11 +166,18 @@ def _mission(codec, schema, base, k, info, world, group):
     cond.fields[CONDITION_LIST] = [c for c in cond.fields[CONDITION_LIST]
                                    if schema.name_of(R.obj(c).type_hash) == "MissionExclusiveCondition"]
     model = clone(R.obj(t.fields[INTRO]).fields["Steps"][0])
+    scene_model = clone(next(s for g in R.objects(t) for s in g.fields.get("Steps") or []
+                             if schema.name_of(R.obj(s).type_hash) == "MissionStepScene"))
     for key, target in ((INTRO, info["start"]), (BODY, info["kill"])):
         g = R.obj(t.fields[key])
         for kk, v in list(g.fields.items()):
             if isinstance(v, list):
                 g.fields[kk] = []
+        if key == BODY and info.get("scene"):        # (a MissionStepScene on the map's kill scene: done / failed outputs)
+            step = clone(scene_model)
+            _renew(R.obj(step), fresh)
+            g.fields["Steps"] = [_scene_point(step, info["scene"], schema)]
+            continue
         step = clone(model)
         if key == BODY:
             _renew(R.obj(step), fresh)

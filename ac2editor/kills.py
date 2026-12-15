@@ -17,7 +17,14 @@ Tried in the game (14 December 2026, handoff §34). A mission is a start ("go th
                 it starts, so it can't be the one that brings them in; stage k waits for target k+1's death
                 (DeathConditionClip), then won; a countdown and lost; both on to an empty last stage (a stage that
                 doesn't jump passes on into the next one: won into lost). With "notoriety", alert.NOTORIETY's clip
-                over the mission's stages: Ezio notorious while it runs
+                over the mission's stages: Ezio notorious while it runs. Two SceneOutputs: a condition of type 3 fires
+                the done one on "won" and the failed one on "lost" - a Mission of the game's own (natives.py) has a
+                MissionStepScene on this scene that completes / fails on them (handoff §46). Without a Mission, 5 s
+                after "won" or "lost" the start's scene is launched again: the mission starts over
+    scene C     only for a Mission of the game's own: its end. The Body's MissionStepScene turns scene B off when
+                its step leaves "in progress" (at the done / failed output), before B could reset anything; so B
+                turns C on at "won" / "lost", and C - 5 s later - resets the Mission (ResetMissionClip), launches the
+                start's scene again and turns itself off (handoff §47)
 
 Names of the fields, from AC2's program: 0xBF4C2013 ContextID (the room's, kept), 0x11234C04 AliasID, 0x0EA1C978 the
 entity that names them, 0xB696E194 a SceneReferencingSource's ReferencingSpecifications, 0x5F768715 a condition clip's
@@ -130,7 +137,8 @@ IN_PROGRESS = 5                                     # (a Mission's state once ac
 def _mission(cp, n, spec, native=None):
     """One kill mission. `native` {mission, intro, body (ids), ender (a ChangeMissionStepStateClip to copy)}: the game's
     mission of ours (in DataPC.forge) runs it - Ezio in the start's zone ends its Intro (its briefing, Accept /
-    Decline), it in progress turns the targets on, them dead ends its Body. -> the kill coordinator's ids."""
+    Decline), it in progress turns the targets on, them dead ends its Body, the time over fails it. -> the kill's,
+    the start's and the scene's ids (the scene: the Body's MissionStepScene waits on its done and failed SceneOutputs)."""
     stock, schema, fresh = cp.stock, cp.schema, cp.fresh
     world = C.id_bytes(cp.world)
 
@@ -185,8 +193,25 @@ def _mission(cp, n, spec, native=None):
     won, lost = count + 1, count + 2
     keep = {C.id_bytes(i): b"\0\0\0\0" for i in (0xDB9DFF7B, 0xDB9DFF82, 0x7F456ECF)}
     tree_a, tree_b = cp.mine(stock.tree(N.HOME, R.SCENE), keep), cp.mine(stock.tree(N.HOME, R.SCENE), keep)
-    a = R._Scene(stock, schema, fresh, tree_a, 3 if native else 2, world)
-    b = R._Scene(stock, schema, fresh, tree_b, count + 3, world)
+    a = R._Scene(stock, schema, fresh, tree_a, 4 if native else 3, world)
+    b = R._Scene(stock, schema, fresh, tree_b, count + 6, world)
+    done_out = next(o for o in R.objects(tree_b.obj) if schema.name_of(o.type_hash) == "SceneOutput").id
+    fail_out = b.new_output() if native else None     # (the mission's Body waits on these: done / failed)
+    tree_c = None
+    if native:                                       # (a scene of its own for the end: the mission's Body is a
+        tree_c = cp.mine(stock.tree(N.HOME, R.SCENE), keep)   #  MissionStepScene on scene B, and when its step leaves
+        c = R._Scene(stock, schema, fresh, tree_c, 4, world)   #  "in progress" it turns scene B off before B could reset)
+        c.after(5, 0, 1, then=1)
+        reset = c.clip((N.HOME, "Scene_Complete_VRT_Nav_Basic", "ResetMissionClip", 0), 1, 2)
+        R.obj(reset.fields["ActionResetMission"]).fields["Mission"].id = native["mission"]
+        c.after(0.5, 1, 2, then=2)
+        on = c.activate(c.entity(tree_a.obj.id), True, 2, 3)
+        R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        c.after(0.2, 2, 3, then=3)
+        soff = c.activate(c.entity(tree_c.obj.id), False, 3, 4)
+        R.obj(soff.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        c.part.fields["Active"] = b"\0"
+        cp.add(tree_c, f"{PREFIX}_{n}_SceneEnd", defer=True)
 
     start_actor = a.entity(start.obj.id)
     a.activate(start_actor, True, 0, 1)
@@ -202,7 +227,10 @@ def _mission(cp, n, spec, native=None):
     for t in guards:
         a.activate(a.entity(t.obj.id), True, go, go + 1)
     a.activate(a.entity(kill.obj.id), True, go, go + 1)
-    on = a.activate(a.entity(tree_b.obj.id), True, go, go + 1)
+    off = a.activate(a.entity(tree_b.obj.id), False, go, go + 1)     # (a scene that ran to its end restarts only after a
+    R.obj(off.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]    #  stop: off now, on a stage later)
+    a.after(0.1, go, go + 1, then=go + 1)
+    on = a.activate(a.entity(tree_b.obj.id), True, go + 1, go + 2)
     R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
 
     npc_model = next(o for o in R.objects(stock.tree(N.HOME, ACTORS).obj) if schema.name_of(o.type_hash) == "NPCActor")
@@ -221,6 +249,7 @@ def _mission(cp, n, spec, native=None):
 
     kill_actor = b.entity(kill.obj.id)
     target_actors = [b.entity(t.obj.id) for t in guards]
+    end_actor = b.entity(tree_c.obj.id) if native else None
     b.message(GO if count > 1 else GO_ONE, 4, 0, won)
     if spec["notoriety"]:                            # (Ezio notorious while the mission runs)
         b.clip(alert.NOTORIETY, 0, won)
@@ -231,19 +260,40 @@ def _mission(cp, n, spec, native=None):
         o = b._condition(b.clip((N.HOME, DEATHS, "DeathConditionClip"), k, k + 1), None, True)
         o.fields[WATCHED] = [Ptr(R.PARENT, x.id, None)]
     b.after(0.1, count, won, then=won)
-    if native:                                       # (won: the game's mission's Body ended - it is completed)
-        _step_clip(b, native["ender"], native["mission"], native["body"], won, won + 1)
+    if native:                                       # (the game's mission's Body is a MissionStepScene on this scene:
+        b.output(done_out, 0.1, won, won + 1)         #  the done output ends it, the failed one - the time over - fails it)
+        b.output(fail_out, 0.05, lost, lost + 1)
     for stage, text in ((won, spec["won"]), (lost, spec["lost"])):
         b.activate(kill_actor, False, stage, stage + 1)
         for t in target_actors:
             b.activate(t, False, stage, stage + 1)
+        off = b.activate(b.entity(tree_a.obj.id), False, stage, stage + 1)      # (the start's scene stopped now: it
+        R.obj(off.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]  #  settles, then is launched again)
+        if native:                                    # (the end scene: when the game's step leaves "in progress" at the
+            end_on = b.activate(end_actor, True, stage, stage + 1)              #  done / failed output it turns this
+            R.obj(end_on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]   #  scene off - the end scene lasts)
         b.message(text, 4, stage, stage + 1)
-        b.after(5, stage, stage + 1, then=lost + 1)
+        if not native:
+            b.after(5, stage, stage + 1, then=lost + 1)
+    if not native:
+        end1, end2, end3 = lost + 1, lost + 2, lost + 3    # (5 s after the end: own start scene launched again - from
+        b.after(0.5, end1, end2, then=end2)               #  stage 0, its marker back on; this scene then put off, so
+        on = b.activate(b.entity(tree_a.obj.id), True, end2, end3)              #  the next launch starts it cleanly)
+        R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        b.after(0.2, end2, end3, then=end3)
+        soff = b.activate(b.entity(tree_b.obj.id), False, end3, end3 + 1)
+        R.obj(soff.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        restore = [(b, end1, end2)]
+    else:
+        restore = [(c, 1, 2)]                              # (the end scene: at its stage 1, 5 s after the end)
     a.part.fields["Active"] = b"\1"
     b.part.fields["Active"] = b"\0"
-    cp.add(tree_a, f"{PREFIX}_{n}_SceneStart")
-    cp.add(tree_b, f"{PREFIX}_{n}_Scene")
-    return dict(kill=_coordinator_ids(kill), start=_coordinator_ids(start))
+    cp.add(tree_a, f"{PREFIX}_{n}_SceneStart", defer=True)       # (encoded at commit: `exclusive` adds clips to them)
+    cp.add(tree_b, f"{PREFIX}_{n}_Scene", defer=True)
+    return dict(kill=_coordinator_ids(kill), start=_coordinator_ids(start),
+                body=dict(entity=tree_b.obj.id, scene=b.part.id, done=done_out, fail=fail_out),
+                gate=dict(kind="kill", start=start.obj.id, scene=tree_a.obj.id,
+                          hide=[(a, go, go + 1)], restore=restore))
 
 
 def _coordinator_ids(tree):
@@ -270,14 +320,16 @@ def _ender(cp):
     return next(o for o in R.objects(rome.tree(*ENDER).obj) if cp.schema.name_of(o.type_hash) == "ChangeMissionStepStateClip")
 
 
-def apply(image, base, spec, taken, log=print, natives_out=None):
+def apply(image, base, spec, taken, log=print, natives_out=None, cp=None, gates=None, commit=True):
     """Add kill missions to a new map (settings' list), those of an earlier build taken out. `natives_out` (a list)
-    gets what each mission of the game's own needs in DataPC.forge (natives.py)."""
+    gets what each mission of the game's own needs in DataPC.forge (natives.py). `cp` (a Copier), `commit` and `gates`
+    as races.apply: the same Copier as the races, and what `races.exclusive` needs of each kill."""
     missions = settings(spec)
     if not missions:
         return 0
     clear(image)
-    cp = R.Copier(image, base, taken)
+    if cp is None:
+        cp = R.Copier(image, base, taken)
     ender = _ender(cp) if any(m["native"] for m in missions) else None
     k = 0
     for n, mission in enumerate(missions, 1):
@@ -286,10 +338,13 @@ def apply(image, base, spec, taken, log=print, natives_out=None):
             from . import natives
             native = dict(natives.plan(base, k, cp.codec), ender=ender)
         ids = _mission(cp, n, mission, native=native)
+        if gates is not None:
+            gates.append(ids["gate"])
         if mission["native"]:
             if natives_out is not None:
                 natives_out.append(dict(index=k, card=mission["native"]["card"], decline=mission["native"]["decline"],
-                                        start=natives._hex(ids["start"]), kill=natives._hex(ids["kill"])))
+                                        start=natives._hex(ids["start"]), kill=natives._hex(ids["kill"]),
+                                        scene=natives._hex(ids["body"])))
             k += 1
     for soldier in dict.fromkeys(t["type"] for m in missions for t in m["targets"]):
         G.ready(cp, soldier, f"{PREFIX}Ready_{soldier}")
@@ -298,8 +353,12 @@ def apply(image, base, spec, taken, log=print, natives_out=None):
         cp.rows.update({i: (b, 0xFFFF) for i, b in lights.items()})
         cp.outside |= models
     walking = sum(bool(t["path"]) for m in missions for t in m["targets"])
-    cp.commit(log, f"kill missions: {len(missions)} added, {sum(len(m['points']) for m in missions)} targets"
-                   f" ({walking} walking)")
+    what = (f"kill missions: {len(missions)} added, {sum(len(m['points']) for m in missions)} targets"
+            f" ({walking} walking)")
+    if commit:
+        cp.commit(log, what)
+    else:
+        log(what)
     return len(missions)
 
 
@@ -321,6 +380,8 @@ def verify(path, spec):
     have = {N.templates.record_key(sf) for sf in image.files}
     for n, m in enumerate(missions, 1):
         want = {f"{PREFIX}_{n}", f"{PREFIX}_{n}_Start", f"{PREFIX}_{n}_SceneStart", f"{PREFIX}_{n}_Scene"}
+        if m["native"]:
+            want.add(f"{PREFIX}_{n}_SceneEnd")
         for k, t in enumerate(m["targets"], 1):
             want |= {f"{PREFIX}Ready_{t['type']}", f"{PREFIX}_{n}_WalkPatrol_{k}" if t["path"] else f"{PREFIX}_{n}_Target_{k:02d}"}
             if G.TYPES[t["type"]][0] not in have:
