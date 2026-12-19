@@ -159,7 +159,7 @@ With the singleplayer folder set:
     between which points.
 * **A race on a new Brotherhood map**: in **Map**, **+ New race**, then click the ground: first the start, then the
   points to run through, in order; **Enter** ends. In the game, walking into the start begins the countdown and shows
-  the points one at a time; reach the last one in time to win. Won or lost, 5 seconds later the start is back. While
+  the points one at a time; reach the last one in time to win. Won or lost, the start is back at once. While
   a mission (a race or a kill) runs, the other missions' start points are hidden and their zones do nothing; they come
   back when it ends.
   - In the viewport, drag the points to move them; drag a small point between two to add one; **Delete** removes the
@@ -169,8 +169,8 @@ With the singleplayer folder set:
 * **A kill mission on a new Brotherhood map**: in **Map**, under *Missions*, **+ New kill**, then click the ground: first
   the start, then where the targets are (1 to 8); **Enter** ends. In the game, walking into the start brings the
   targets in (marked on the map and counted on screen), shows "Kill the targets." and starts the countdown; kill them
-  all in time to win; 5 seconds after winning or losing it starts over from the start (the targets come back as they
-  first did).
+  all in time to win; a moment after winning or losing the start is back (the mission can be taken again and the
+  targets come back as they first did).
   - **Targets**: the list of the mission's targets; pick one (or click it in the viewport) to set its **Soldier** (the
     guards' kinds) and whether it stands or walks: **+ Walk** then click the points it walks after its own place, in
     order (**Enter** ends; to walk a round, put the last point on its place); **Stand still** takes the walk away.
@@ -180,8 +180,10 @@ With the singleplayer folder set:
     one of the game's mission cards (**Popup**: its title, text and image, in the game's language) with **Accept** and,
     if **Can be declined** is on, **Decline** (declining reloads the map) - and killing the targets ends it with the
     game's synchronization; if the time runs out the mission fails (the game's failure, not just the message).
-    5 seconds after winning or failing, the game's mission is reset so it can be taken again and its start point is
-    back.
+    Right after winning the game's mission is reset so it can be taken again and its start point is back; after a
+    failure and its retry (or a respawn) the mission starts again at once, with no start point showing; **Restart**
+    in the pause menu restarts it the same way, **Abandon** leaves it and brings its start point back (the spawned
+    target is still left in the map by Abandon: its cleanup is not working yet).
     Installing the map also makes the game's mission list (DataPC.forge, one file for every
     map) again from its original, with every installed map's missions; putting a map back takes its missions out.
   - **Notoriety at maximum while it runs**: from the moment Ezio walks into the start until the mission ends, he is
