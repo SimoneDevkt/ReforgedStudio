@@ -6,6 +6,7 @@
 #pragma once
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "json.hpp"
 #include "math3d.h"
@@ -45,7 +46,10 @@ struct MsView {                          // the engine's mapsettings.read (+ pre
 
 // the map's out-of-bounds areas and gameplay zones (engine spawnview.boundary_data)
 struct MsArea {
-    std::string uid, name, kind;         // kind: "oob" (editable corners) or "zone" (drawn only)
+    std::string uid, name, kind;         // kind: "oob" (editable corners), "zone" (drawn only), "divider" / "territory"
+                                         // (an Artifact Assault pair's divider / outer edge: editable, both territories cut again)
+    std::string role, point;             // a zone's: "territory" (Artifact Assault, `team`'s) / "domination" (point A-C)
+    int team = 0;
     std::vector<std::string> records, modes;
     bool closed = true;
     std::vector<V3> corners;             // world x, y; z = the area's own height
@@ -55,9 +59,17 @@ struct MsArea {
 
 // a gameplay object of the map (engine gameplayview.data): its head entity, members and FX companions are
 // selected together and move as one
+struct MsRadius {                        // an objective's rule radius (engine gameplayview.RADII: the game's settings)
+    float r = 0;
+    std::string what;
+    bool main = false;                   // drawn solid and filled (else a faint dashed ring)
+};
+
 struct MsThing {
     uint32_t uid = 0;
     std::string name, kind, label, map;
+    int team = 0, hud = 0;               // artifacts / scoring zones: their team; Domination points: 1-3 (A-C)
+    std::vector<MsRadius> radii;
     std::vector<uint32_t> members, companions;
     bool move_only = false;              // artifacts, scoring zones, Domination points
 };
@@ -72,6 +84,7 @@ struct MsTemplate {                      // a stock map's hiding spot / bench / 
 struct MsGame {
     bool areas_loaded = false, areas_loading = false, things_loaded = false, things_loading = false;
     std::vector<MsArea> areas;
+    std::unordered_set<uint32_t> area_uids;          // their entities (drawn as outlines, not as wire volumes)
     std::vector<MsThing> things;
     std::unordered_map<uint32_t, int> thing_of;      // head / member / companion uid -> things index
     std::vector<MsTemplate> templates;
@@ -80,4 +93,5 @@ struct MsGame {
     bool check_busy = false;
     std::vector<std::string> errors, warnings;
     json counts = json::object();                     // mode record -> {kind label: n} after the edits
+    std::unordered_map<std::string, std::vector<std::vector<V3>>> terr_preview;   // zone uid -> pieces, as edited
 };

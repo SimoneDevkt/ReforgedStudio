@@ -919,8 +919,15 @@ def build(req, log=print, out_root=None):
     for su, per in u_placed.items():
         sp_placed.setdefault(su, {}).update(per)
         followers.discard(su)
-    b_req = req.get("boundaries") or {}
+    b_req, t_req = spawnview.split_boundaries(req.get("boundaries"))
     s_areas = spawnview.with_boundaries(areas_of(src), b_req)
+    t_polys = t_quiet = None
+    if t_req:                                          # Artifact Assault dividers moved: both territories cut again
+        try:
+            t_polys, t_quiet, t_report = spawnview.territory_polygons(src, t_req, list(pairs_of(src).values()))
+        except ValueError as e:
+            raise RuntimeError(str(e)) from None
+        report += t_report
     sp_changes = sp_final = None
     if sp_placed or u_added:
         try:
@@ -994,7 +1001,7 @@ def build(req, log=print, out_root=None):
         report.append(line)
     # (blend groups after the models: a carried building's floor - and a raised area's ground - is in place by then, so
     # its groups' slots are checked on the ground they will stand on)
-    passes = [p for p, want in (("edits", bool(edits)), ("spawns", sp_changes is not None), ("boundary", bool(b_req)),
+    passes = [p for p, want in (("edits", bool(edits)), ("spawns", sp_changes is not None), ("boundary", bool(b_req) or bool(t_req)),
                                 ("terrain", bool(carry)), ("sculpt", bool(sc_areas)),
                                 ("models", bool(carry) or bool(specs) or bool(sc_areas)),
                                 ("blend", bool(th_moves or th_removes or th_adds)),
@@ -1021,11 +1028,12 @@ def build(req, log=print, out_root=None):
                 raise RuntimeError("the spawn points didn't read back as planned (see the log)")
         elif name == "boundary":
             polys = {bytes.fromhex(h): np.asarray(c, np.float64) for h, c in b_req.items()}
-            if not boundary.rebuild(current, out, polys, log=log):
+            polys.update(t_polys or {})
+            if not boundary.rebuild(current, out, polys, log=log, quiet=t_quiet):
                 raise RuntimeError("the boundary rebuild changed more than its own records (see the log)")
             ar = areas_of(src)
-            report.append(f"{len(polys)} boundary(ies) rebuilt: " + ", ".join(
-                f"{ar[u]['name']} ({len(c)} corners, {', '.join(spawns.mode_label(r) for r in ar[u]['records'][:4])}"
+            report.append(f"{len(polys)} boundary(ies) / territory(ies) rebuilt: " + ", ".join(
+                f"{ar[u]['name']} ({len(c)} {'pieces' if isinstance(c, list) else 'corners'}, {', '.join(spawns.mode_label(r) for r in ar[u]['records'][:4])}"
                 f"{' ...' if len(ar[u]['records']) > 4 else ''})" for u, c in polys.items()))
         elif name == "terrain":
             specs += carry_ground(md, gr, src, current, out, dest, carry,

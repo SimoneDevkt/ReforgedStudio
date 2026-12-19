@@ -123,6 +123,7 @@ struct Edits {
     bool is_placed(int id) const { return is_copy(id) && cur.copies[id - scene->entities.size()].asset >= 0; }
     int asset_of(int id) const { return is_copy(id) ? cur.copies[id - scene->entities.size()].asset : -1; }
     M4& matrix(int id) { return is_copy(id) ? cur.copies[id - scene->entities.size()].matrix : cur.matrix[id]; }
+    const M4& matrix(int id) const { return is_copy(id) ? cur.copies[id - scene->entities.size()].matrix : cur.matrix[id]; }
     bool removed(int id) const { return is_copy(id) ? cur.copies[id - scene->entities.size()].removed : cur.removed[id] != 0; }
     void set_removed(int id, bool r);
     bool moved(int id) const;

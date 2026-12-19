@@ -66,8 +66,27 @@ and starting layout come from the template.
   sets the speed). Middle-drag pans, **Alt + left drag** orbits, **F** frames the selection, **Home** the whole map,
   **T** looks straight down.
 * **Show** menu: collision, climb edges, blend groups, the navmesh, crowd routes, markers, volumes, spawn labels.
-* **Game mode** (toolbar): shows one mode's objects - its spawn points (green: respawns, yellow-green: match starts),
-  its boundaries and its mode objects.
+* **Game mode** (toolbar): shows one mode as the game plays it. The game's modes come first by their players' names
+  (Artifact Assault, Domination, Manhunt, Wolfpack...), the map's other data blocks in a submenu. On an AC3
+  multiplayer map the mode shows:
+  - its **spawn points** as dots, as the singleplayer people view draws its groups: green for either team, blue for
+    team 1, red for team 2, labelled when near ("Start T1", "Respawn"), what it is under the mouse; click a dot to
+    select it (W moves, E turns);
+  - its **objectives at the rules' own size**: Artifact Assault's scoring zones and artifacts (5 m, filled, in the
+    team's colour; the 25 m jamming round them dashed), Domination's capture areas (8 m, gold, A / B / C). The radii
+    are the game's mode settings (the server's), not stored in the map;
+  - its **territories** (Artifact Assault, filled in the team's colour) and **Domination zones** (gold), its
+    out-of-bounds outline (red);
+  - a **legend** (bottom left; Show > Legend) with what each colour is and how many there are.
+* **Show > People standing** draws each blend group as a dot ("Static Drinkers x7"; click it to select and move the
+  group) and a small dot where each of its NPCs stands; **Show > People walking** the crowd routes as amber dotted
+  lanes with an arrow every 8 m the way people go (grey: a route switched off).
+* **Objectives** (artifacts, scoring zones, Domination points) have a dot too: click it and move it with W - its rings
+  and zone go with it (an artifact and its scoring zone must stay in their team's territory).
+* **Artifact Assault territories** (Map panel > Boundaries, with Artifact Assault shown): *Territories: the line between
+  the teams* and *their outer edge* are edited like an out-of-bounds outline (tick it, click a point post, drag it with
+  the gizmo; insert or remove points). Both territories are cut again as you drag (each team keeps the side its
+  artifact stands on); the build rebuilds their walls and checks them. The line must cross the outer edge twice.
 
 ### Selecting and editing
 
