@@ -25,6 +25,7 @@ Meshes and shapes that live in another archive (DataPC.forge) are not resolved y
 markers. The result is cached in <workspace>/cache/ (keyed by the archive's name, size and time).
 """
 from .workspace import WORK
+from . import skinpose
 import os
 import pickle
 import struct
@@ -56,7 +57,8 @@ from . import spcodec  # noqa: E402
 sys.modules.setdefault("codec27", spcodec)   # forgelib's spmaps readers decode with ac3codec too (spcodec.py)
 
 CACHE = os.path.join(WORK, "cache")
-CACHE_VERSION = 7                                         # (7: read with ac3codec + the exe schema)
+CACHE_VERSION = 8                                         # (7: read with ac3codec + the exe schema; 8: skinned
+                                                          #  meshes at their skeleton's rest pose - skinpose.py)
 UID_MARK = b"\x00\x01"  # a uid-bearing body starts 00 01 uid(4) type(4)
 OBJECT_HEADER = 12  # u32 type, u32 body size, u32 name length
 
@@ -74,6 +76,7 @@ class Entity:
     record: str = ""         # the archive record it came from (a Cell, the World, a game-mode DataBlock)
     layer: int | None = None  # data-layer filter index (per-mode objects), None = always there
     more: list = field(default_factory=list)  # (AC2 / ACB) the LOD0 Meshes of its other Visuals, drawn with `mesh`
+    skeleton: bytes | None = None             # its SkeletonComponent's Skeleton (a skinned mesh is posed by it)
 
 
 @dataclass
@@ -269,7 +272,7 @@ def decode_shape(fields):
 
 
 def _entity(S, name, o, group=None, record="", layer=None):
-    comps, visual, shapes = [], None, []
+    comps, visual, shapes, skeleton = [], None, [], None
     for p in o.fields.get("Components", []):
         c = _obj(p)
         if c is None:
@@ -278,6 +281,8 @@ def _entity(S, name, o, group=None, record="", layer=None):
         comps.append(cn)
         if cn == "Visual" and visual is None:
             visual = _link(c.fields.get("Object"))
+        elif cn == "SkeletonComponent" and skeleton is None:
+            skeleton = next((_link(v) for v in c.fields.values() if isinstance(v, Ref) and v.id != bytes(4)), None)
         elif cn == "InertComponent":
             rb = c.fields.get("RigidBody")
             if isinstance(rb, Obj):
@@ -285,7 +290,7 @@ def _entity(S, name, o, group=None, record="", layer=None):
                 if sid:
                     shapes.append(sid)
     m = struct.unpack("<16f", o.fields["GlobalMatrix"])
-    return Entity(name, o.id, m, None, visual, shapes, comps, group, record, layer)
+    return Entity(name, o.id, m, None, visual, shapes, comps, group, record, layer, skeleton=skeleton)
 
 
 def load(archive, use_cache=True, log=print):
@@ -303,6 +308,7 @@ def load(archive, use_cache=True, log=print):
     C = Codec(S)
     md = MapData(os.path.abspath(archive))
     lods, raw_meshes, skipped, kinds = {}, {}, {}, {}
+    skins, skeletons = {}, {}                          # skinned meshes' bindings, skeletons' rest poses
     mesh_mats, material_set, tex_sets, textures = {}, {}, {}, {}
     tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0]
                            + _TEX_TAG + "_" + identity + f"_{st.st_size}_{st.st_mtime_ns}")
@@ -327,7 +333,7 @@ def load(archive, use_cache=True, log=print):
                 if os.path.exists(path):
                     textures[body[2:6]] = (name, path)
             continue
-        if cls not in ("Entity", "EntityGroup", "Mesh", "LODSelector", "MeshShape", "Material", "TextureSet"):
+        if cls not in ("Entity", "EntityGroup", "Mesh", "LODSelector", "MeshShape", "Material", "TextureSet", "Skeleton"):
             continue
         try:
             o = C.decode(body).obj
@@ -364,6 +370,15 @@ def load(archive, use_cache=True, log=print):
                 raw_meshes[o.id] = (name,) + r
                 mats = [_link(x) for x in o.fields.get("CompiledMeshMaterials", [])]
                 md.mesh_extra[o.id] = (extra[0], extra[1], mats)
+                if o.fields.get("Bones"):
+                    try:
+                        sk = skinpose.mesh_skin(o.fields, _obj)
+                    except (KeyError, IndexError, ValueError, struct.error):
+                        sk = None
+                    if sk is not None:
+                        skins[o.id] = sk
+        elif cls == "Skeleton":
+            skeletons[o.id] = skinpose.skeleton_pose(o.fields, _obj)
         elif cls == "Material":
             material_set[o.id] = (name, _link(o.fields.get("TextureSet")))
         elif cls == "TextureSet":
@@ -380,6 +395,19 @@ def load(archive, use_cache=True, log=print):
             used.add(mid)
         elif e.visual is not None:
             skip(f"visual is a {kinds.get(lods.get(e.visual, e.visual), 'object outside this archive')}")
+    # skinned meshes where the game shows them: at their entity's skeleton's rest pose (a mesh shared by entities
+    # with other skeletons keeps the first's)
+    posed_by = {}
+    for e in md.entities:
+        if e.mesh in skins and e.skeleton in skeletons and e.mesh not in posed_by:
+            v = skinpose.posed(raw_meshes[e.mesh][1], skins[e.mesh], skeletons[e.skeleton])
+            if v is None:
+                skip("skinned mesh with bones its skeleton hasn't")
+                continue
+            posed_by[e.mesh] = e.skeleton
+            raw_meshes[e.mesh] = (raw_meshes[e.mesh][0], v) + tuple(raw_meshes[e.mesh][2:])
+        elif e.mesh in posed_by and e.skeleton != posed_by[e.mesh]:
+            skip("skinned mesh shared by entities with other skeletons")
     md.meshes = {k: v for k, v in raw_meshes.items() if k in used}
     md.mesh_extra = {k: v for k, v in md.mesh_extra.items() if k in used}
     for mid, (mname, set_id) in material_set.items():
