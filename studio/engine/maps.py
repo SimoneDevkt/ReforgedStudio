@@ -142,6 +142,11 @@ def known_maps():
         imp = []
     import backends
     extra = backends.extra_maps(title)
+    from ac3editor import mpmaps
+    for path, item in mpmaps.projects():
+        extra.append(dict(path=str(path), title=item.title, source=f"AC3MP mod {item.slot:08x}",
+                          kind="AC3", section="AC3 multiplayer mods", tag="mod",
+                          game="AC3", edition="MP", library=False))
     return extra + sorted(ported, key=lambda m: m["title"].lower()) + imp + spa + stock    # (AC1, AC2, ACB, ACR, then AC3MP)
 
 

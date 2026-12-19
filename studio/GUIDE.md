@@ -39,6 +39,24 @@ The menu bar switches between the two workspaces: **Maps** and **Characters**.
 
 ## Maps
 
+### Creating an AC3 multiplayer mod
+
+Choose **File > New map (AC3 Multiplayer)**. Give the map a unique name using up to 47 ASCII letters,
+digits, spaces, underscores or hyphens. The first character must be a letter or digit. The first time,
+select `DataPC_ACGA_FisherVillage.forge` in the Fisher Village 1.0 or Arena 1.1 package with its matching
+UI forge. Studio keeps a local blank template for future maps. The first build can take several minutes.
+
+The map opens with a 128 × 128 m floor, pedestrian paths, spawns, boundaries and mode objectives.
+Find the original under **Maps > AC3 multiplayer mods**. Use **File > Save project** for edits and reopen
+that project to continue editing. Creation exports the blank map. **Ctrl+B** exports each verified edit
+as a new package. In the **Build** panel, **Open exported package** shows the package for this session.
+
+With the game closed, copy the whole `RS_…` folder into `AC3MP_Mods` beside `AC3MP.exe` on each
+mod-enabled client. Use the same package on all clients. Add the decimal map ID shown in **Build** to
+the server's **MOD PRIVATE** playlist (40) for each new map. Rebuilds keep the ID. The server playlist
+is managed separately. The game uses the package's own world and UI archives. The preview artwork
+and starting layout come from the template.
+
 ### Opening and looking around
 
 * **Maps** (left): double-click a map. The first open of a map takes a few seconds; after that it opens at once.

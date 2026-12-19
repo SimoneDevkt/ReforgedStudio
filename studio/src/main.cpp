@@ -498,6 +498,11 @@ struct App {
         char filter[64] = "";
         std::string error;
     } newmap;
+    struct NewMpMapUI {
+        bool open = false, busy = false;
+        char name[48] = {};
+        std::string source, error;
+    } mpmap;
     // File > Import a map from another game - the other games' installs (File > Settings), their maps with an import
     // recipe; the recipe run (minutes), then the new map in the Maps list and opened
     struct ImpUI {
@@ -538,6 +543,8 @@ struct App {
     bool tg_chr = false;                              // (the test is a character build: its DataPC goes in and back)
     std::string game_exe;
     struct SceneCaps {
+        std::string package;
+        uint32_t mpworld = 0;
         std::string game = "AC3", edition = "MP", game_title = "Assassin's Creed III multiplayer";
         std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
         bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
@@ -736,6 +743,8 @@ struct App {
             if (!ok) { load_state = 4; load_error = e; status = "Couldn't open the map: " + e; return; }
             std::string cache = r["cache"], archive = r["archive"], title = r["title"];
             pending_caps = SceneCaps();
+            pending_caps.package = r.value("package", std::string());
+            pending_caps.mpworld = r.value("mpworld", 0u);
             pending_caps.game = r.value("game", std::string("AC3"));
             pending_caps.edition = r.value("edition", std::string("MP"));
             pending_caps.game_title = r.value("game_title", pending_caps.game);
@@ -875,6 +884,7 @@ struct App {
 
     void refresh_live() {
         if (!scene || workspace) return;
+        if (scene_caps.mpworld) { live_state = "Export to AC3MP_Mods"; from_release = true; return; }
         engine.request("status", {{"archive", scene->archive}}, [this](bool ok, const json& r, const std::string& e) {
             if (!ok) { live_state = "game: " + e; return; }
             from_release = r.value("from_release", true);
@@ -2102,6 +2112,10 @@ struct App {
                 show_holes = true;
             }
             status = build_ok ? "Built and checked: " + last_dest : "Built, but the read-back check failed (see Build)";
+            if (r.contains("package")) {
+                scene_caps.package = r["package"].get<std::string>();
+                status = "Exported AC3MP mod: " + scene_caps.package;
+            }
             if (tg_state == 1) tg_after_build();
         });
         return true;
@@ -2583,6 +2597,60 @@ struct App {
     }
 
     // ---- a new map
+    void mpmap_open() {
+        mpmap.open = true;
+        if (mpmap.busy) return;
+        mpmap.error.clear();
+        engine.request("mp_template", json::object(), [this](bool ok, const json& r, const std::string& e) {
+            if (!ok) mpmap.error = e;
+            else if (mpmap.source.empty()) mpmap.source = r.value("source", std::string());
+        });
+    }
+
+    void ui_mpmap() {
+        if (!mpmap.open) return;
+        ImGui::SetNextWindowSize(ImVec2(530, 335), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("New map (AC3 Multiplayer)", &mpmap.open)) { ImGui::End(); return; }
+        ImGui::TextWrapped("Start on a flat 128 x 128 m floor with spawns, pedestrians, boundaries and objectives. "
+                           "Each name gets its own map ID. Use letters A-Z, digits, spaces, underscores or hyphens.");
+        ImGui::Spacing();
+        ImGui::BeginDisabled(mpmap.busy);
+        ImGui::InputText("Map name", mpmap.name, sizeof mpmap.name);
+        ImGui::TextWrapped("Select the Fisher Village 1.0 or Arena 1.1 map forge next to its UI forge. "
+                           "Studio saves a local template after the first build.");
+        if (ImGui::Button("Choose template...")) {
+            std::string path = file_dialog(hwnd, false, "", L"AC3MP template\0DataPC_ACGA_FisherVillage.forge\0", L"forge");
+            if (!path.empty()) mpmap.source = path;
+        }
+        ImGui::TextWrapped("%s", mpmap.source.empty() ? "No template selected" : mpmap.source.c_str());
+        ImGui::Spacing();
+        ImGui::TextWrapped("Create exports a mod. Add the map ID shown in Build to the server's MOD PRIVATE playlist.");
+        ImGui::BeginDisabled(!mpmap.name[0] || mpmap.source.empty() || engine.busy() || load_state == 1 || load_state == 2);
+        if (ImGui::Button(mpmap.busy ? "Creating and checking the map..." : "Create")) {
+            mpmap.busy = true;
+            mpmap.error.clear();
+            status = "Creating AC3MP map (the first build may take a few minutes)...";
+            engine.request("new_mp_map", {{"name", std::string(mpmap.name)}, {"source", mpmap.source}},
+                           [this](bool ok, const json& r, const std::string& e) {
+                mpmap.busy = false;
+                if (!ok) { mpmap.error = e; status = "New AC3MP map: " + e; add_log(status); return; }
+                mpmap.open = false;
+                mpmap.name[0] = 0;
+                mpmap.source.clear();
+                engine.request("maps", json::object(), [this](bool loaded, const json& list, const std::string&) {
+                    if (!loaded) return;
+                    maps.clear();
+                    for (auto& m : list["maps"]) maps.push_back(map_entry_from(m));
+                });
+                open_map(r.at("dest").get<std::string>());
+            });
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        if (!mpmap.error.empty()) ImGui::TextWrapped("%s", mpmap.error.c_str());
+        ImGui::End();
+    }
+
     void newmap_open() {
         newmap.open = true;
         newmap.asked = false;
@@ -4866,6 +4934,7 @@ void App::ui() {
     ui_bare();
     ui_spa();
     ui_newmap();
+    ui_mpmap();
     ui_imp();
     ui_missions();
     save_settings();
@@ -5011,6 +5080,7 @@ void App::ui_menu() {
         if (ImGui::MenuItem("Open project...", "Ctrl+O")) open_project();
         if (is_release_tree() && ImGui::MenuItem("Settings (the game folders, workspace, Blender)...")) setup_open();
         if (ImGui::MenuItem("New map (Brotherhood)...")) newmap_open();
+        if (ImGui::MenuItem("New map (AC3 Multiplayer)...")) mpmap_open();
         if (ImGui::MenuItem("New map from a singleplayer area...")) spa_open();
         if (ImGui::MenuItem("Import a map from another game...")) imp_open();
         if (ImGui::MenuItem("Save project", "Ctrl+S", false, scene != nullptr)) save_project(false);
@@ -5068,13 +5138,13 @@ void App::ui_menu() {
     }
     if (ImGui::BeginMenu("Build")) {
         bool can_build = scene && !workspace && !map_readonly();
-        if (ImGui::MenuItem("Test in game", "F5", false, can_build && !engine.busy() && !tg_state)) test_in_game();
+        if (ImGui::MenuItem("Test in game", "F5", false, can_build && scene_caps.install && !engine.busy() && !tg_state)) test_in_game();
         if (ImGui::MenuItem("Stop testing", nullptr, false, tg_state != 0)) { tg_state = 0; status = "Stopped watching the game"; }
         ImGui::MenuItem("Put the original back when the game closes", nullptr, &tg_restore);
         ImGui::Separator();
         if (ImGui::MenuItem("Build test map", "Ctrl+B", false, can_build && !engine.busy())) build();
-        if (ImGui::MenuItem("Install into the game", nullptr, false, can_build && !last_dest.empty() && !engine.busy())) install_build();
-        if (ImGui::MenuItem("Restore the original", nullptr, false, can_build && !engine.busy())) restore_original();
+        if (ImGui::MenuItem("Install into the game", nullptr, false, can_build && scene_caps.install && !last_dest.empty() && !engine.busy())) install_build();
+        if (ImGui::MenuItem("Restore the original", nullptr, false, can_build && scene_caps.install && !engine.busy())) restore_original();
         if (map_has_ground()) {
             ImGui::Separator();
             ImGui::MenuItem("Buildings carry their ground", nullptr, &carry_ground);
@@ -5776,6 +5846,15 @@ void App::ui_project() {
                 for (auto& l : last_build.value("warnings", json::array()))
                     ImGui::TextColored(ImVec4(1, 0.75f, 0.3f, 1), "WARNING: %s", l.get<std::string>().c_str());
             }
+            if (scene_caps.mpworld) {
+                ImGui::SeparatorText("AC3MP mod");
+                ImGui::Text("Playlist 40 map ID: %u  (MpWorld %08x)", scene_caps.mpworld, scene_caps.mpworld);
+                ImGui::TextWrapped("Copy the whole package folder into AC3MP_Mods beside AC3MP.exe. "
+                                   "Ctrl+B exports your changes after verification.");
+                if (ImGui::Button("Open exported package"))
+                    ShellExecuteW(hwnd, L"open", widen(scene_caps.package).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                ImGui::TextWrapped("%s", scene_caps.package.c_str());
+            } else {
             ImGui::SeparatorText("The game");
             ImGui::TextUnformatted(live_state.c_str());
             if (!from_release)
@@ -5790,6 +5869,7 @@ void App::ui_project() {
             if (ImGui::Button("Restore the original")) restore_original();
             ImGui::EndDisabled();
             ImGui::TextDisabled("Install copies the last build over the game's map; Restore puts the release's file back.");
+            }
             ImGui::EndTabItem();
             }
         }

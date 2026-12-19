@@ -224,7 +224,8 @@ def _detect_layout_uncached(ap):
             pass
 
     # AC3 multiplayer archives share the v25 texture layout with ACB SP, so the sniff below would misread them.
-    if os.path.basename(nc).startswith("datapc_ac3mp_"):
+    # Converted multiplayer maps keep their original prefix, including inside AC3MP_Mods.
+    if os.path.basename(nc).lower().startswith(("datapc_ac3mp_", "datapc_acga_", "datapc_ac2mp_", "datapc_acfe_")):
         return None
 
     # Binary sniff: inspect TextureMap (CompiledTextureMap@78 => AC2; @82 + 61B footer => ACB SP)

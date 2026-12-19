@@ -51,7 +51,8 @@ def pack(path, original, log=print, workers=None):
     """Compress (LZO2A, as the game's own files) every record of build `path` that differs from `original` and is
     stored uncompressed - forgelib's datafile.compress writes stored blocks unless asked to pack, so every record an
     edit touches comes out at its raw size (Wolcott's Cell00070: 10.1 MB stock, 20.8 MB rewritten, 10.2 MB packed).
-    Uses forgelib's repack worker (the same payload, re-emitted packed, read back), in parallel; rewrites `path`.
+    Uses forgelib's repack worker (the same payload, re-emitted packed, read back), in parallel unless workers=1.
+    Rewrites `path`. The original is read only.
     -> (bytes before, bytes after)."""
     import os
     from concurrent.futures import ProcessPoolExecutor
@@ -74,9 +75,13 @@ def pack(path, original, log=print, workers=None):
     before = os.path.getsize(path)
     if jobs:
         index_of = {name: i for i, name, _r in jobs}
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            for name, new in pool.map(repack._repack, [(n, raw, True) for _i, n, raw in jobs]):
-                set_payload(image, index_of[name], new)
+        if workers == 1:
+            for index, name, raw in jobs:
+                set_payload(image, index, repack._repack((name, raw, True))[1])
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for name, new in pool.map(repack._repack, [(n, raw, True) for _i, n, raw in jobs]):
+                    set_payload(image, index_of[name], new)
         data = build(image)
         with open(path + ".packing", "wb") as fh:
             fh.write(data)

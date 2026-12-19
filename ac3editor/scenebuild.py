@@ -603,7 +603,8 @@ def build(src, dest, parts, instances, id_avoid=(), log=print, placement="positi
                 climb.write(gs.fields, pc["edges"])
             else:
                 newmodel._empty_gs(gs)
-            ent.fields["FakeCellIndex"] = fake
+            # Keep leaf selection and spill limits independent of the renderer's fade table.
+            ent.fields["FakeCellIndex"] = fake if sv.fake_cells else b"\xff\xff"
             ent.flag = 1
             body = C.encode(Root(b"", 0, ent))
             adds.setdefault(target, []).append(

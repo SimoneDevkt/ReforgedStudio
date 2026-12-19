@@ -51,7 +51,8 @@ class ArchiveImage:
 
     @classmethod
     def read(cls, path):
-        raw = open(path, 'rb').read()
+        with open(path, 'rb') as stream:
+            raw = stream.read()
         with Forge(path) as f:
             if f.index_offset != INDEX_OFFSET:
                 raise WriteError(f'{path}: index at 0x{f.index_offset:X}, expected 0x{INDEX_OFFSET:X}')

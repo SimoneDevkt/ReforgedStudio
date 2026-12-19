@@ -344,6 +344,16 @@ def cmd_import_build(a):
     return mapimport.run_child(a["request"], log=log)
 
 
+def cmd_mp_template(_a):
+    from ac3editor import mpmaps
+    return dict(source=mpmaps.default_source())
+
+
+def cmd_new_mp_map(a):
+    from ac3editor import mpmaps
+    return mpmaps.create(a["name"], a["source"], log=log)
+
+
 def cmd_new_map_names(_a):
     """The names a new Brotherhood map can have: the worlds its map menu lists that have no map."""
     from ac2editor import newmap

@@ -408,6 +408,19 @@ class AC3Backend(Backend):
                 log(f"{name}: the game has a test build installed - opening the kept original ({kept})")
                 path = os.path.abspath(kept)
         md = mapdata.load(path, log=log)
+        from ac3editor import blankmap, mpmaps
+        custom = mpmaps.is_map(path)
+        if custom or blankmap.is_arena(md):
+            # The NPC props are resources, never placements on the arena floor.
+            md.entities[:] = [e for e in md.entities if not blankmap.template_only(e)]
+            cache = scene_cache.write(path, md, log=log)
+            if not custom:
+                return self.open_meta(path, "Arena", cache, md.skipped)
+            item = mpmaps.identity(path)
+            meta = self.open_meta(path, item.title, cache, md.skipped)
+            meta["capabilities"].update(install=False, live=False)
+            meta.update(mpworld=item.slot, package=os.path.join(os.path.dirname(path), "AC3MP_Mods", item.package))
+            return meta
         cache = scene_cache.write(path, md, log=log)
         return self.open_meta(path, title_fn(path), cache, md.skipped)
 
@@ -446,12 +459,21 @@ class AC3Backend(Backend):
         res.update(verified=ok, checks=lines)
         if found is not None:
             res["holes"] = {k: [[round(v, 2) for v in p] for p in found[k][:4000]] for k in ("visible", "collision")}
+        from ac3editor import mpmaps
+        if ok and mpmaps.is_map(req["archive"]):
+            res.update(mpmaps.export(req["archive"], res["dest"], log))
         return res
 
     def install(self, dest, log=print):
+        from ac3editor import mpmaps
+        if mpmaps.is_map(dest):
+            raise ValueError("Copy the exported package into AC3MP_Mods")
         return dict(live=install.install(dest))
 
     def restore(self, archive, log=print):
+        from ac3editor import mpmaps
+        if mpmaps.is_map(archive):
+            raise ValueError("AC3MP packages do not replace original maps")
         src, dest = install.restore(os.path.basename(archive))
         return dict(original=src, live=dest)
 
