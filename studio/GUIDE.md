@@ -325,14 +325,15 @@ Install refuses.
 * **Changes** (bottom): every change in one list, with undo; **Build** (Ctrl+B) makes a test DataPC; **Test in game**
   (F5) builds, installs, starts the game and puts the original back when it closes.
 * **Test builds** (bottom): your builds, to install or delete.
-* **Brotherhood's, Revelations' and AC2's characters (read only)**: below AC3's personas, *Brotherhood: guards /
-  citizens / courtesans / unique / Ezio / horses ...*, *Revelations: ...* and *AC2: ...* list every character of each
-  game's maps and its shared DataPC, each once (AC2's need its object schema, read from AssassinsCreedIIGame.exe: an
-  exe whose code is wrapped has none, and AC2's are then left out - the Log says so). Open one to see it as the game builds it: each part's model in its
-  bind pose with its colour map. The Inspector's **Look** lists the character's tables that offer other parts (the
-  heads, the hats, the dresses... with each row's weight): pick a row to see it. Skin, eye and garment tints aren't
-  applied, parts the game switches by state (Ezio's hood up and down, the parachute) are all drawn - untick them in
-  Parts - and nothing can be changed, built or animated. The first time the list is read takes about half a minute.
+* **Brotherhood's, Revelations', AC2's and AC1's characters (read only)**: below AC3's personas, *Brotherhood: guards /
+  citizens / courtesans / unique / Ezio / horses ...*, *Revelations: ...*, *AC2: ...* and *AC1: Altair / unique /
+  assassins / present day / guards / citizens / horses ...* list every character of each game's maps and shared
+  archives, each once (AC2's need its object schema, read from AssassinsCreedIIGame.exe: an exe whose code is wrapped
+  has none, and AC2's are then left out - the Log says so). Open one to see it as the game builds it: each part's model
+  in its bind pose (AC1: skinned onto its skeleton's rest pose) with its colour map. The Inspector's **Look** lists the character's tables that offer other parts
+  (the heads, the hats, the dresses... with each row's weight): pick a row to see it. Skin, eye and garment tints
+  aren't applied, parts the game switches by state (Ezio's hood up and down, the parachute) are all drawn - untick them
+  in Parts - and nothing can be changed, built or animated. The first time the list is read takes about half a minute.
 
 ## Files
 

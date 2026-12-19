@@ -1,7 +1,6 @@
-"""The singleplayer games' characters (Brotherhood, Revelations, AC2), read only, for the Characters workspace:
-charview.py's answers (personas, character) for a singleplayer character. The three games' characters are the same
-objects (Revelations' and AC2's read with their own schema, gameread); what differs is noted where it matters (a
-Revelations mesh's trailing u32, its vertex format 1, AC2's vertex scale).
+"""The singleplayer games' characters (Brotherhood, Revelations, AC2, AC1), read only, for the Characters workspace:
+charview.py's answers (personas, character) for a singleplayer character. Brotherhood, Revelations and AC2 use the
+same schema-decoded objects (gameread); AC1 delegates to ac1_chars.py (direct binary readers on Forge v25 LZO1X).
 
 A character is an EntityBuilder (CR_E_Militia, CR_F_Rich, Ezio's...): a base Entity, then the BuildTables it applies
 in order (its 0x83EB0717 list: CR_E_Militia_Visuel, ACR_M_Heads_ToughAndMean, ACR_Eyes color, Guards_FamiliyColors,
@@ -43,7 +42,7 @@ from ac3editor.workspace import WORK  # noqa: E402
 
 VERSION = 9
 FIRST_ID = 1_000_000                                # (the Characters workspace's ids: AC3MP's personas are below)
-GAME_IDS = {"ACB": 1_000_000, "ACR": 2_000_000, "AC2": 3_000_000}   # (each game's from its own: game_of_id)
+GAME_IDS = {"ACB": 1_000_000, "ACR": 2_000_000, "AC2": 3_000_000, "AC1": 4_000_000}   # (each game's: game_of_id)
 CACHE = os.path.join(WORK, "cache", "studio", "chars", "sp")
 
 
@@ -175,6 +174,9 @@ def game_of_id(pid):
 def personas(game="ACB", log=print):
     """-> [dict(id, name, internal, kit, game, group, forge)]: every character of the game's maps, once (by name; the
     first map whose copy gives parts: Rome, then DataPC.forge, then the others by name)."""
+    if game == "AC1":
+        import ac1_chars
+        return ac1_chars.personas(log=log)
     forges = _forges(game)
     from ac2editor import gameread
     gameread.worlds_for(forges[0])                  # (AC2's schema first: a wrapped exe stops here, nothing read)
@@ -521,10 +523,13 @@ def _texture(objs, mat_uid, folder):
 
 def character(pid, rows=None, log=print):
     """-> charview.character's dict for a singleplayer character (read only: readonly=True)."""
+    game = game_of_id(pid)
+    if game == "AC1":
+        import ac1_chars
+        return ac1_chars.character(pid, rows=rows, log=log)
     from ac2editor import ac2data as D
     import numpy as np
     t0 = time.time()
-    game = game_of_id(pid)
     who = next((p for p in personas(game, log=log) if p["id"] == pid), None) if game else None
     if who is None:
         raise ValueError(f"no singleplayer character {pid}")
