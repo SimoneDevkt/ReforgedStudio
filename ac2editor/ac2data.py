@@ -31,11 +31,12 @@ for _p in (REPO, FORGE_REPO):
 
 import datafile  # noqa: E402
 from forge import Forge  # noqa: E402
+from ac3editor import realtree  # noqa: E402
 from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 9              # (9: AC2 VertexFormat 0 skinned scale 16/32767 vs ACB/ACR 10/32767)
+AC2_CACHE_VERSION = 10             # (9: AC2 VertexFormat 0 scale 16/32767; 10: RealTreeMesh trees)
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -46,6 +47,7 @@ T_ENTITY = _h("Entity")
 T_ENTITY_GROUP = _h("EntityGroup")
 T_VISUAL = _h("Visual")
 T_MESH = _h("Mesh")
+T_REAL_TREE = _h("RealTreeMesh")
 T_LOD_SELECTOR = _h("LODSelector")
 T_LOD_DESCRIPTOR = _h("LODDescriptor")
 T_MESH_DATA = _h("MeshData")
@@ -109,6 +111,7 @@ KNOWN_CLASS_NAMES = {
     T_ENTITY: "Entity",
     T_ENTITY_GROUP: "EntityGroup",
     T_MESH: "Mesh",
+    T_REAL_TREE: "RealTreeMesh",
     T_LOD_SELECTOR: "LODSelector",
     T_MESH_SHAPE: "MeshShape",
     T_MATERIAL: "Material",
@@ -801,6 +804,15 @@ def load(archive, use_cache=True, log=print, layout=None):
                             md.mesh_extra[uid] = (uv, pr, mats)
                             if B_MESH_BONE in body:
                                 skin_bodies[uid] = body
+                elif kind == T_REAL_TREE:
+                    if uid not in raw_meshes:
+                        res = realtree.parse_ac2_body(body)
+                        if isinstance(res, str):
+                            skip(res)
+                        else:
+                            verts, tris, uv, pr, mats = res
+                            raw_meshes[uid] = (name, verts, tris)
+                            md.mesh_extra[uid] = (uv, pr, mats)
                 elif kind == T_SKELETON:
                     skel_bodies.setdefault(uid, body)
                 elif kind == T_MATERIAL:
@@ -823,6 +835,7 @@ def load(archive, use_cache=True, log=print, layout=None):
         if mid in raw_meshes:
             e.mesh = mid
             used.add(mid)
+            more = [m for m in more if "debug_null" not in raw_meshes[m][0].lower()]
         elif e.visual is not None:
             skip(f"visual is a {kinds.get(mid, 'object outside this archive')}")
             if more:                                # (a tree: its foliage not read, its trunk drawn)

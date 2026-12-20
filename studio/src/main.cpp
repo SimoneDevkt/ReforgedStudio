@@ -2242,7 +2242,7 @@ struct App {
             const Mesh& me = chr.scene->meshes[m];
             size_t nc = sp.infl.size() / 4;
             if (nc != me.nv) continue;
-            chr.work.resize(nc * 5);
+            chr.work.resize(nc * 3);
             for (size_t c = 0; c < nc; c++) {
                 float x = 0, y = 0, z = 0;
                 for (int j = 0; j < 4; j++) {
@@ -2253,14 +2253,10 @@ struct App {
                     y += in.w * (B[3] * in.loc[0] + B[4] * in.loc[1] + B[5] * in.loc[2] + B[10]);
                     z += in.w * (B[6] * in.loc[0] + B[7] * in.loc[1] + B[8] * in.loc[2] + B[11]);
                 }
-                float* o = &chr.work[c * 5];
-                o[0] = x; o[1] = y; o[2] = z;
-                o[3] = me.uv[c * 2]; o[4] = me.uv[c * 2 + 1];
+                chr.work[c * 3] = x; chr.work[c * 3 + 1] = y; chr.work[c * 3 + 2] = z;
             }
-            renderer.update_vertices(SLOT_CHAR, m, chr.work.data(), nc);
-            auto& pz = chr.posed[m];                   // (picking a posed part)
-            pz.resize(nc * 3);
-            for (size_t c = 0; c < nc; c++) { pz[c * 3] = chr.work[c * 5]; pz[c * 3 + 1] = chr.work[c * 5 + 1]; pz[c * 3 + 2] = chr.work[c * 5 + 2]; }
+            renderer.update_vertices(SLOT_CHAR, m, chr.work.data(), me.uv, me.idx, me.nv, me.nt);
+            chr.posed[m] = chr.work;                   // (picking a posed part)
         }
     }
     void chr_load(int id, const json& rows = json::object()) {

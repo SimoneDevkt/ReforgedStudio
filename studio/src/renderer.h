@@ -69,7 +69,8 @@ struct Renderer {
     void draw_tris(const std::vector<LineVert>& tris, bool on_top);      // flat (translucent) triangles, 3 vertices each
     void draw_free(const std::vector<LineVert>& v, bool on_top, bool tris);
     void end();
-    bool update_vertices(int slot, int mesh, const float* xyzuv, size_t vertices);   // (SLOT_CHAR only)
+    bool update_vertices(int slot, int mesh, const float* pos, const float* uv,
+                         const uint32_t* idx, uint32_t nv, uint32_t nt);   // (SLOT_CHAR only)
     ID3D11ShaderResourceView* output(int target = TARGET_VIEWPORT) const { return targets[target].srv; }
     int width = 0, height = 0;                   // (the viewport's)
 

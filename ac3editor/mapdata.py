@@ -25,7 +25,7 @@ Meshes and shapes that live in another archive (DataPC.forge) are not resolved y
 markers. The result is cached in <workspace>/cache/ (keyed by the archive's name, size and time).
 """
 from .workspace import WORK
-from . import skinpose
+from . import realtree, skinpose
 import os
 import pickle
 import struct
@@ -57,7 +57,7 @@ from . import spcodec  # noqa: E402
 sys.modules.setdefault("codec27", spcodec)   # forgelib's spmaps readers decode with ac3codec too (spcodec.py)
 
 CACHE = os.path.join(WORK, "cache")
-CACHE_VERSION = 10                                        # (9: FK local pose; 10: multi-Visual entities, e.g. haystacks)
+CACHE_VERSION = 11                                        # (10: multi-Visual entities; 11: RealTreeMesh trees)
 UID_MARK = b"\x00\x01"  # a uid-bearing body starts 00 01 uid(4) type(4)
 OBJECT_HEADER = 12  # u32 type, u32 body size, u32 name length
 
@@ -336,7 +336,7 @@ def load(archive, use_cache=True, log=print):
                 if os.path.exists(path):
                     textures[body[2:6]] = (name, path)
             continue
-        if cls not in ("Entity", "EntityGroup", "Mesh", "LODSelector", "MeshShape", "Material", "TextureSet", "Skeleton"):
+        if cls not in ("Entity", "EntityGroup", "Mesh", "RealTreeMesh", "LODSelector", "MeshShape", "Material", "TextureSet", "Skeleton"):
             continue
         try:
             o = C.decode(body).obj
@@ -380,6 +380,28 @@ def load(archive, use_cache=True, log=print):
                         sk = None
                     if sk is not None:
                         skins[o.id] = sk
+        elif cls == "RealTreeMesh":
+            cm = _obj(o.fields.get("CompiledMesh"))
+            if cm is not None and cm.fields.get("Data"):
+                data = b"".join(cm.fields["Data"])
+                sub_mats = []
+                for sr in o.fields.get("0x59936024", []):
+                    so = _obj(sr)
+                    if so is not None:
+                        mu = _link(so.fields.get("Material"))
+                        si_b = so.fields.get("0x27680FFF")
+                        si = struct.unpack("<I", si_b)[0] if isinstance(si_b, (bytes, bytearray)) and len(si_b) >= 4 else len(sub_mats)
+                        if mu:
+                            sub_mats.append((si, mu))
+                r = realtree.decode(data, sub_mats)
+                if isinstance(r, str):
+                    skip(r)
+                else:
+                    verts, tris, uv, pr, mats = r
+                    raw_meshes[o.id] = (name, verts, tris)
+                    md.mesh_extra[o.id] = (uv, pr, mats)
+            else:
+                skip("RealTreeMesh missing data")
         elif cls == "Skeleton":
             skeletons[o.id] = skinpose.skeleton_pose(o.fields, _obj)
         elif cls == "Material":

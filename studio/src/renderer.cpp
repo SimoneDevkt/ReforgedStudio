@@ -1,5 +1,7 @@
 #include "renderer.h"
 #include <d3dcompiler.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
@@ -13,30 +15,48 @@ cbuffer Mat : register(b1) { float4 base; float4 matp; };   // matp: x=has_tex, 
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
 
-struct VSMesh { float3 pos : POSITION; float2 uv : TEXCOORD0;
+struct VSMesh { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
                 float4 r0 : INST0; float4 r1 : INST1; float4 r2 : INST2; float4 r3 : INST3; float4 tint : COLOR0; };
 struct VSLine { float3 pos : POSITION;
                 float4 r0 : INST0; float4 r1 : INST1; float4 r2 : INST2; float4 r3 : INST3; float4 tint : COLOR0; };
 struct VSFree { float3 pos : POSITION; float4 col : COLOR0; };
-struct PSIn { float4 pos : SV_Position; float3 wp : WORLDPOS; float2 uv : TEXCOORD0; float4 tint : COLOR0; };
+struct PSIn { float4 pos : SV_Position; float3 wp : WORLDPOS; float3 wn : NORMAL; float2 uv : TEXCOORD0; float4 tint : COLOR0; };
 
 PSIn vs_mesh(VSMesh i) {
     float4x4 w = float4x4(i.r0, i.r1, i.r2, i.r3);
     float4 wp = mul(float4(i.pos, 1), w);
-    PSIn o; o.wp = wp.xyz; o.pos = mul(wp, viewProj); o.uv = i.uv; o.tint = i.tint; return o;
+    float3 c0 = cross(i.r1.xyz, i.r2.xyz);
+    float3 c1 = cross(i.r2.xyz, i.r0.xyz);
+    float3 c2 = cross(i.r0.xyz, i.r1.xyz);
+    PSIn o;
+    o.wp = wp.xyz;
+    o.wn = i.nrm.x * c0 + i.nrm.y * c1 + i.nrm.z * c2;
+    o.pos = mul(wp, viewProj);
+    o.uv = i.uv;
+    o.tint = i.tint;
+    return o;
 }
 PSIn vs_line(VSLine i) {
     float4x4 w = float4x4(i.r0, i.r1, i.r2, i.r3);
     float4 wp = mul(float4(i.pos, 1), w);
-    PSIn o; o.wp = wp.xyz; o.pos = mul(wp, viewProj); o.uv = 0; o.tint = i.tint; return o;
+    PSIn o; o.wp = wp.xyz; o.wn = float3(0, 0, 1); o.pos = mul(wp, viewProj); o.uv = 0; o.tint = i.tint; return o;
 }
 PSIn vs_free(VSFree i) {
-    PSIn o; o.wp = i.pos; o.pos = mul(float4(i.pos, 1), viewProj); o.uv = 0; o.tint = i.col; return o;
+    PSIn o; o.wp = i.pos; o.wn = float3(0, 0, 1); o.pos = mul(float4(i.pos, 1), viewProj); o.uv = 0; o.tint = i.col; return o;
 }
-float3 shade(float3 albedo, float3 wp) {
-    float3 n = normalize(cross(ddy(wp), ddx(wp)));
+float3 shade(float3 albedo, float3 wp, float3 wn) {
     float3 v = camPos.xyz - wp;
-    if (dot(n, v) < 0) n = -n;
+    float3 gn = cross(ddy(wp), ddx(wp));
+    float gnl = dot(gn, gn);
+    if (gnl > 1e-12) {
+        gn *= rsqrt(gnl);
+        if (dot(gn, v) < 0) gn = -gn;
+    } else {
+        gn = float3(0, 0, 1);
+    }
+    float nl = dot(wn, wn);
+    float3 n = (nl > 1e-8) ? (wn * rsqrt(nl)) : gn;
+    if (dot(n, gn) < 0) n = -n;
     float hemi = lerp(0.42, 0.78, saturate(n.z * 0.5 + 0.5));
     float d = saturate(dot(n, normalize(sun.xyz))) * 0.55;
     float3 c = albedo * (hemi + d);
@@ -49,7 +69,7 @@ float4 ps_lit(PSIn i) : SV_Target {
         a = tex.Sample(smp, i.uv);
         if (matp.y > 0.5) clip(a.a - 0.3);
     }
-    float3 c = shade(a.rgb, i.wp);
+    float3 c = shade(a.rgb, i.wp, i.wn);
     return float4(lerp(c, i.tint.rgb, i.tint.a), 1);
 }
 float4 ps_blend(PSIn i) : SV_Target {
@@ -57,7 +77,7 @@ float4 ps_blend(PSIn i) : SV_Target {
     if (matp.x > 0.5) a = tex.Sample(smp, i.uv);
     float alpha = ((matp.x > 0.5 && matp.z > 0.5) ? a.a : 1.0) * base.a;
     if (alpha < 0.01 && i.tint.a < 0.01) discard;
-    float3 c = (matp.w > 0.5) ? a.rgb : shade(a.rgb, i.wp);
+    float3 c = (matp.w > 0.5) ? a.rgb : shade(a.rgb, i.wp, i.wn);
     return float4(lerp(c, i.tint.rgb, i.tint.a), saturate(max(alpha, i.tint.a * 0.5)));
 }
 float4 ps_add(PSIn i) : SV_Target {
@@ -107,6 +127,109 @@ uint32_t hash_name(const std::string& s) {
     uint32_t h = 2166136261u;
     for (char c : s) h = (h ^ (uint8_t)c) * 16777619u;
     return h;
+}
+
+// Compute angle-weighted smooth per-vertex normals and interleave [px, py, pz, nx, ny, nz, u, v].
+// Hard edges stay sharp because game vertex buffers already split vertices there; coincident vertices across UV seams
+// whose smooth normals agree within ~49 deg (dot >= 0.65) are welded so faces, columns and domes have no seam crease.
+void build_mesh_verts(const float* pos, const float* uv, const uint32_t* idx, uint32_t nv, uint32_t nt,
+                      std::vector<float>& out, bool weld_seams = true) {
+    out.resize((size_t)nv * 8);
+    if (!nv) return;
+    std::vector<float> acc((size_t)nv * 3, 0.0f);
+    auto clamp1 = [](float x) { return x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x); };
+    for (uint32_t t = 0; t < nt; t++) {
+        uint32_t i0 = idx[t * 3], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+        V3 p0(pos[i0 * 3], pos[i0 * 3 + 1], pos[i0 * 3 + 2]);
+        V3 p1(pos[i1 * 3], pos[i1 * 3 + 1], pos[i1 * 3 + 2]);
+        V3 p2(pos[i2 * 3], pos[i2 * 3 + 1], pos[i2 * 3 + 2]);
+        V3 e01 = p1 - p0, e02 = p2 - p0, e12 = p2 - p1;
+        V3 fn = cross(e01, e02);
+        float fl2 = dot(fn, fn);
+        if (fl2 <= 1e-20f) continue;
+        float l01 = sqrtf(dot(e01, e01)), l02 = sqrtf(dot(e02, e02)), l12 = sqrtf(dot(e12, e12));
+        if (l01 <= 1e-10f || l02 <= 1e-10f || l12 <= 1e-10f) continue;
+        V3 fnu = fn * (1.0f / sqrtf(fl2));
+        V3 u01 = e01 * (1.0f / l01), u02 = e02 * (1.0f / l02), u12 = e12 * (1.0f / l12);
+        float a0 = acosf(clamp1(dot(u01, u02)));
+        float a1 = acosf(clamp1(-dot(u01, u12)));
+        float a2 = acosf(clamp1(dot(u02, u12)));
+        acc[i0 * 3] += fnu.x * a0; acc[i0 * 3 + 1] += fnu.y * a0; acc[i0 * 3 + 2] += fnu.z * a0;
+        acc[i1 * 3] += fnu.x * a1; acc[i1 * 3 + 1] += fnu.y * a1; acc[i1 * 3 + 2] += fnu.z * a1;
+        acc[i2 * 3] += fnu.x * a2; acc[i2 * 3 + 1] += fnu.y * a2; acc[i2 * 3 + 2] += fnu.z * a2;
+    }
+    std::vector<float> nrm((size_t)nv * 3, 0.0f);
+    for (uint32_t v = 0; v < nv; v++) {
+        float x = acc[v * 3], y = acc[v * 3 + 1], z = acc[v * 3 + 2];
+        float l2 = x * x + y * y + z * z;
+        if (l2 > 1e-16f) {
+            float il = 1.0f / sqrtf(l2);
+            nrm[v * 3] = x * il; nrm[v * 3 + 1] = y * il; nrm[v * 3 + 2] = z * il;
+        }
+    }
+    if (weld_seams && nv > 1) {
+        struct PosKey {
+            int32_t x, y, z;
+            uint32_t i;
+            bool operator<(const PosKey& o) const {
+                if (x != o.x) return x < o.x;
+                if (y != o.y) return y < o.y;
+                return z < o.z;
+            }
+        };
+        std::vector<PosKey> keys;
+        keys.reserve(nv);
+        auto quant = [](float c) -> int32_t {
+            if (!(c >= -5e5f && c <= 5e5f)) return 0;
+            return (int32_t)std::llround(c * 2000.0f);
+        };
+        for (uint32_t v = 0; v < nv; v++) {
+            float nx = nrm[v * 3], ny = nrm[v * 3 + 1], nz = nrm[v * 3 + 2];
+            if (nx * nx + ny * ny + nz * nz <= 0.25f) continue;
+            keys.push_back({quant(pos[v * 3]), quant(pos[v * 3 + 1]), quant(pos[v * 3 + 2]), v});
+        }
+        std::sort(keys.begin(), keys.end());
+        std::vector<float> welded = nrm;
+        size_t a = 0, nk = keys.size();
+        while (a < nk) {
+            size_t b = a + 1;
+            while (b < nk && keys[b].x == keys[a].x && keys[b].y == keys[a].y && keys[b].z == keys[a].z) b++;
+            size_t cnt = b - a;
+            if (cnt >= 2 && cnt <= 16) {
+                for (size_t p = a; p < b; p++) {
+                    uint32_t vi = keys[p].i;
+                    float ux = nrm[vi * 3], uy = nrm[vi * 3 + 1], uz = nrm[vi * 3 + 2];
+                    float sx = acc[vi * 3], sy = acc[vi * 3 + 1], sz = acc[vi * 3 + 2];
+                    bool merged = false;
+                    for (size_t q = a; q < b; q++) {
+                        if (q == p) continue;
+                        uint32_t vj = keys[q].i;
+                        float d = ux * nrm[vj * 3] + uy * nrm[vj * 3 + 1] + uz * nrm[vj * 3 + 2];
+                        if (d >= 0.65f) {
+                            sx += acc[vj * 3]; sy += acc[vj * 3 + 1]; sz += acc[vj * 3 + 2];
+                            merged = true;
+                        }
+                    }
+                    if (merged) {
+                        float l2 = sx * sx + sy * sy + sz * sz;
+                        if (l2 > 1e-16f) {
+                            float il = 1.0f / sqrtf(l2);
+                            welded[vi * 3] = sx * il; welded[vi * 3 + 1] = sy * il; welded[vi * 3 + 2] = sz * il;
+                        }
+                    }
+                }
+            }
+            a = b;
+        }
+        nrm.swap(welded);
+    }
+    for (uint32_t v = 0; v < nv; v++) {
+        float* dst = &out[(size_t)v * 8];
+        dst[0] = pos[v * 3]; dst[1] = pos[v * 3 + 1]; dst[2] = pos[v * 3 + 2];
+        dst[3] = nrm[v * 3]; dst[4] = nrm[v * 3 + 1]; dst[5] = nrm[v * 3 + 2];
+        dst[6] = uv[v * 2];  dst[7] = uv[v * 2 + 1];
+    }
 }
 }  // namespace
 
@@ -202,11 +325,12 @@ bool Renderer::init(ID3D11Device* d, ID3D11DeviceContext* c, std::string& error)
         {"INST", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48, D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 64, D3D11_INPUT_PER_INSTANCE_DATA, 1},
     };
-    D3D11_INPUT_ELEMENT_DESC mesh_el[7] = {
+    D3D11_INPUT_ELEMENT_DESC mesh_el[8] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    for (int i = 0; i < 5; i++) mesh_el[2 + i] = inst_el[i];
+    for (int i = 0; i < 5; i++) mesh_el[3 + i] = inst_el[i];
     D3D11_INPUT_ELEMENT_DESC line_el[6] = {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
@@ -215,7 +339,7 @@ bool Renderer::init(ID3D11Device* d, ID3D11DeviceContext* c, std::string& error)
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    dev->CreateInputLayout(mesh_el, 7, b_vm->GetBufferPointer(), b_vm->GetBufferSize(), &il_mesh);
+    dev->CreateInputLayout(mesh_el, 8, b_vm->GetBufferPointer(), b_vm->GetBufferSize(), &il_mesh);
     dev->CreateInputLayout(line_el, 6, b_vl->GetBufferPointer(), b_vl->GetBufferSize(), &il_line);
     dev->CreateInputLayout(free_el, 2, b_vf->GetBufferPointer(), b_vf->GetBufferSize(), &il_free);
     for (auto* b : {b_vm, b_vl, b_vf, b_pl, b_pb, b_pa, b_pf, b_pfr}) b->Release();
@@ -257,9 +381,9 @@ bool Renderer::init(ID3D11Device* d, ID3D11DeviceContext* c, std::string& error)
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     dev->CreateSamplerState(&sd, &sampler);
 
-    // the marker: an octahedron 1 m across (uv 0)
-    float mv[] = {0, 0, 0.5f, 0, 0,  0.5f, 0, 0, 0, 0,  0, 0.5f, 0, 0, 0,  -0.5f, 0, 0, 0, 0,
-                  0, -0.5f, 0, 0, 0,  0, 0, -0.5f, 0, 0};
+    // the marker: an octahedron 1 m across (pos, normal, uv 0)
+    float mv[] = {0, 0, 0.5f, 0, 0, 1, 0, 0,   0.5f, 0, 0, 1, 0, 0, 0, 0,   0, 0.5f, 0, 0, 1, 0, 0, 0,
+                  -0.5f, 0, 0, -1, 0, 0, 0, 0, 0, -0.5f, 0, 0, -1, 0, 0, 0, 0, 0, -0.5f, 0, 0, -1, 0, 0};
     uint32_t mi[] = {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1, 5, 2, 1, 5, 3, 2, 5, 4, 3, 5, 1, 4};
     marker_vb = make_buffer(dev, mv, sizeof mv, D3D11_BIND_VERTEX_BUFFER);
     marker_ib = make_buffer(dev, mi, sizeof mi, D3D11_BIND_INDEX_BUFFER);
@@ -293,11 +417,7 @@ bool Renderer::upload(const Scene& s, std::string& error, int* progress, int slo
     std::vector<float> inter;
     for (size_t i = 0; i < s.meshes.size(); i++) {
         const Mesh& m = s.meshes[i];
-        inter.resize((size_t)m.nv * 5);
-        for (uint32_t v = 0; v < m.nv; v++) {
-            memcpy(&inter[v * 5], m.pos + v * 3, 12);
-            memcpy(&inter[v * 5 + 3], m.uv + v * 2, 8);
-        }
+        build_mesh_verts(m.pos, m.uv, m.idx, m.nv, m.nt, inter, true);
         meshes[i].vb = make_buffer(dev, inter.data(), inter.size() * 4, D3D11_BIND_VERTEX_BUFFER, slot == SLOT_CHAR);
         meshes[i].ib = make_buffer(dev, m.idx, (size_t)m.nt * 12, D3D11_BIND_INDEX_BUFFER);
         if (progress) *progress = 80 + (int)(i * 15 / std::max<size_t>(1, s.meshes.size()));
@@ -408,12 +528,12 @@ bool Renderer::upload(const Scene& s, std::string& error, int* progress, int slo
         static const char* SEE_THROUGH[] = {"decal", "leaf", "leaves", "leave", "foliage", "branch", "grass", "ivy",
                                             "vine", "plant", "fern", "bush", "veg_", "_veg", "vegetation", "lierre",
                                             "liere", "weed", "palmier", "forestfake", "fke_forest", "gen_rt_",
-                                            "rt_gen_", "whiteoak", "alpha", "fence", "treilli", "chain", "net",
+                                            "rt_gen_", "cap_rt_", "whiteoak", "alpha", "fence", "treilli", "chain", "net",
                                             "hair", "cheveux", "barbe", "beard", "feather", "plume", "mane",
                                             "fourrure", "_fur", "flag", "cloth", "rope", "web", "tree", "hay",
                                             "straw", "railing", "grid", "grate", "_wc0", "matte", "fan_blade",
                                             "_vent_01", "_2sd"};
-        if (!has(n, "_multi")) {
+        if (!has(n, "_multi") && !has(n, "trunk")) {
             for (const char* w : SEE_THROUGH)
                 if (has(n, w)) { g.material_mode[i] = MAT_CLIP; break; }
         }
@@ -569,7 +689,7 @@ void Renderer::draw_scene(const Scene& s, const std::vector<DrawItem>& items, bo
     for (int i : shapes.used) shapes.start[i] = put(shapes.of[i]);
     ctx->Unmap(inst, 0);
 
-    UINT strides[2] = {20, sizeof(Instance)}, offs[2] = {0, 0};
+    UINT strides[2] = {32, sizeof(Instance)}, offs[2] = {0, 0};
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(il_mesh);
     ctx->VSSetShader(vs_mesh, nullptr, 0);
@@ -710,12 +830,15 @@ void Renderer::shutdown() {
     RELEASE(bs_alpha); RELEASE(bs_add); RELEASE(sampler);
 }
 
-// a character mesh's vertices rewritten (x y z u v per vertex: the slot's interleaved layout) - skinned on the CPU
-bool Renderer::update_vertices(int slot, int mesh, const float* xyzuv, size_t vertices) {
+// a character mesh's vertices rewritten (pos + recomputed smooth normals + uv: the slot's 8-float interleaved layout)
+bool Renderer::update_vertices(int slot, int mesh, const float* pos, const float* uv,
+                               const uint32_t* idx, uint32_t nv, uint32_t nt) {
     if (slot != SLOT_CHAR || mesh < 0 || mesh >= (int)sets[slot].mesh.size() || !sets[slot].mesh[mesh].vb) return false;
+    static std::vector<float> inter;
+    build_mesh_verts(pos, uv, idx, nv, nt, inter, true);
     D3D11_MAPPED_SUBRESOURCE ms;
     if (FAILED(ctx->Map(sets[slot].mesh[mesh].vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return false;
-    memcpy(ms.pData, xyzuv, vertices * 5 * sizeof(float));
+    memcpy(ms.pData, inter.data(), (size_t)nv * 8 * sizeof(float));
     ctx->Unmap(sets[slot].mesh[mesh].vb, 0);
     return true;
 }
