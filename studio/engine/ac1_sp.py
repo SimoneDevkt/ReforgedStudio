@@ -184,12 +184,12 @@ def viewer(req):
     if req.get('action') != 'open':
         raise ValueError('Unknown AC1 viewer action')
     exe = executable()
-    cache, ident = scope_cache(archive, exe, 'native-v4')
+    cache, ident = scope_cache(archive, exe, 'native-v6')
     import ac1_native
     import scene_cache
     md = ac1_native.load(archive, cache, terrain=True)
     visible = verify_scene(md)
-    tag = 'ac1_native_v4_' + ident
+    tag = 'ac1_native_v6_' + ident
     editable_count = 0
     if experimental():
         from ac1_build import eligible
@@ -200,7 +200,7 @@ def viewer(req):
                 editable_count += 1
         tag += '_edit_v12'
     path = scene_cache.write(archive, md, tag=tag)
-    return dict(cache=path, skipped=md.skipped, visible=visible, reader='native-v4', editable=editable_count)
+    return dict(cache=path, skipped=md.skipped, visible=visible, reader='native-v6', editable=editable_count)
 
 
 def limits_file(archive):

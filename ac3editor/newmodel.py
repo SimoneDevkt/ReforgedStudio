@@ -14,8 +14,8 @@ generator (climb):
 * `visible: False` makes a collision-only object (collision + ledges, no model): an ordinary non-merged prop whose
   model is one zero-area triangle (ledges merged into a MERGED owner's climb data don't climb; a standalone
   object's do);
-* it goes in the cell holding its position (GridLayout leaf; FakeCellIndex = Morton(column, row), as 1227 stock
-  objects), listed in the cell's GridCellDataBlock: the entity in the activated block, the mesh / selector / shape
+* it goes in the cell holding its position (GridLayout leaf; FakeCellIndex = Morton(column, row) only with a
+  stand-in table), listed in the cell's GridCellDataBlock: the entity in the activated block, the mesh / selector / shape
   (and the material, if the cell doesn't list it yet) after it, with the cell's resources.
 """
 import contextlib
@@ -34,6 +34,11 @@ from . import mapdata as M
 from datafile import compress, decompress  # noqa: E402  (forgelib)
 from forge_write import ArchiveImage, set_payload, write  # noqa: E402  (forgelib)
 from transplant import object_at  # noqa: E402  (forgelib)
+
+
+def has_fake_cells(world_fields):
+    """Without World.FakeEntities the renderer has no per-cell fade table (Fisher Village)."""
+    return M._link(world_fields.get("FakeEntities")) not in (None, bytes(4))
 
 
 def morton(col, row):
@@ -122,6 +127,7 @@ def survey(src, id_avoid=(), log=print):
 
     # 1. what's in the map: ids in use, grid, templates, the meshes using each material
     idents, roots, cells, grid = [], {}, {}, None
+    fake_cells = False
     mesh_by_mat, mesh_cands = {}, {}
     mat_parts, set_maps, present = {}, {}, set()   # material -> (set, template); set -> maps; uids in this archive
     coll_mats = {}                                 # CollisionMaterial name -> uid
@@ -159,6 +165,7 @@ def survey(src, id_avoid=(), log=print):
             if cname == "GridCellDataBlock":
                 cells[rec.index] = rec.name
             if cname == "World":
+                fake_cells = has_fake_cells(dec.obj.fields)
                 g = dec.obj.fields["GridLayout"].fields
                 grid = (struct.unpack("<i", g["BottomLeftX"])[0], struct.unpack("<i", g["BottomLeftY"])[0],
                         struct.unpack("<i", g["CellSize"])[0], struct.unpack("<i", g["GridDimensionLevel0"])[0])
@@ -204,7 +211,7 @@ def survey(src, id_avoid=(), log=print):
     two_layer = {m for m, o in mat_objs.items() if materials.two_layer(o)}
     return types.SimpleNamespace(mat_deps=mat_deps, two_layer=two_layer, S=S, C=C, cls=cls, image=image, raw=raw, recs=recs, payloads=payloads,
                                  walked=walked, idents=idents, roots=roots,
-                                 cells=cells, grid=grid, mesh_by_mat=mesh_by_mat, mat_parts=mat_parts,
+                                 cells=cells, grid=grid, fake_cells=fake_cells, mesh_by_mat=mesh_by_mat, mat_parts=mat_parts,
                                  set_maps=set_maps, present=present, stored=stored, obj_bytes=obj_bytes,
                                  coll_mats=coll_mats,
                                  template=template, t_rec=t_rec, t_name=t_name, t_ent=t_ent, t_sel=t_sel,
@@ -334,7 +341,7 @@ def add_models(src, dest, models, id_avoid=(), log=print, workers=None):
         jobs.append(dict(mdl=mdl, hidden=hidden, mat=mat, mesh=m_uid, fmt=fmt, ids=ids, holds=holds))
     ctx = types.SimpleNamespace(S=S, C=C, cls=cls, meshes={j["mesh"]: roots[j["mesh"]][3] for j in jobs},
                                 t_ent=t_ent, t_sel=t_sel, t_shape=t_shape, t_rec=t_rec, coll_mats=sv.coll_mats,
-                                grid=grid, cells=set(cells), rec_by_name=rec_by_name, mat_parts=mat_parts,
+                                grid=grid, fake_cells=sv.fake_cells, cells=set(cells), rec_by_name=rec_by_name, mat_parts=mat_parts,
                                 set_maps=set_maps, present=present, rec_names={r.index: r.name for r in recs},
                                 two_layer=sv.two_layer, mat_deps=sv.mat_deps)
     for target, objs, eid, res, row, notes in _build(ctx, jobs, workers):
@@ -671,6 +678,8 @@ def _one_model(ctx, job):
         ent.fields["FakeCellIndex"] = ctx.t_ent.fields["FakeCellIndex"]
     else:
         ent.fields["FakeCellIndex"] = struct.pack("<H", morton(col, row))
+    if not ctx.fake_cells:
+        ent.fields["FakeCellIndex"] = b"\xff\xff"
     base = mdl["name"]
     objs = []
     for cname, nm, root in (("Entity", base, Root(b"", 0, ent)), ("Mesh", f"{base}_LOD0", mesh),

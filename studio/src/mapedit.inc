@@ -378,6 +378,7 @@ void App::load_boundaries() {
         if (!scene || scene->archive != archive) return;
         if (!ok) { status = "Boundaries: " + e; return; }
         msg.areas.clear();
+        msg.area_uids.clear();
         for (auto& a : r["areas"]) {
             MsArea x;
             x.uid = a.value("uid", std::string());
@@ -385,6 +386,9 @@ void App::load_boundaries() {
             x.kind = a.value("kind", std::string());
             x.closed = a.value("closed", true);
             x.z = a.value("z", 0.0f);
+            x.role = a.value("role", std::string());
+            x.point = a.value("point", std::string());
+            x.team = a.value("team", 0);
             for (auto& s : a.value("records", json::array())) x.records.push_back(s.get<std::string>());
             for (auto& s : a.value("modes", json::array())) x.modes.push_back(s.get<std::string>());
             for (auto& c : a.value("corners", json::array())) x.corners.push_back(V3(c[0], c[1], x.z));
@@ -393,6 +397,7 @@ void App::load_boundaries() {
                 for (auto& c : p) q.push_back(V3(c[0], c[1], x.z));
                 x.polygons.push_back(q);
             }
+            msg.area_uids.insert(uid_from_hex(x.uid.empty() ? std::string("00000000") : x.uid));
             msg.areas.push_back(x);
         }
         msg.areas_loaded = true;
@@ -419,6 +424,10 @@ void App::load_gameplay() {
             x.label = t.value("label", std::string());
             x.map = t.value("map", std::string());
             x.move_only = t.value("move_only", false);
+            x.team = t["team"].is_number() ? t["team"].get<int>() : 0;
+            x.hud = t["hud"].is_number() ? t["hud"].get<int>() : 0;
+            for (auto& q : t.value("radii", json::array()))
+                x.radii.push_back({q.value("r", 0.0f), q.value("what", std::string()), q.value("main", false)});
             for (auto& u : t.value("members", json::array())) x.members.push_back(uid_from_hex(u.get<std::string>()));
             for (auto& u : t.value("companions", json::array())) x.companions.push_back(uid_from_hex(u.get<std::string>()));
             int k = (int)msg.things.size();
@@ -496,6 +505,15 @@ void App::ms_check_tick() {
         for (auto& x : r.value("errors", json::array())) msg.errors.push_back(x.get<std::string>());
         for (auto& x : r.value("warnings", json::array())) msg.warnings.push_back(x.get<std::string>());
         msg.counts = r.value("counts", json::object());
+        msg.terr_preview.clear();
+        for (auto& [u, pcs] : r.value("territories", json::object()).items()) {
+            auto& v = msg.terr_preview[u];
+            for (auto& q : pcs) {
+                std::vector<V3> poly;
+                for (auto& c : q) poly.push_back(V3(c[0], c[1], 0));
+                v.push_back(poly);
+            }
+        }
     });
 }
 
@@ -761,24 +779,35 @@ void App::ms_labels(ImDrawList* dl) {
         float w = p.x * vpm.m[3] + p.y * vpm.m[7] + p.z * vpm.m[11] + vpm.m[15];
         if (w <= 0.1f) continue;
         ImVec2 sp(vp_pos.x + (x / w * 0.5f + 0.5f) * vp_size.x, vp_pos.y + (0.5f - y / w * 0.5f) * vp_size.y);
-        const std::string& lb = msg.things[it->second].label;
+        // "Scoring zone, team 1 - 5 m" in its side's colour (Domination points gold: "Domination point A - 8 m")
+        const MsThing& th = msg.things[it->second];
+        std::string lb = th.label;
+        if (!lb.empty()) lb[0] = (char)std::toupper((unsigned char)lb[0]);
+        for (const MsRadius& rr : th.radii)
+            if (rr.main) { char b[32]; snprintf(b, sizeof b, " - %.0f m", rr.r); lb += b; break; }
+        uint32_t tc = th.kind == "domination_point" ? mp_col(MP_GOLD) : mp_team_col(th.team);
         ImVec2 ts = ImGui::CalcTextSize(lb.c_str());
-        dl->AddRectFilled(ImVec2(sp.x - ts.x / 2 - 3, sp.y - 1), ImVec2(sp.x + ts.x / 2 + 3, sp.y + ts.y + 1), IM_COL32(10, 30, 50, 200), 3);
-        dl->AddText(ImVec2(sp.x - ts.x / 2, sp.y), IM_COL32(120, 210, 255, 255), lb.c_str());
+        dl->AddRectFilled(ImVec2(sp.x - ts.x / 2 - 4, sp.y - 2), ImVec2(sp.x + ts.x / 2 + 4, sp.y + ts.y + 2), IM_COL32(12, 14, 18, 215), 3);
+        dl->AddRect(ImVec2(sp.x - ts.x / 2 - 4, sp.y - 2), ImVec2(sp.x + ts.x / 2 + 4, sp.y + ts.y + 2), tc, 3);
+        dl->AddText(ImVec2(sp.x - ts.x / 2, sp.y), tc, lb.c_str());
     }
 }
 
 void App::ms_draw() {
     if (!scene || workspace || !ms_show_bounds || !msg.areas_loaded || mode_record < 0) return;
-    std::vector<LineVert> l;
+    std::vector<LineVert> l, zt;
     for (int a = 0; a < (int)msg.areas.size(); a++) {
         const MsArea& x = msg.areas[a];
         if (!ms_area_in_mode(x)) continue;
         bool edit = a == ms_area;
-        if (x.kind == "oob") {
+        bool terr = x.kind == "divider" || x.kind == "territory";
+        bool changed = edits.cur.map.contains("boundaries") && edits.cur.map["boundaries"].contains(x.uid);
+        if (x.kind == "territory" && !edit) continue;     // (the territories' own outlines show it)
+        if (x.kind == "oob" || terr) {
             std::vector<V3> c = ms_corners(a);
-            uint32_t col = edit ? rgba(1, 0.45f, 0.2f, 1) : rgba(1, 0.3f, 0.25f, 0.85f);
-            uint32_t top = edit ? rgba(1, 0.45f, 0.2f, 0.6f) : rgba(1, 0.3f, 0.25f, 0.35f);
+            for (auto& p : c) p.z = terr ? mp_zone_height(x) : p.z;
+            uint32_t col = edit ? rgba(1, 0.45f, 0.2f, 1) : terr ? rgba(1, 1, 1, changed ? 0.95f : 0.6f) : rgba(1, 0.3f, 0.25f, 0.85f);
+            uint32_t top = edit ? rgba(1, 0.45f, 0.2f, 0.6f) : terr ? rgba(1, 1, 1, 0.25f) : rgba(1, 0.3f, 0.25f, 0.35f);
             size_t n = x.closed ? c.size() : c.size() - 1;
             for (size_t i = 0; i < n && c.size() >= 2; i++) {
                 V3 p = c[i], q = c[(i + 1) % c.size()];
@@ -802,13 +831,36 @@ void App::ms_draw() {
                     l.push_back({x.corners[(i + 1) % x.corners.size()] + V3(0, 0, 0.1f), rgba(0.7f, 0.7f, 0.7f, 0.4f)});
                 }
         } else {
-            uint32_t col = rgba(0.35f, 0.7f, 1, 0.8f);
-            for (auto& p : x.polygons)
-                for (size_t i = 0; i < p.size(); i++) {
-                    l.push_back({p[i] + V3(0, 0, 0.15f), col}); l.push_back({p[(i + 1) % p.size()] + V3(0, 0, 0.15f), col});
+            // a gameplay zone in its side's colour (mpview.inc: a territory its team's, a Domination zone gold), at its
+            // objective's height, filled faintly; the cuts between its convex pieces aren't edges of the zone
+            uint32_t col = mp_zone_col(x, 0.85f), fill = mp_zone_col(x, 0.07f);
+            float dz = mp_zone_height(x) - x.z + 0.15f;
+            // a territory as the edited divider / outer edge cut it (the engine's preview), else the map's
+            std::vector<std::vector<V3>> polys = x.polygons;
+            auto pv = msg.terr_preview.find(x.uid);
+            if (pv != msg.terr_preview.end()) {
+                polys = pv->second;
+                for (auto& q : polys) for (auto& p : q) p.z = x.z;
+            }
+            std::vector<std::pair<V3, V3>> segs;
+            for (auto& p : polys)
+                for (size_t i = 0; i < p.size(); i++) segs.push_back({p[i], p[(i + 1) % p.size()]});
+            auto shared = [&](const std::pair<V3, V3>& e) {
+                for (auto& o : segs)
+                    if (length(o.first - e.second) < 0.1f && length(o.second - e.first) < 0.1f) return true;
+                return false;
+            };
+            for (auto& e : segs)
+                if (!shared(e)) { l.push_back({e.first + V3(0, 0, dz), col}); l.push_back({e.second + V3(0, 0, dz), col}); }
+            for (auto& p : polys)
+                for (size_t i = 1; i + 1 < p.size(); i++) {
+                    zt.push_back({p[0] + V3(0, 0, dz), fill});
+                    zt.push_back({p[i] + V3(0, 0, dz), fill});
+                    zt.push_back({p[i + 1] + V3(0, 0, dz), fill});
                 }
         }
     }
+    if (!zt.empty()) renderer.draw_tris(zt, false);
     renderer.draw_lines(l, true);
 }
 
@@ -848,17 +900,28 @@ void App::ui_map_panel_ms2() {
             if (!ms_area_in_mode(x)) continue;
             ImGui::PushID(a);
             bool changed = edits.cur.map.contains("boundaries") && edits.cur.map["boundaries"].contains(x.uid);
-            if (x.kind == "oob") {
+            if (x.kind == "oob" || x.kind == "divider" || x.kind == "territory") {
+                bool terr = x.kind != "oob";
                 bool on = ms_area == a;
                 if (ImGui::Checkbox("##edit", &on)) { ms_area = on ? a : -1; ms_corner = -1; if (on) selection.clear(); }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Edit its corners: click a corner post in the viewport, drag it with the gizmo");
                 ImGui::SameLine();
-                ImGui::TextColored(changed ? ImVec4(0.5f, 1, 0.6f, 1) : ImVec4(1, 0.55f, 0.45f, 1), "out of bounds: %s (%d corners%s)%s",
-                                   x.name.c_str(), (int)ms_corners(a).size(), x.closed ? "" : ", open", changed ? " - changed" : "");
+                if (terr)
+                    ImGui::TextColored(changed ? ImVec4(0.5f, 1, 0.6f, 1) : ImVec4(0.92f, 0.92f, 0.95f, 1), "%s (%d points)%s",
+                                       x.kind == "divider" ? "Territories: the line between the teams" : "Territories: their outer edge",
+                                       (int)ms_corners(a).size(), changed ? " - changed" : "");
+                else
+                    ImGui::TextColored(changed ? ImVec4(0.5f, 1, 0.6f, 1) : ImVec4(1, 0.55f, 0.45f, 1), "out of bounds: %s (%d corners%s)%s",
+                                       x.name.c_str(), (int)ms_corners(a).size(), x.closed ? "" : ", open", changed ? " - changed" : "");
                 if (ImGui::IsItemHovered()) {
                     std::string m;
                     for (auto& s : x.modes) m += (m.empty() ? "" : ", ") + s;
-                    ImGui::SetTooltip("Used by: %s - one outline for all of them", m.c_str());
+                    if (terr)
+                        ImGui::SetTooltip("Artifact Assault (%s): move its points and both teams' territories are cut again -\n"
+                                          "each team keeps the side its artifact stands on (its scoring zone and starts must stay\n"
+                                          "there too). The divider must cross the outer edge twice.", m.c_str());
+                    else
+                        ImGui::SetTooltip("Used by: %s - one outline for all of them", m.c_str());
                 }
                 if (on) {
                     std::vector<V3> c = ms_corners(a);
@@ -890,7 +953,7 @@ void App::ui_map_panel_ms2() {
                     } else {
                         ImGui::TextDisabled("Click a corner post in the viewport.");
                     }
-                    if (changed && ImGui::SmallButton("Put the boundary back")) { ms_set_corners(a, x.corners); edits.commit(); ms_corner = -1; }
+                    if (changed && ImGui::SmallButton(terr ? "Put it back" : "Put the boundary back")) { ms_set_corners(a, x.corners); edits.commit(); ms_corner = -1; }
                     ImGui::Unindent();
                 }
             } else {

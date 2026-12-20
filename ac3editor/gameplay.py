@@ -56,7 +56,7 @@ import numpy as np
 
 from . import mapdata as M  # first: puts forgelib and ac3codec on the path
 from . import collision, duplicate, games, mopp, spawns
-from .newmodel import _comp, _cell_of, morton
+from .newmodel import _comp, _cell_of, has_fake_cells, morton
 from ac3codec import Handle, Obj, Ptr, Ref, Root  # noqa: E402
 from datafile import compress, decompress  # noqa: E402  (forgelib)
 from forge_write import ArchiveImage, set_payload, write  # noqa: E402  (forgelib)
@@ -1147,9 +1147,12 @@ def apply(src, dest, info, p, log=print):
 
     # the grid (cell kinds go to the cell under them)
     grid = cells = None
+    fake_cells = False
     for u, c in A.cls_of.items():
         if c == "World":
-            g = C.decode(A.body(u)["body"]).obj.fields["GridLayout"].fields
+            fields = C.decode(A.body(u)["body"]).obj.fields
+            fake_cells = has_fake_cells(fields)
+            g = fields["GridLayout"].fields
             grid = tuple(struct.unpack("<i", g[k])[0] for k in ("BottomLeftX", "BottomLeftY", "CellSize",
                                                                   "GridDimensionLevel0"))
     cells = {r.index for r in A.recs if r.name.startswith("Cell")}
@@ -1312,7 +1315,7 @@ def apply(src, dest, info, p, log=print):
                 blockers.extend(_blockers(S, C, SA, o, D))
                 n = copy.deepcopy(o)
                 _renew(n, mapping)
-                _move_tree(S, n, D, cell_ix)
+                _move_tree(S, n, D, cell_ix if fake_cells else 0xFFFF)
                 for e in _bundle_ents(n):
                     for c in _comps(S, e):
                         if "IsMerged" in c.fields:

@@ -310,6 +310,17 @@ class _Scene:
         o.fields["0x4D2CE1F6"].id = tree.obj.id
         o.fields["0x6A6EB85B"].id = coordinator_of(tree)[0].id
 
+    def kill(self, actor, start, end):
+        """The game's KillClip on one of the scene's actors: the game resolves the actor's selector to the spawned NPC
+        and kills it (the room's DeadBodies scene does the same)."""
+        o = self.clip((N.HOME, "Scene_VRC_Social_DeadBodies_Body_001", "KillClip"), start, end)
+        o.fields["ControlledActor"] = Ptr(PARENT, actor.id, None)
+        return o
+
+    def clean(self, start, end):
+        """The game's MrCleanClip as ResetMission uses it: unspawns dead bodies and resets the gameplay state."""
+        return self.clip((N.HOME, "Scene_ResetMission_Command", "MrCleanClip"), start, end)
+
 
 def _script(scene, spec, start, race, points):
     """The stages of a race (above). `scene(n)` -> a script of n stages after the first."""
@@ -329,7 +340,7 @@ def _script(scene, spec, start, race, points):
     for a, text in ((won, spec["won"]), (lost, spec["lost"])):
         s.activate(race_actor, False, a, a + 1)
         s.message(text, 4, a, a + 1)
-        s.after(5, a, a + 1, then=0)
+        s.after(0.1, a, a + 1, then=0)
 
 
 def fresh_ids(image, base, taken):

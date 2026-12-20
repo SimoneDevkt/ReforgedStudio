@@ -111,26 +111,26 @@ def find_hash(b,name,start=0):
 
 
 def mesh(b):
-    # Measured 24-byte vertices, 16-bit indices, 20-byte primitives.
-    # Talal has many skinned meshes: variable bone preamble and 32-byte vertices.
-    # Do not use the static position/UV formula for these meshes.
-    if len(b)>=23 and b[9:10]==b'\x01':
-        n=u32(b,17)
-        off=27+76*n
-        if off+44<=len(b) and u32(b,off)==H('CompiledMesh') and u32(b,off+12)==32:
-            raise ValueError('unsupported skinned AC1 mesh (32-byte vertices)')
-    # Cloth/vegetation meshes can have a variable simulation preamble.
-    # Accept only a uniquely framed, validated static compiled section.
+    # Measured 24-byte vertices (static) or 32-byte vertices (skinned props/characters:
+    # haystacks, carts, scaffolds, gates, doors, cages...).
+    # Accept only a uniquely framed, validated compiled section.
     offsets=[]
     p=9
     while (p:=find_hash(b,'CompiledMesh',p))>=0:
         if p+44<=len(b):
             section,fmt,stride,vb,ib,wide,_,count,_,_=struct.unpack_from('<10I',b,p+4)
-            if fmt==22 and stride==24 and vb>0 and vb%stride==0 and ib%2==0 and wide==0 and count>0 and p+44+vb+ib+20*count<=p+8+section<=len(b):
-                offsets.append(p)
+            if fmt==22 and stride in (24,32) and vb>0 and vb%stride==0 and ib%2==0 and wide==0 and count>0 and p+44+vb+ib+20*count<=p+8+section<=len(b):
+                offsets.append((p,stride))
         p+=4
     need(len(offsets)==1,'Unknown AC1 mesh framing')
-    p=offsets[0]
+    p,stride=offsets[0]
+    if stride==32:
+        import ac1_chars
+        res=ac1_chars._mesh(b)
+        if isinstance(res,tuple):
+            xyz,ts,uv,pr,mats,_skin=res
+            return xyz,ts,uv,pr,[U32.pack(m) for m in mats]
+        raise ValueError(res)
     stride,vb,ib=(u32(b,p+i) for i in (12,16,20))
     count=u32(b,p+32)
     start_data=p+44
@@ -313,23 +313,46 @@ def load(archive, cache, log=print, decoder=None, terrain=False):
             if not members:skip['unresolved EntityGroup']+=1
             entity_rows.extend((rec,e,r.name) for e in members)
     seen_entities=set()
+    b_vis=U32.pack(H('Visual')); b_skel=U32.pack(H('SkeletonComponent'))
     for rec,r,group in entity_rows:
         if r.uid is None or r.uid in seen_entities:continue
         seen_entities.add(r.uid)
         b=r.body
         try:m=matrix(b)
         except ValueError:skip['invalid entity matrix']+=1;continue
-        vis=None;shapes=[];comps=['(not decoded)']  # read-only, opaque components
-        k=find_hash(b,'Visual',73)
-        if k>=0 and b[k+4:k+5]==b'\x01':vis=b[k+5:k+9]
+        vis=None;more=[];shapes=[];comps=['(not decoded)']  # read-only, opaque components
+        has_skel=b.find(b_skel,73)>=0
+        raw_vis=[]
+        pos=73
+        while (pos:=b.find(b_vis,pos))>=0:
+            if pos+9<=len(b) and b[pos+4]==1:
+                u=b[pos+5:pos+9]
+                if u!=bytes(4) and u not in raw_vis:raw_vis.append(u)
+            pos+=4
+        if raw_vis:vis=raw_vis[0]
         k=find_hash(b,'RigidBody',73)
         if k>=0 and b[k+20:k+24] in md.shapes:shapes.append(b[k+20:k+24])
-        mid=lods.get(vis,vis)
-        if mid not in meshes:
-            if vis:skip['unresolved visual']+=1
-            mid=None
-        md.entities.append(Entity(r.name,r.uid,tuple(m.ravel()),mid,vis,shapes,comps,group=group,record=rec,layer=None))
-    used={e.mesh for e in md.entities if e.mesh is not None}
+        if has_skel:
+            mid=lods.get(vis,vis)
+            if mid not in meshes:
+                if vis:skip['unresolved visual']+=1
+                mid=None
+        else:
+            resolved=[]
+            for v in raw_vis:
+                rm=lods.get(v,v)
+                if rm in meshes and rm not in resolved:
+                    # keep primary visual plus distinct secondary props; skip redundant _LOD1/_LOD2 stand-ins
+                    if resolved and meshes[rm][0].lower().endswith(('_lod1','_lod2','_lod_01','_lod_02')):
+                        continue
+                    resolved.append(rm)
+            if resolved:
+                mid=resolved[0];more=resolved[1:]
+            else:
+                if vis:skip['unresolved visual']+=1
+                mid=None
+        md.entities.append(Entity(r.name,r.uid,tuple(m.ravel()),mid,vis,shapes,comps,group=group,record=rec,layer=None,more=more))
+    used={e.mesh for e in md.entities if e.mesh is not None}|{m for e in md.entities for m in getattr(e,'more',())}
     md.meshes={k:v for k,v in meshes.items() if k in used};md.mesh_extra={k:extra[k] for k in used}
     if terrain:
         import ac1_terrain

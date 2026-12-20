@@ -41,6 +41,16 @@ KIND_LABEL = {"hiding_spot": "hiding spot", "bench": "bench", "chase_breaker": "
               "blend_group": "blend group"}
 _READ = {}
 
+# The objectives' radii, metres - the game rules' own: AC3MP's game-mode settings (the server's gamesettings CXB,
+# gamemode_ctf_2 GBrick_CTFLoop: ScoreZoneRadius, FlagPickRadius, FlagJammingRadius, BaseJammingRadius;
+# gamemode_domination: ControlDistance). The map holds none of them: CTFScoreZoneComponent names an object no archive
+# has, ControlPointComponent's own 6.0 isn't the capture distance. [(radius, what, main)]: main = drawn solid.
+RADII = {
+    "scoring_zone": [(5.0, "scoring zone", True), (25.0, "base jamming", False)],
+    "artifact": [(5.0, "pick-up", True), (25.0, "artifact jamming", False)],
+    "domination_point": [(8.0, "capture area", True)],
+}
+
 
 def things(archive):
     """{uid: Thing} of a map's gameplay objects (every kind), once per file version per process."""
@@ -102,6 +112,7 @@ def _row(th, info=None):
                 matrix=np.asarray(th.matrix, np.float64).reshape(-1).round(5).tolist(),
                 members=[u.hex() for u in th.members], companions=[u.hex() for u in th.companions],
                 records=list(th.records), team=th.team, hud=th.hud, move_only=th.kind in MOVE_ONLY,
+                radii=[dict(r=r, what=w, main=m) for r, w, m in RADII.get(th.kind, [])],
                 modes=[spawns.mode_label(r) for r in (th.modes(info) if info and th.kind in MOVE_ONLY else [])])
 
 

@@ -39,6 +39,24 @@ The menu bar switches between the two workspaces: **Maps** and **Characters**.
 
 ## Maps
 
+### Creating an AC3 multiplayer mod
+
+Choose **File > New map (AC3 Multiplayer)**. Give the map a unique name using up to 47 ASCII letters,
+digits, spaces, underscores or hyphens. The first character must be a letter or digit. The first time,
+select `DataPC_ACGA_FisherVillage.forge` in the Fisher Village 1.0 or Arena 1.1 package with its matching
+UI forge. Studio keeps a local blank template for future maps. The first build can take several minutes.
+
+The map opens with a 128 × 128 m floor, pedestrian paths, spawns, boundaries and mode objectives.
+Find the original under **Maps > AC3 multiplayer mods**. Use **File > Save project** for edits and reopen
+that project to continue editing. Creation exports the blank map. **Ctrl+B** exports each verified edit
+as a new package. In the **Build** panel, **Open exported package** shows the package for this session.
+
+With the game closed, copy the whole `RS_…` folder into `AC3MP_Mods` beside `AC3MP.exe` on each
+mod-enabled client. Use the same package on all clients. Add the decimal map ID shown in **Build** to
+the server's **MOD PRIVATE** playlist (40) for each new map. Rebuilds keep the ID. The server playlist
+is managed separately. The game uses the package's own world and UI archives. The preview artwork
+and starting layout come from the template.
+
 ### Opening and looking around
 
 * **Maps** (left): double-click a map. The first open of a map takes a few seconds; after that it opens at once.
@@ -48,8 +66,27 @@ The menu bar switches between the two workspaces: **Maps** and **Characters**.
   sets the speed). Middle-drag pans, **Alt + left drag** orbits, **F** frames the selection, **Home** the whole map,
   **T** looks straight down.
 * **Show** menu: collision, climb edges, blend groups, the navmesh, crowd routes, markers, volumes, spawn labels.
-* **Game mode** (toolbar): shows one mode's objects - its spawn points (green: respawns, yellow-green: match starts),
-  its boundaries and its mode objects.
+* **Game mode** (toolbar): shows one mode as the game plays it. The game's modes come first by their players' names
+  (Artifact Assault, Domination, Manhunt, Wolfpack...), the map's other data blocks in a submenu. On an AC3
+  multiplayer map the mode shows:
+  - its **spawn points** as dots, as the singleplayer people view draws its groups: green for either team, blue for
+    team 1, red for team 2, labelled when near ("Start T1", "Respawn"), what it is under the mouse; click a dot to
+    select it (W moves, E turns);
+  - its **objectives at the rules' own size**: Artifact Assault's scoring zones and artifacts (5 m, filled, in the
+    team's colour; the 25 m jamming round them dashed), Domination's capture areas (8 m, gold, A / B / C). The radii
+    are the game's mode settings (the server's), not stored in the map;
+  - its **territories** (Artifact Assault, filled in the team's colour) and **Domination zones** (gold), its
+    out-of-bounds outline (red);
+  - a **legend** (bottom left; Show > Legend) with what each colour is and how many there are.
+* **Show > People standing** draws each blend group as a dot ("Static Drinkers x7"; click it to select and move the
+  group) and a small dot where each of its NPCs stands; **Show > People walking** the crowd routes as amber dotted
+  lanes with an arrow every 8 m the way people go (grey: a route switched off).
+* **Objectives** (artifacts, scoring zones, Domination points) have a dot too: click it and move it with W - its rings
+  and zone go with it (an artifact and its scoring zone must stay in their team's territory).
+* **Artifact Assault territories** (Map panel > Boundaries, with Artifact Assault shown): *Territories: the line between
+  the teams* and *their outer edge* are edited like an out-of-bounds outline (tick it, click a point post, drag it with
+  the gizmo; insert or remove points). Both territories are cut again as you drag (each team keeps the side its
+  artifact stands on); the build rebuilds their walls and checks them. The line must cross the outer edge twice.
 
 ### Selecting and editing
 
@@ -159,7 +196,7 @@ With the singleplayer folder set:
     between which points.
 * **A race on a new Brotherhood map**: in **Map**, **+ New race**, then click the ground: first the start, then the
   points to run through, in order; **Enter** ends. In the game, walking into the start begins the countdown and shows
-  the points one at a time; reach the last one in time to win. Won or lost, 5 seconds later the start is back. While
+  the points one at a time; reach the last one in time to win. Won or lost, the start is back at once. While
   a mission (a race or a kill) runs, the other missions' start points are hidden and their zones do nothing; they come
   back when it ends.
   - In the viewport, drag the points to move them; drag a small point between two to add one; **Delete** removes the
@@ -169,8 +206,8 @@ With the singleplayer folder set:
 * **A kill mission on a new Brotherhood map**: in **Map**, under *Missions*, **+ New kill**, then click the ground: first
   the start, then where the targets are (1 to 8); **Enter** ends. In the game, walking into the start brings the
   targets in (marked on the map and counted on screen), shows "Kill the targets." and starts the countdown; kill them
-  all in time to win; 5 seconds after winning or losing it starts over from the start (the targets come back as they
-  first did).
+  all in time to win; a moment after winning or losing the start is back (the mission can be taken again and the
+  targets come back as they first did).
   - **Targets**: the list of the mission's targets; pick one (or click it in the viewport) to set its **Soldier** (the
     guards' kinds) and whether it stands or walks: **+ Walk** then click the points it walks after its own place, in
     order (**Enter** ends; to walk a round, put the last point on its place); **Stand still** takes the walk away.
@@ -180,8 +217,10 @@ With the singleplayer folder set:
     one of the game's mission cards (**Popup**: its title, text and image, in the game's language) with **Accept** and,
     if **Can be declined** is on, **Decline** (declining reloads the map) - and killing the targets ends it with the
     game's synchronization; if the time runs out the mission fails (the game's failure, not just the message).
-    5 seconds after winning or failing, the game's mission is reset so it can be taken again and its start point is
-    back.
+    Right after winning the game's mission is reset so it can be taken again and its start point is back; after a
+    failure and its retry (or a respawn) the mission starts again at once, with no start point showing; **Restart**
+    in the pause menu restarts it the same way, **Abandon** leaves it and brings its start point back (the spawned
+    target is still left in the map by Abandon: its cleanup is not working yet).
     Installing the map also makes the game's mission list (DataPC.forge, one file for every
     map) again from its original, with every installed map's missions; putting a map back takes its missions out.
   - **Notoriety at maximum while it runs**: from the moment Ezio walks into the start until the mission ends, he is
@@ -231,7 +270,10 @@ With the singleplayer folder set:
   the dens...), in the same way.
 * **AC1**: **Show > People** draws its "NPC traps" - the soldiers' posts, patrols and blocks, archers, guard circles,
   harassers, vigilantes, carriers and scholars - where they stand, their kind read from their names (how many come,
-  their paths and the civilian areas aren't read yet); **Show > The map's navmesh** works as above. No missions.
+  their paths and the civilian areas aren't read yet); **Show > Missions...** lists the missions from `DataPC.forge`
+  (`AssassinsCreed` + `MissionMemoryFile` / `Strings_*_MGB`) with their official titles, investigation clues, steps
+  (assassinations, pickpockets, interrogations, eavesdropping, informers, bureaus, viewpoints, save citizens, scenes)
+  and `TriggerZone` sphere/box outlines; **Show > The map's navmesh** works as above.
 * **AC2**: the people, missions and navmesh views above work on its maps too (Florence, Venice, Monteriggioni...).
   People and missions read AC2's object schema from the game's exe (AssassinsCreedIIGame.exe): an exe whose code is
   wrapped has none to read, and those two views then say so.
@@ -286,14 +328,15 @@ Install refuses.
 * **Changes** (bottom): every change in one list, with undo; **Build** (Ctrl+B) makes a test DataPC; **Test in game**
   (F5) builds, installs, starts the game and puts the original back when it closes.
 * **Test builds** (bottom): your builds, to install or delete.
-* **Brotherhood's, Revelations' and AC2's characters (read only)**: below AC3's personas, *Brotherhood: guards /
-  citizens / courtesans / unique / Ezio / horses ...*, *Revelations: ...* and *AC2: ...* list every character of each
-  game's maps and its shared DataPC, each once (AC2's need its object schema, read from AssassinsCreedIIGame.exe: an
-  exe whose code is wrapped has none, and AC2's are then left out - the Log says so). Open one to see it as the game builds it: each part's model in its
-  bind pose with its colour map. The Inspector's **Look** lists the character's tables that offer other parts (the
-  heads, the hats, the dresses... with each row's weight): pick a row to see it. Skin, eye and garment tints aren't
-  applied, parts the game switches by state (Ezio's hood up and down, the parachute) are all drawn - untick them in
-  Parts - and nothing can be changed, built or animated. The first time the list is read takes about half a minute.
+* **Brotherhood's, Revelations', AC2's and AC1's characters (read only)**: below AC3's personas, *Brotherhood: guards /
+  citizens / courtesans / unique / Ezio / horses ...*, *Revelations: ...*, *AC2: ...* and *AC1: Altair / unique /
+  assassins / present day / guards / citizens / horses ...* list every character of each game's maps and shared
+  archives, each once (AC2's need its object schema, read from AssassinsCreedIIGame.exe: an exe whose code is wrapped
+  has none, and AC2's are then left out - the Log says so). Open one to see it as the game builds it: each part's model
+  in its bind pose (AC1: skinned onto its skeleton's rest pose) with its colour map. The Inspector's **Look** lists the character's tables that offer other parts
+  (the heads, the hats, the dresses... with each row's weight): pick a row to see it. Skin, eye and garment tints
+  aren't applied, parts the game switches by state (Ezio's hood up and down, the parachute) are all drawn - untick them
+  in Parts - and nothing can be changed, built or animated. The first time the list is read takes about half a minute.
 
 ## Files
 

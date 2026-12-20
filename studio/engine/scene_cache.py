@@ -44,7 +44,9 @@ def cache_path(archive, is_ac2=False, tag=None):
         from ac2editor.ac2data import AC2_CACHE_VERSION
         t = tag or "ac2"
         return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_{t}v{AC2_CACHE_VERSION}_s{VERSION}.ac3s")
-    return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_s{VERSION}.ac3s")
+    # (the reader's version too: a mapdata fix - skinned meshes posed, v8 - redraws the maps already opened)
+    return os.path.join(CACHE, f"{os.path.basename(archive)}_{st.st_size}_{int(st.st_mtime)}_m{mapdata.CACHE_VERSION}"
+                               f"_s{VERSION}.ac3s")
 
 
 def u32(uid):

@@ -31,11 +31,12 @@ for _p in (REPO, FORGE_REPO):
 
 import datafile  # noqa: E402
 from forge import Forge  # noqa: E402
+from ac3editor import realtree  # noqa: E402
 from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 6
+AC2_CACHE_VERSION = 10             # (9: AC2 VertexFormat 0 scale 16/32767; 10: RealTreeMesh trees)
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -46,6 +47,7 @@ T_ENTITY = _h("Entity")
 T_ENTITY_GROUP = _h("EntityGroup")
 T_VISUAL = _h("Visual")
 T_MESH = _h("Mesh")
+T_REAL_TREE = _h("RealTreeMesh")
 T_LOD_SELECTOR = _h("LODSelector")
 T_LOD_DESCRIPTOR = _h("LODDescriptor")
 T_MESH_DATA = _h("MeshData")
@@ -69,6 +71,18 @@ T_DATA_LAYER = _h("DataLayerFilter")
 
 B_ENTITY = struct.pack("<I", T_ENTITY)
 B_VISUAL = struct.pack("<I", T_VISUAL)
+T_SKELETON = _h("Skeleton")
+B_SKELETON_COMP = struct.pack("<I", _h("SkeletonComponent"))
+B_MESH_BONE = struct.pack("<I", _h("MeshBone"))
+
+
+def _skeleton_of(buf):
+    """An entity's SkeletonComponent's Skeleton (the Visual's layout: Active at +4, a link flag at +5, the id at +7)."""
+    k = buf.find(B_SKELETON_COMP)
+    if k < 0 or k + 11 > len(buf) or buf[k + 5] != 1:
+        return None
+    oid = struct.unpack_from("<I", buf, k + 7)[0]
+    return _uid_bytes(oid) if oid else None
 B_INERT = struct.pack("<I", T_INERT)
 B_RIGID_BODY = struct.pack("<I", T_RIGID_BODY)
 B_GUIDANCE = struct.pack("<I", T_GUIDANCE)
@@ -97,6 +111,7 @@ KNOWN_CLASS_NAMES = {
     T_ENTITY: "Entity",
     T_ENTITY_GROUP: "EntityGroup",
     T_MESH: "Mesh",
+    T_REAL_TREE: "RealTreeMesh",
     T_LOD_SELECTOR: "LODSelector",
     T_MESH_SHAPE: "MeshShape",
     T_MATERIAL: "Material",
@@ -224,7 +239,8 @@ def _detect_layout_uncached(ap):
             pass
 
     # AC3 multiplayer archives share the v25 texture layout with ACB SP, so the sniff below would misread them.
-    if os.path.basename(nc).startswith("datapc_ac3mp_"):
+    # Converted multiplayer maps keep their original prefix, including inside AC3MP_Mods.
+    if os.path.basename(nc).lower().startswith(("datapc_ac3mp_", "datapc_acga_", "datapc_ac2mp_", "datapc_acfe_")):
         return None
 
     # Binary sniff: inspect TextureMap (CompiledTextureMap@78 => AC2; @82 + 61B footer => ACB SP)
@@ -384,7 +400,7 @@ def _parse_entity(oid, name, body, rec_name, group=None, mat_off=10):
         return None
     visual, shapes, comps = _parse_components(body[mat_off + 64:])
     return Entity(name, _uid_bytes(oid), m, None, visual, shapes, comps, group=group, record=rec_name, layer=None,
-                  more=_other_visuals(body[mat_off + 64:]))
+                  more=_other_visuals(body[mat_off + 64:]), skeleton=_skeleton_of(body[mat_off + 64:]))
 
 
 def _parse_entity_group(oid, name, body, rec_name, mat_off=10):
@@ -416,14 +432,15 @@ def _parse_entity_group(oid, name, body, rec_name, mat_off=10):
     head_end = starts[0][0] if starts else len(body)
     h_vis, h_shapes, h_comps = _parse_components(body[mat_off + 64:head_end])
     out.append(Entity(name, _uid_bytes(oid), m, None, h_vis, h_shapes, h_comps, group=None, record=rec_name, layer=None,
-                      more=_other_visuals(body[mat_off + 64:head_end])))
+                      more=_other_visuals(body[mat_off + 64:head_end]), skeleton=_skeleton_of(body[mat_off + 64:head_end])))
 
     for idx, (s_off, c_oid, cm) in enumerate(starts):
         e_off = starts[idx + 1][0] if idx + 1 < len(starts) else len(body)
         c_vis, c_shapes, c_comps = _parse_components(body[s_off + mat_off + 64:e_off])
         out.append(Entity(f"{name}/{idx}", _uid_bytes(c_oid), cm, None, c_vis, c_shapes, c_comps,
                           group=name, record=rec_name, layer=None,
-                          more=_other_visuals(body[s_off + mat_off + 64:e_off])))
+                          more=_other_visuals(body[s_off + mat_off + 64:e_off]),
+                          skeleton=_skeleton_of(body[s_off + mat_off + 64:e_off])))
     return out
 
 
@@ -507,7 +524,7 @@ def _dds_bytes(body):
     return hdr + pf + caps + body[data_at:data_at + size]
 
 
-def _parse_mesh(body):
+def _parse_mesh(body, skin_scale=10.0):
     """Decode AC2 Mesh -> (verts f32 (n,3), tris u32 (m,3), uv f32 (n,2), prim i32 (m,), mat_uids) or error str."""
     md = body.find(B_MESH_DATA)
     if md < 0 or md + 11 > len(body):
@@ -547,7 +564,7 @@ def _parse_mesh(body):
     vb = np.frombuffer(body[vb_start:vb_start + n * stride], dtype=np.uint8).reshape(n, stride)
     raw = vb[:, :8].copy().view("<i2").reshape(n, 4)
     if vfmt == 0:
-        s = np.float32(10.0 / 32767.0)
+        s = np.float32(skin_scale / 32767.0)
         verts = raw[:, :3].astype(np.float32) * s
     else:
         scales = np.abs(raw[:, 3].astype(np.float32)) / np.float32(262136.0)
@@ -695,6 +712,7 @@ def edges_of(archive, uids, layout=None):
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
     mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    skin_scale = 16.0 if layout == "ac2" else 10.0
     out = {}
     with Forge(ap) as f:
         for rec in f.records:
@@ -718,6 +736,7 @@ def load(archive, use_cache=True, log=print, layout=None):
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
     mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    skin_scale = 16.0 if layout == "ac2" else 10.0
     st = os.stat(ap)
     key = f"{os.path.basename(ap)}_{st.st_size}_{int(st.st_mtime)}_{layout}_v{AC2_CACHE_VERSION}.pkl"
     cpath = os.path.join(CACHE, key)
@@ -729,6 +748,7 @@ def load(archive, use_cache=True, log=print, layout=None):
     md = MapData(ap)
     lods, raw_meshes, skipped, kinds = {}, {}, {}, {}
     material_set, tex_sets, textures = {}, {}, {}
+    skin_bodies, skel_bodies = {}, {}               # skinned meshes' and skeletons' bodies (posed after the read)
     tex_dir = os.path.join(CACHE, "textures", f"{os.path.basename(ap).rsplit('.', 1)[0]}_{layout}")
     os.makedirs(tex_dir, exist_ok=True)
 
@@ -775,13 +795,26 @@ def load(archive, use_cache=True, log=print, layout=None):
                         lods[uid] = _parse_lod_selector(body)
                 elif kind == T_MESH:
                     if uid not in raw_meshes:
-                        res = _parse_mesh(body)
+                        res = _parse_mesh(body, skin_scale=skin_scale)
                         if isinstance(res, str):
                             skip(res)
                         else:
                             verts, tris, uv, pr, mats = res
                             raw_meshes[uid] = (name, verts, tris)
                             md.mesh_extra[uid] = (uv, pr, mats)
+                            if B_MESH_BONE in body:
+                                skin_bodies[uid] = body
+                elif kind == T_REAL_TREE:
+                    if uid not in raw_meshes:
+                        res = realtree.parse_ac2_body(body)
+                        if isinstance(res, str):
+                            skip(res)
+                        else:
+                            verts, tris, uv, pr, mats = res
+                            raw_meshes[uid] = (name, verts, tris)
+                            md.mesh_extra[uid] = (uv, pr, mats)
+                elif kind == T_SKELETON:
+                    skel_bodies.setdefault(uid, body)
                 elif kind == T_MATERIAL:
                     if uid not in material_set:
                         material_set[uid] = (name, _parse_material(body))
@@ -802,6 +835,7 @@ def load(archive, use_cache=True, log=print, layout=None):
         if mid in raw_meshes:
             e.mesh = mid
             used.add(mid)
+            more = [m for m in more if "debug_null" not in raw_meshes[m][0].lower()]
         elif e.visual is not None:
             skip(f"visual is a {kinds.get(mid, 'object outside this archive')}")
             if more:                                # (a tree: its foliage not read, its trunk drawn)
@@ -811,6 +845,7 @@ def load(archive, use_cache=True, log=print, layout=None):
                     e.components.remove("VisualOff")
         e.more = list(dict.fromkeys(more))
         used.update(e.more)
+    _pose_skinned(ap, md.entities, raw_meshes, skin_bodies, skel_bodies, skip, log)
     md.meshes = {k: v for k, v in raw_meshes.items() if k in used}
     md.mesh_extra = {k: v for k, v in md.mesh_extra.items() if k in used}
 
@@ -836,6 +871,42 @@ def load(archive, use_cache=True, log=print, layout=None):
     return md
 
 
+def _pose_skinned(path, entities, raw_meshes, skin_bodies, skel_bodies, skip, log):
+    """Skinned meshes (elevators...) where the game shows them: at their entity's skeleton's rest pose (skinpose.py),
+    decoded with the game's own schema (gameread); without it (a wrapped exe) they stay as stored."""
+    want = [(m, e.skeleton) for e in entities if e.skeleton in skel_bodies
+            for m in [e.mesh] + list(e.more or []) if m in skin_bodies]
+    if not want:
+        return
+    try:
+        from ac2editor import gameread
+        from ac2editor import npcview as V
+        from ac3editor import skinpose
+        codec = gameread.worlds_for(path).codec
+    except Exception as ex:  # noqa: BLE001 - the views still open, the skinned meshes as stored
+        log(f"skinned meshes left as stored (no schema to read their bones: {ex})")
+        return
+    poses, done = {}, {}
+    for mid, sid in want:
+        if mid in done:
+            if done[mid] != sid:
+                skip("skinned mesh shared by entities with other skeletons")
+            continue
+        try:
+            if sid not in poses:
+                poses[sid] = skinpose.skeleton_pose(codec.decode(skel_bodies[sid]).obj.fields, V._obj)
+            sk = skinpose.mesh_skin(codec.decode(skin_bodies[mid]).obj.fields, V._obj)
+        except Exception:  # noqa: BLE001
+            skip("skinned mesh not decodable")
+            continue
+        v = skinpose.posed(raw_meshes[mid][1], sk, poses[sid]) if sk is not None else None
+        if v is None:
+            skip("skinned mesh with bones its skeleton hasn't")
+            continue
+        done[mid] = sid
+        raw_meshes[mid] = (raw_meshes[mid][0], v) + tuple(raw_meshes[mid][2:])
+
+
 def _runs(flags):
     out, start = [], None
     for i, f in enumerate(flags):
@@ -858,6 +929,7 @@ def climb_data(archive, log=lambda *_a: None, layout=None):
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
     mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    skin_scale = 16.0 if layout == "ac2" else 10.0
     st = os.stat(ap)
     ckey = (os.path.normcase(ap), st.st_size, int(st.st_mtime), layout)
     if ckey in _CLIMB_CACHE:

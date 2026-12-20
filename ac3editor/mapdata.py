@@ -25,6 +25,7 @@ Meshes and shapes that live in another archive (DataPC.forge) are not resolved y
 markers. The result is cached in <workspace>/cache/ (keyed by the archive's name, size and time).
 """
 from .workspace import WORK
+from . import realtree, skinpose
 import os
 import pickle
 import struct
@@ -56,7 +57,7 @@ from . import spcodec  # noqa: E402
 sys.modules.setdefault("codec27", spcodec)   # forgelib's spmaps readers decode with ac3codec too (spcodec.py)
 
 CACHE = os.path.join(WORK, "cache")
-CACHE_VERSION = 7                                         # (7: read with ac3codec + the exe schema)
+CACHE_VERSION = 11                                        # (10: multi-Visual entities; 11: RealTreeMesh trees)
 UID_MARK = b"\x00\x01"  # a uid-bearing body starts 00 01 uid(4) type(4)
 OBJECT_HEADER = 12  # u32 type, u32 body size, u32 name length
 
@@ -74,6 +75,7 @@ class Entity:
     record: str = ""         # the archive record it came from (a Cell, the World, a game-mode DataBlock)
     layer: int | None = None  # data-layer filter index (per-mode objects), None = always there
     more: list = field(default_factory=list)  # (AC2 / ACB) the LOD0 Meshes of its other Visuals, drawn with `mesh`
+    skeleton: bytes | None = None             # its SkeletonComponent's Skeleton (a skinned mesh is posed by it)
 
 
 @dataclass
@@ -269,15 +271,19 @@ def decode_shape(fields):
 
 
 def _entity(S, name, o, group=None, record="", layer=None):
-    comps, visual, shapes = [], None, []
+    comps, visuals, shapes, skeleton = [], [], [], None
     for p in o.fields.get("Components", []):
         c = _obj(p)
         if c is None:
             continue
         cn = S.name_of(c.type_hash)
         comps.append(cn)
-        if cn == "Visual" and visual is None:
-            visual = _link(c.fields.get("Object"))
+        if cn == "Visual":
+            v = _link(c.fields.get("Object"))
+            if v and v != bytes(4) and v not in visuals:
+                visuals.append(v)
+        elif cn == "SkeletonComponent" and skeleton is None:
+            skeleton = next((_link(v) for v in c.fields.values() if isinstance(v, Ref) and v.id != bytes(4)), None)
         elif cn == "InertComponent":
             rb = c.fields.get("RigidBody")
             if isinstance(rb, Obj):
@@ -285,7 +291,9 @@ def _entity(S, name, o, group=None, record="", layer=None):
                 if sid:
                     shapes.append(sid)
     m = struct.unpack("<16f", o.fields["GlobalMatrix"])
-    return Entity(name, o.id, m, None, visual, shapes, comps, group, record, layer)
+    visual = visuals[0] if visuals else None
+    more = visuals[1:] if len(visuals) > 1 else []
+    return Entity(name, o.id, m, None, visual, shapes, comps, group, record, layer, more=more, skeleton=skeleton)
 
 
 def load(archive, use_cache=True, log=print):
@@ -303,6 +311,7 @@ def load(archive, use_cache=True, log=print):
     C = Codec(S)
     md = MapData(os.path.abspath(archive))
     lods, raw_meshes, skipped, kinds = {}, {}, {}, {}
+    skins, skeletons = {}, {}                          # skinned meshes' bindings, skeletons' rest poses
     mesh_mats, material_set, tex_sets, textures = {}, {}, {}, {}
     tex_dir = os.path.join(CACHE, "textures", os.path.basename(archive).rsplit(".", 1)[0]
                            + _TEX_TAG + "_" + identity + f"_{st.st_size}_{st.st_mtime_ns}")
@@ -327,7 +336,7 @@ def load(archive, use_cache=True, log=print):
                 if os.path.exists(path):
                     textures[body[2:6]] = (name, path)
             continue
-        if cls not in ("Entity", "EntityGroup", "Mesh", "LODSelector", "MeshShape", "Material", "TextureSet"):
+        if cls not in ("Entity", "EntityGroup", "Mesh", "RealTreeMesh", "LODSelector", "MeshShape", "Material", "TextureSet", "Skeleton"):
             continue
         try:
             o = C.decode(body).obj
@@ -364,6 +373,37 @@ def load(archive, use_cache=True, log=print):
                 raw_meshes[o.id] = (name,) + r
                 mats = [_link(x) for x in o.fields.get("CompiledMeshMaterials", [])]
                 md.mesh_extra[o.id] = (extra[0], extra[1], mats)
+                if o.fields.get("Bones"):
+                    try:
+                        sk = skinpose.mesh_skin(o.fields, _obj)
+                    except (KeyError, IndexError, ValueError, struct.error):
+                        sk = None
+                    if sk is not None:
+                        skins[o.id] = sk
+        elif cls == "RealTreeMesh":
+            cm = _obj(o.fields.get("CompiledMesh"))
+            if cm is not None and cm.fields.get("Data"):
+                data = b"".join(cm.fields["Data"])
+                sub_mats = []
+                for sr in o.fields.get("0x59936024", []):
+                    so = _obj(sr)
+                    if so is not None:
+                        mu = _link(so.fields.get("Material"))
+                        si_b = so.fields.get("0x27680FFF")
+                        si = struct.unpack("<I", si_b)[0] if isinstance(si_b, (bytes, bytearray)) and len(si_b) >= 4 else len(sub_mats)
+                        if mu:
+                            sub_mats.append((si, mu))
+                r = realtree.decode(data, sub_mats)
+                if isinstance(r, str):
+                    skip(r)
+                else:
+                    verts, tris, uv, pr, mats = r
+                    raw_meshes[o.id] = (name, verts, tris)
+                    md.mesh_extra[o.id] = (uv, pr, mats)
+            else:
+                skip("RealTreeMesh missing data")
+        elif cls == "Skeleton":
+            skeletons[o.id] = skinpose.skeleton_pose(o.fields, _obj)
         elif cls == "Material":
             material_set[o.id] = (name, _link(o.fields.get("TextureSet")))
         elif cls == "TextureSet":
@@ -374,12 +414,39 @@ def load(archive, use_cache=True, log=print):
 
     used = set()
     for e in md.entities:
-        mid = lods.get(e.visual, e.visual)
-        if mid in raw_meshes:
-            e.mesh = mid
-            used.add(mid)
-        elif e.visual is not None:
-            skip(f"visual is a {kinds.get(lods.get(e.visual, e.visual), 'object outside this archive')}")
+        # Resolve primary + any extra Visuals (e.g. haystacks whose first Visual is GFX_Lock and second is the real cart)
+        raw_vis = ([e.visual] if e.visual is not None else []) + list(e.more)
+        resolved = []
+        for vis in raw_vis:
+            mid = lods.get(vis, vis)
+            if mid in raw_meshes and mid not in resolved:
+                resolved.append(mid)
+        # Drop lock-on helper shells when the entity also carries a real mesh
+        real = [m for m in resolved if "gfx_lock" not in raw_meshes[m][0].lower()]
+        if real:
+            resolved = real
+        if resolved:
+            e.mesh = resolved[0]
+            e.more = resolved[1:]
+            used.update(resolved)
+        else:
+            e.more = []
+            if e.visual is not None:
+                skip(f"visual is a {kinds.get(lods.get(e.visual, e.visual), 'object outside this archive')}")
+    # skinned meshes where the game shows them: at their entity's skeleton's rest pose (a mesh shared by entities
+    # with other skeletons keeps the first's)
+    posed_by = {}
+    for e in md.entities:
+        for mid in ([e.mesh] if e.mesh is not None else []) + list(e.more):
+            if mid in skins and e.skeleton in skeletons and mid not in posed_by:
+                v = skinpose.posed(raw_meshes[mid][1], skins[mid], skeletons[e.skeleton])
+                if v is None:
+                    skip("skinned mesh with bones its skeleton hasn't")
+                    continue
+                posed_by[mid] = e.skeleton
+                raw_meshes[mid] = (raw_meshes[mid][0], v) + tuple(raw_meshes[mid][2:])
+            elif mid in posed_by and e.skeleton != posed_by[mid]:
+                skip("skinned mesh shared by entities with other skeletons")
     md.meshes = {k: v for k, v in raw_meshes.items() if k in used}
     md.mesh_extra = {k: v for k, v in md.mesh_extra.items() if k in used}
     for mid, (mname, set_id) in material_set.items():

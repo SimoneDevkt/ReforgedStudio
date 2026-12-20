@@ -124,6 +124,29 @@ static uint32_t rgba(float r, float g, float b, float a = 1) {
     return c(r) | c(g) << 8 | c(b) << 16 | c(a) << 24;
 }
 
+// AC3 multiplayer colours and spawn teams (mpview.inc draws with them; the markers here too)
+static const float MP_TEAM[3][3] = {{0.3f, 0.95f, 0.42f}, {0.32f, 0.62f, 1.0f}, {1.0f, 0.38f, 0.3f}};   // any, 1, 2
+static const float MP_GOLD[3] = {1.0f, 0.78f, 0.18f};                                                   // Domination
+static const float MP_PEOPLE[3] = {1.0f, 0.93f, 0.72f};                                                 // pedestrians
+static const float MP_WALK[3] = {1.0f, 0.68f, 0.3f};                                                    // crowd routes
+
+static uint32_t mp_team_col(int team, float a = 1) {
+    const float* c = MP_TEAM[team == 1 || team == 2 ? team : 0];
+    return rgba(c[0], c[1], c[2], a);
+}
+static uint32_t mp_col(const float* c, float a = 1) { return rgba(c[0], c[1], c[2], a); }
+static ImU32 mp_im(uint32_t c) { return c; }
+
+// a spawn marker's team (the scene cache's note: "start, team 1 - used in ...": 0 = either team)
+static int mp_spawn_team(const Entity& e) {
+    size_t k = e.note.find("team ");
+    size_t end = e.note.find(" - ");
+    if (k == std::string::npos || (end != std::string::npos && k > end) || k + 5 >= e.note.size()) return 0;
+    char c = e.note[k + 5];
+    return c == '1' ? 1 : c == '2' ? 2 : 0;
+}
+
+
 // ------------------------------------------------------------------------------------------------ the app --
 
 struct MapEntry { std::string path, title, source, kind, section, tag, game; };
@@ -345,6 +368,27 @@ struct App {
     void people_lines(std::vector<LineVert>& rl);
     void people_draw(ImDrawList* dl);
     void ui_people_menu();
+    // AC3 multiplayer maps' gameplay view: spawns by team, objectives' radii, territories, people, the legend (mpview.inc)
+    bool mp_legend = true, show_walkers = false;
+    std::vector<int> mp_modes;
+    const Scene* mp_modes_of = nullptr;
+    std::string mode_title(int rec) const;
+    const std::vector<int>& mp_mode_records();
+    void ui_mode_combo();
+    std::vector<std::pair<int, V3>> mp_objectives() const;
+    float mp_zone_height(const MsArea& a) const;
+    uint32_t mp_zone_col(const MsArea& a, float alpha) const;
+    void mp_world();
+    void mp_overlay(ImDrawList* dl);
+    struct MpDot { int id; V3 at; uint32_t col; std::string label, tip; float label_within; };
+    std::vector<MpDot> mp_dots() const;
+    void mp_handles(ImDrawList* dl);
+    int mp_handle_at(ImVec2 m) const;
+    bool mp_route_dot(const Entity& e) const {        // a crowd route's marker, drawn as a dot instead
+        return show_markers && scene_caps.edition != "SP" && map_has_spawns() && map_has_nav() &&
+               e.components.find("CrowdFlow") != std::string::npos;
+    }
+    static const int MP_ROUTE0 = -10;                 // mp_handle_at: a crowd route k is MP_ROUTE0 - k
     // a Brotherhood singleplayer map's missions, read only (missions.inc)
     struct MissionThing { std::string name, record, role, logic, who; V3 at; int stages = 0; std::vector<V3> places, path, zone; };
     struct MissionStep { int d = 0, thing = -1; std::string kind, label, texts; };
@@ -498,6 +542,11 @@ struct App {
         char filter[64] = "";
         std::string error;
     } newmap;
+    struct NewMpMapUI {
+        bool open = false, busy = false;
+        char name[48] = {};
+        std::string source, error;
+    } mpmap;
     // File > Import a map from another game - the other games' installs (File > Settings), their maps with an import
     // recipe; the recipe run (minutes), then the new map in the Maps list and opened
     struct ImpUI {
@@ -538,6 +587,8 @@ struct App {
     bool tg_chr = false;                              // (the test is a character build: its DataPC goes in and back)
     std::string game_exe;
     struct SceneCaps {
+        std::string package;
+        uint32_t mpworld = 0;
         std::string game = "AC3", edition = "MP", game_title = "Assassin's Creed III multiplayer";
         std::string game_short = "AC3", exe_name = "AC3MP.exe", test_hint = "Training > {title}";
         bool build = true, install = true, navmesh = true, blend = true, gameplay = true;
@@ -684,6 +735,7 @@ struct App {
     int sel_region = -1;                          // the ground area shown in the Inspector (edits.cur.regions)
     bool shots_mode = false, ground_only = false;   // ground_only: draw only ground objects (holes show); shots_mode: --shots <archive> <folder> x y z dist, a ring of views round a point
     V3 shots_at; float shots_dist = 30; int shot_k = 0;
+    std::string shots_mode_label; bool shots_people = false;      // --shots ... --mode <label> --people
     std::string pending_name;
     int test_step = -1, test_wait = 0, test_exit = 0, test_placed = -1, test_watch_n = 0;
     std::string test_watch_file;
@@ -736,6 +788,8 @@ struct App {
             if (!ok) { load_state = 4; load_error = e; status = "Couldn't open the map: " + e; return; }
             std::string cache = r["cache"], archive = r["archive"], title = r["title"];
             pending_caps = SceneCaps();
+            pending_caps.package = r.value("package", std::string());
+            pending_caps.mpworld = r.value("mpworld", 0u);
             pending_caps.game = r.value("game", std::string("AC3"));
             pending_caps.edition = r.value("edition", std::string("MP"));
             pending_caps.game_title = r.value("game_title", pending_caps.game);
@@ -808,8 +862,9 @@ struct App {
         draft.clear();
         navv = NavView();
         sel_route = -1;
-        if (map_views_nav() && (show_nav || show_waypoints || show_routes)) load_nav();
+        if (map_views_nav() && (show_nav || show_waypoints || show_routes || (show_walkers && map_has_spawns()))) load_nav();
         blendv = BlendView();
+        mp_modes_of = nullptr;
         climbv = ClimbView();
         peoplev = PeopleView();
         if (people_on()) load_people();
@@ -875,6 +930,7 @@ struct App {
 
     void refresh_live() {
         if (!scene || workspace) return;
+        if (scene_caps.mpworld) { live_state = "Export to AC3MP_Mods"; from_release = true; return; }
         engine.request("status", {{"archive", scene->archive}}, [this](bool ok, const json& r, const std::string& e) {
             if (!ok) { live_state = "game: " + e; return; }
             from_release = r.value("from_release", true);
@@ -934,6 +990,9 @@ struct App {
         if (e.record >= 0 && record_hidden[e.record]) return false;
         if (!mode_shown(e)) return false;
         if ((e.flags & F_VOLUME) && !show_volumes) return false;
+        if (e.mesh < 0 && mp_route_dot(e)) return false;
+        // a boundary's or zone's own volume (a 60 m wire tent): the mode's outline and fill draw it (mpview.inc)
+        if ((e.flags & F_VOLUME) && ms_show_bounds && msg.area_uids.count(e.uid)) return false;
         if (e.mesh < 0 && !show_markers) return false;
         return true;
     }
@@ -1125,7 +1184,8 @@ struct App {
                 {"show_climb", show_climb}, {"show_blend", show_blend}, {"show_nav", show_nav},
                 {"show_guards", show_guards}, {"show_factions", show_factions}, {"show_civilians", show_civilians},
                 {"show_areas", show_areas}, {"people_within", people_range},
-                {"show_navp", show_navp}, {"show_waypoints", show_waypoints}, {"show_routes", show_routes}, {"fov", fov}, {"cam_speed", cam.speed},
+                {"show_navp", show_navp}, {"show_waypoints", show_waypoints}, {"show_routes", show_routes}, {"fov", fov},
+                {"show_walkers", show_walkers}, {"mp_legend", mp_legend}, {"cam_speed", cam.speed},
                 {"brush_r", brush_r}, {"brush_h", brush_h}, {"attach_span", attach_span}, {"carry_ground", carry_ground},
                 {"snap", snap}, {"snap_move", snap_move}, {"snap_turn", snap_turn}, {"gizmo_local", gizmo_local},
                 {"all_axes", all_axes}, {"live_follow_dist", live_follow_dist}, {"lib_hide_ground", lib_hide_ground},
@@ -1153,6 +1213,7 @@ struct App {
         b("show_areas", show_areas); fl("people_within", people_range);
         b("show_navp", show_navp); b("show_waypoints", show_waypoints); b("show_routes", show_routes); b("carry_ground", carry_ground);
         b("tg_restore", tg_restore);
+        b("show_walkers", show_walkers); b("mp_legend", mp_legend);
         b("snap", snap); b("gizmo_local", gizmo_local); b("all_axes", all_axes); b("lib_hide_ground", lib_hide_ground);
         fl("fov", fov); fl("cam_speed", cam.speed); fl("brush_r", brush_r); fl("brush_h", brush_h);
         fl("attach_span", attach_span); fl("snap_move", snap_move); fl("snap_turn", snap_turn);
@@ -2102,6 +2163,10 @@ struct App {
                 show_holes = true;
             }
             status = build_ok ? "Built and checked: " + last_dest : "Built, but the read-back check failed (see Build)";
+            if (r.contains("package")) {
+                scene_caps.package = r["package"].get<std::string>();
+                status = "Exported AC3MP mod: " + scene_caps.package;
+            }
             if (tg_state == 1) tg_after_build();
         });
         return true;
@@ -2177,7 +2242,7 @@ struct App {
             const Mesh& me = chr.scene->meshes[m];
             size_t nc = sp.infl.size() / 4;
             if (nc != me.nv) continue;
-            chr.work.resize(nc * 5);
+            chr.work.resize(nc * 3);
             for (size_t c = 0; c < nc; c++) {
                 float x = 0, y = 0, z = 0;
                 for (int j = 0; j < 4; j++) {
@@ -2188,14 +2253,10 @@ struct App {
                     y += in.w * (B[3] * in.loc[0] + B[4] * in.loc[1] + B[5] * in.loc[2] + B[10]);
                     z += in.w * (B[6] * in.loc[0] + B[7] * in.loc[1] + B[8] * in.loc[2] + B[11]);
                 }
-                float* o = &chr.work[c * 5];
-                o[0] = x; o[1] = y; o[2] = z;
-                o[3] = me.uv[c * 2]; o[4] = me.uv[c * 2 + 1];
+                chr.work[c * 3] = x; chr.work[c * 3 + 1] = y; chr.work[c * 3 + 2] = z;
             }
-            renderer.update_vertices(SLOT_CHAR, m, chr.work.data(), nc);
-            auto& pz = chr.posed[m];                   // (picking a posed part)
-            pz.resize(nc * 3);
-            for (size_t c = 0; c < nc; c++) { pz[c * 3] = chr.work[c * 5]; pz[c * 3 + 1] = chr.work[c * 5 + 1]; pz[c * 3 + 2] = chr.work[c * 5 + 2]; }
+            renderer.update_vertices(SLOT_CHAR, m, chr.work.data(), me.uv, me.idx, me.nv, me.nt);
+            chr.posed[m] = chr.work;                   // (picking a posed part)
         }
     }
     void chr_load(int id, const json& rows = json::object()) {
@@ -2583,6 +2644,60 @@ struct App {
     }
 
     // ---- a new map
+    void mpmap_open() {
+        mpmap.open = true;
+        if (mpmap.busy) return;
+        mpmap.error.clear();
+        engine.request("mp_template", json::object(), [this](bool ok, const json& r, const std::string& e) {
+            if (!ok) mpmap.error = e;
+            else if (mpmap.source.empty()) mpmap.source = r.value("source", std::string());
+        });
+    }
+
+    void ui_mpmap() {
+        if (!mpmap.open) return;
+        ImGui::SetNextWindowSize(ImVec2(530, 335), ImGuiCond_FirstUseEver);
+        if (!ImGui::Begin("New map (AC3 Multiplayer)", &mpmap.open)) { ImGui::End(); return; }
+        ImGui::TextWrapped("Start on a flat 128 x 128 m floor with spawns, pedestrians, boundaries and objectives. "
+                           "Each name gets its own map ID. Use letters A-Z, digits, spaces, underscores or hyphens.");
+        ImGui::Spacing();
+        ImGui::BeginDisabled(mpmap.busy);
+        ImGui::InputText("Map name", mpmap.name, sizeof mpmap.name);
+        ImGui::TextWrapped("Select the Fisher Village 1.0 or Arena 1.1 map forge next to its UI forge. "
+                           "Studio saves a local template after the first build.");
+        if (ImGui::Button("Choose template...")) {
+            std::string path = file_dialog(hwnd, false, "", L"AC3MP template\0DataPC_ACGA_FisherVillage.forge\0", L"forge");
+            if (!path.empty()) mpmap.source = path;
+        }
+        ImGui::TextWrapped("%s", mpmap.source.empty() ? "No template selected" : mpmap.source.c_str());
+        ImGui::Spacing();
+        ImGui::TextWrapped("Create exports a mod. Add the map ID shown in Build to the server's MOD PRIVATE playlist.");
+        ImGui::BeginDisabled(!mpmap.name[0] || mpmap.source.empty() || engine.busy() || load_state == 1 || load_state == 2);
+        if (ImGui::Button(mpmap.busy ? "Creating and checking the map..." : "Create")) {
+            mpmap.busy = true;
+            mpmap.error.clear();
+            status = "Creating AC3MP map (the first build may take a few minutes)...";
+            engine.request("new_mp_map", {{"name", std::string(mpmap.name)}, {"source", mpmap.source}},
+                           [this](bool ok, const json& r, const std::string& e) {
+                mpmap.busy = false;
+                if (!ok) { mpmap.error = e; status = "New AC3MP map: " + e; add_log(status); return; }
+                mpmap.open = false;
+                mpmap.name[0] = 0;
+                mpmap.source.clear();
+                engine.request("maps", json::object(), [this](bool loaded, const json& list, const std::string&) {
+                    if (!loaded) return;
+                    maps.clear();
+                    for (auto& m : list["maps"]) maps.push_back(map_entry_from(m));
+                });
+                open_map(r.at("dest").get<std::string>());
+            });
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        if (!mpmap.error.empty()) ImGui::TextWrapped("%s", mpmap.error.c_str());
+        ImGui::End();
+    }
+
     void newmap_open() {
         newmap.open = true;
         newmap.asked = false;
@@ -4866,6 +4981,7 @@ void App::ui() {
     ui_bare();
     ui_spa();
     ui_newmap();
+    ui_mpmap();
     ui_imp();
     ui_missions();
     save_settings();
@@ -5011,6 +5127,7 @@ void App::ui_menu() {
         if (ImGui::MenuItem("Open project...", "Ctrl+O")) open_project();
         if (is_release_tree() && ImGui::MenuItem("Settings (the game folders, workspace, Blender)...")) setup_open();
         if (ImGui::MenuItem("New map (Brotherhood)...")) newmap_open();
+        if (ImGui::MenuItem("New map (AC3 Multiplayer)...")) mpmap_open();
         if (ImGui::MenuItem("New map from a singleplayer area...")) spa_open();
         if (ImGui::MenuItem("Import a map from another game...")) imp_open();
         if (ImGui::MenuItem("Save project", "Ctrl+S", false, scene != nullptr)) save_project(false);
@@ -5053,7 +5170,7 @@ void App::ui_menu() {
         ImGui::MenuItem("Gameplay volumes (out of bounds, zones)", nullptr, &show_volumes);
         ImGui::MenuItem("Spawn labels", nullptr, &show_labels);
         ImGui::MenuItem("Removed objects (red)", nullptr, &show_removed);
-        ImGui::MenuItem("Alpha cut-outs (leaves, fences)", nullptr, &alpha_clip);
+        ImGui::MenuItem("Alpha & translucent effects (leaves, glass, light beams)", nullptr, &alpha_clip);
         if (map_has_crowd()) {
             ImGui::Separator();
             if (ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
@@ -5068,13 +5185,13 @@ void App::ui_menu() {
     }
     if (ImGui::BeginMenu("Build")) {
         bool can_build = scene && !workspace && !map_readonly();
-        if (ImGui::MenuItem("Test in game", "F5", false, can_build && !engine.busy() && !tg_state)) test_in_game();
+        if (ImGui::MenuItem("Test in game", "F5", false, can_build && scene_caps.install && !engine.busy() && !tg_state)) test_in_game();
         if (ImGui::MenuItem("Stop testing", nullptr, false, tg_state != 0)) { tg_state = 0; status = "Stopped watching the game"; }
         ImGui::MenuItem("Put the original back when the game closes", nullptr, &tg_restore);
         ImGui::Separator();
         if (ImGui::MenuItem("Build test map", "Ctrl+B", false, can_build && !engine.busy())) build();
-        if (ImGui::MenuItem("Install into the game", nullptr, false, can_build && !last_dest.empty() && !engine.busy())) install_build();
-        if (ImGui::MenuItem("Restore the original", nullptr, false, can_build && !engine.busy())) restore_original();
+        if (ImGui::MenuItem("Install into the game", nullptr, false, can_build && scene_caps.install && !last_dest.empty() && !engine.busy())) install_build();
+        if (ImGui::MenuItem("Restore the original", nullptr, false, can_build && scene_caps.install && !engine.busy())) restore_original();
         if (map_has_ground()) {
             ImGui::Separator();
             ImGui::MenuItem("Buildings carry their ground", nullptr, &carry_ground);
@@ -5776,6 +5893,15 @@ void App::ui_project() {
                 for (auto& l : last_build.value("warnings", json::array()))
                     ImGui::TextColored(ImVec4(1, 0.75f, 0.3f, 1), "WARNING: %s", l.get<std::string>().c_str());
             }
+            if (scene_caps.mpworld) {
+                ImGui::SeparatorText("AC3MP mod");
+                ImGui::Text("Playlist 40 map ID: %u  (MpWorld %08x)", scene_caps.mpworld, scene_caps.mpworld);
+                ImGui::TextWrapped("Copy the whole package folder into AC3MP_Mods beside AC3MP.exe. "
+                                   "Ctrl+B exports your changes after verification.");
+                if (ImGui::Button("Open exported package"))
+                    ShellExecuteW(hwnd, L"open", widen(scene_caps.package).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                ImGui::TextWrapped("%s", scene_caps.package.c_str());
+            } else {
             ImGui::SeparatorText("The game");
             ImGui::TextUnformatted(live_state.c_str());
             if (!from_release)
@@ -5790,6 +5916,7 @@ void App::ui_project() {
             if (ImGui::Button("Restore the original")) restore_original();
             ImGui::EndDisabled();
             ImGui::TextDisabled("Install copies the last build over the game's map; Restore puts the release's file back.");
+            }
             ImGui::EndTabItem();
             }
         }
@@ -6425,8 +6552,16 @@ void App::ui_viewport() {
         ImGui::MenuItem("Collision (wireframe)", "C", &show_collision);
         if (scene_caps.climb && ImGui::MenuItem("Climbing (edges; the selection green / red)", nullptr, &show_climb) && show_climb) load_climb();
         if (map_has_blend()) {
-            if (ImGui::MenuItem("Blend groups' NPC slots", nullptr, &show_blend) && show_blend) load_blend();
+            if (ImGui::MenuItem("People standing (blend groups' NPCs)", nullptr, &show_blend) && show_blend) load_blend();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A dot where each NPC of a blend group stands, a tick where it looks");
         }
+        if (map_has_nav() && map_has_spawns() && scene_caps.edition != "SP") {
+            if (ImGui::MenuItem("People walking (crowd routes)", nullptr, &show_walkers) && show_walkers) load_nav();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The lanes the crowd walks: dotted, an arrow every 8 m the way they go;\n"
+                                                          "grey: a route switched off. (Show > Crowd routes edits them.)");
+        }
+        if (map_has_spawns() && scene_caps.edition != "SP")
+            ImGui::MenuItem("Legend (what the colours mean)", nullptr, &mp_legend);
         if (map_has_crowd() && ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
         ui_people_menu();
         if (scene_caps.missions) ImGui::MenuItem("Missions (read only)...", nullptr, &missionv.open);
@@ -6445,7 +6580,7 @@ void App::ui_viewport() {
         ImGui::MenuItem("Gameplay volumes (out of bounds, zones)", nullptr, &show_volumes);
         ImGui::MenuItem("Spawn labels", nullptr, &show_labels);
         ImGui::MenuItem("Removed objects (red)", nullptr, &show_removed);
-        ImGui::MenuItem("Alpha cut-outs (leaves, fences)", nullptr, &alpha_clip);
+        ImGui::MenuItem("Alpha & translucent effects (leaves, glass, light beams)", nullptr, &alpha_clip);
         ImGui::Separator();
         ImGui::SetNextItemWidth(180);
         ImGui::SliderFloat("View distance", &view_dist, 30.0f, VIEW_ALL, view_dist >= VIEW_ALL ? "everything" : "%.0f m",
@@ -6533,17 +6668,7 @@ void App::ui_viewport() {
         }
     }
     if (map_has_spawns()) {
-        ImGui::SetNextItemWidth(220);
-        const char* cur = mode_record >= 0 ? scene->records[mode_record].label.c_str() : "No game mode";
-        if (ImGui::BeginCombo("##mode", cur)) {
-            if (ImGui::Selectable("No game mode", mode_record < 0)) mode_record = -1;
-            for (size_t r = 0; r < scene->records.size(); r++)
-                if (!scene->records[r].label.empty() &&
-                    ImGui::Selectable((scene->records[r].label + "##" + scene->records[r].name).c_str(), mode_record == (int)r))
-                    mode_record = (int)r;
-            ImGui::EndCombo();
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show one game mode's objects: its spawn points and gameplay objects");
+        ui_mode_combo();
         ImGui::SameLine();
     }
     ImGui::SetNextItemWidth(90);
@@ -6630,29 +6755,10 @@ void App::ui_viewport() {
     }
     if (movers.empty() && ms_corner_gizmo()) using_gizmo = true;   // a boundary corner being dragged
 
-    // spawn labels for the shown mode
-    if (show_labels && mode_record >= 0) {
-        M4 vpm = view_m * proj_m;
-        for (size_t i = 0; i < scene->entities.size(); i++) {
-            const Entity& e = scene->entities[i];
-            if (!(e.flags & F_SPAWN) || e.record != mode_record || !visible((int)i)) continue;
-            V3 p = edits.cur.matrix[i].pos() + V3(0, 0, 1.6f);
-            if (length(p - cam.pos) > 150) continue;
-            float x = p.x * vpm.m[0] + p.y * vpm.m[4] + p.z * vpm.m[8] + vpm.m[12];
-            float y = p.x * vpm.m[1] + p.y * vpm.m[5] + p.z * vpm.m[9] + vpm.m[13];
-            float w = p.x * vpm.m[3] + p.y * vpm.m[7] + p.z * vpm.m[11] + vpm.m[15];
-            if (w <= 0.1f) continue;
-            ImVec2 sp(vp_pos.x + (x / w * 0.5f + 0.5f) * vp_size.x, vp_pos.y + (0.5f - y / w * 0.5f) * vp_size.y);
-            std::string kind = e.note.substr(0, e.note.find(" - "));
-            ImVec2 ts = ImGui::CalcTextSize(kind.c_str());
-            dl->AddRectFilled(ImVec2(sp.x - ts.x / 2 - 3, sp.y - 1), ImVec2(sp.x + ts.x / 2 + 3, sp.y + ts.y + 1),
-                              IM_COL32(15, 40, 15, 190), 3);
-            dl->AddText(ImVec2(sp.x - ts.x / 2, sp.y), (e.flags & F_START) ? IM_COL32(150, 255, 120, 255) : IM_COL32(170, 230, 170, 255),
-                        kind.c_str());
-        }
-    }
+    mp_handles(dl);                                    // spawn points and people as dots (mpview.inc)
 
     ms_labels(dl);                                     // artifacts, scoring zones, Domination points of the mode
+    mp_overlay(dl);                                    // the legend (mpview.inc)
 
     // the walker's line - where it is, the last fall, what just happened
     if (walking) {
@@ -6842,14 +6948,22 @@ void App::ui_viewport() {
                     sel_region = -1;
                     status = "Crowd route " + navv.routes[route].name + " - switch it on / off or change its width in the Inspector";
                 } else {
-                    int hit = pick(a, normalize(b - a));
-                    if (hit < 0 && !ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {   // maybe a box select
-                        marquee_on = true;
-                        marquee_add = io.KeyShift || io.KeyCtrl;
-                        marquee_a = io.MousePos;
+                    int hit = mp_handle_at(io.MousePos);         // a spawn point's / people group's dot first
+                    if (hit <= MP_ROUTE0) {                      // a crowd route's dot: the route, as a click on its line
+                        sel_route = MP_ROUTE0 - hit;
+                        selection.clear();
+                        sel_region = -1;
+                        status = "Crowd route " + navv.routes[sel_route].name + " - switch it on / off or change its width in the Inspector";
+                    } else {
+                        if (hit < 0) hit = pick(a, normalize(b - a));
+                        if (hit < 0 && !ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {   // maybe a box select
+                            marquee_on = true;
+                            marquee_add = io.KeyShift || io.KeyCtrl;
+                            marquee_a = io.MousePos;
+                        }
+                        click_pick(hit, io.KeyShift || io.KeyCtrl, ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left));
+                        if (!selection.empty()) { sel_region = -1; sel_route = -1; }
                     }
-                    click_pick(hit, io.KeyShift || io.KeyCtrl, ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left));
-                    if (!selection.empty()) { sel_region = -1; sel_route = -1; }
                 }
             }
         }
@@ -6948,8 +7062,10 @@ void App::draw_viewport() {
             up.set_pos(m.pos());
             it.matrix = sc * up;
             float c[3] = {0.55f, 0.75f, 1.0f};
-            if (e.flags & F_SPAWN) { c[0] = 0.25f; c[1] = 0.95f; c[2] = 0.35f; }
-            if (e.flags & F_START) { c[0] = 0.75f; c[1] = 1.0f; c[2] = 0.2f; }
+            if (e.flags & F_SPAWN) {                  // by team (mpview.inc): either green, team 1 blue, team 2 red
+                const float* tc = MP_TEAM[mp_spawn_team(e)];
+                c[0] = tc[0]; c[1] = tc[1]; c[2] = tc[2];
+            }
             if (sel) { c[0] = 1.0f; c[1] = 0.6f; c[2] = 0.15f; }
             it.color[0] = c[0]; it.color[1] = c[1]; it.color[2] = c[2]; it.color[3] = 1;
             if (e.flags & F_SPAWN) {
@@ -7039,15 +7155,16 @@ void App::draw_viewport() {
     // blend groups' NPC slots - a ring where each NPC stands, a tick for its facing and a faint post its height
     // (the selected group's brighter); they move and turn with their group
     if (show_blend && blendv.loaded) {
-        std::vector<LineVert> bl;
+        std::vector<LineVert> bl, bt;
         for (int id = 0; id < edits.count(); id++) {
             if (!visible(id) || edits.removed(id)) continue;
             const BlendInfo* b = blend_of(id);
             if (!b) continue;
             const M4& m = edits.matrix(id);
             bool sel = selected(id);
-            uint32_t c = sel ? rgba(1, 0.6f, 1, 1) : rgba(0.92f, 0.35f, 0.92f, 0.9f);
-            uint32_t cp = sel ? rgba(1, 0.6f, 1, 0.55f) : rgba(0.92f, 0.35f, 0.92f, 0.3f);
+            // a filled dot where each NPC stands (the people's colour, mpview.inc), a tick where it looks
+            uint32_t c = sel ? rgba(1, 0.6f, 0.15f, 1) : mp_col(MP_PEOPLE, 0.95f);
+            uint32_t cp = sel ? rgba(1, 0.6f, 0.15f, 0.55f) : mp_col(MP_PEOPLE, 0.3f);
             for (auto& s : b->slots) {
                 V3 p = m.point(s.p) + V3(0, 0, 0.06f);
                 V3 f = m.dir(s.f);
@@ -7056,8 +7173,9 @@ void App::draw_viewport() {
                 const int n = 12;
                 for (int k = 0; k < n; k++) {
                     float a0 = 6.2831853f * k / n, a1 = 6.2831853f * (k + 1) / n;
-                    bl.push_back({p + V3(std::cos(a0), std::sin(a0), 0) * 0.28f, c});
-                    bl.push_back({p + V3(std::cos(a1), std::sin(a1), 0) * 0.28f, c});
+                    bt.push_back({p, c});
+                    bt.push_back({p + V3(std::cos(a0), std::sin(a0), 0) * 0.3f, c});
+                    bt.push_back({p + V3(std::cos(a1), std::sin(a1), 0) * 0.3f, c});
                 }
                 bl.push_back({p, c});
                 bl.push_back({p + f * 0.6f, c});
@@ -7065,6 +7183,7 @@ void App::draw_viewport() {
                 bl.push_back({p + V3(0, 0, 1.75f), cp});
             }
         }
+        if (!bt.empty()) renderer.draw_tris(bt, false);
         renderer.draw_lines(bl, false);
     }
     // climbing - every climb edge (ledges amber, poles cyan, beams violet; a tick on the side the climber hangs
@@ -7362,6 +7481,7 @@ void App::draw_viewport() {
     }
     navp_draw();
     ms_draw();                                        // the shown mode's boundaries and zones
+    mp_world();                                       // its spawns, objectives' radii, the people (mpview.inc)
     // the last build's holes: a short post at each, seen through everything
     if (show_holes && !plug_tris.empty()) renderer.draw_tris(plug_tris, false);   // the plugged holes
     if (show_holes && (!holes_vis.empty() || !holes_col.empty())) {
@@ -7625,7 +7745,15 @@ void App::test_tick() {
         test_step = 2;
         return;
     case 2:
-        if (shots_mode) { test_step = 200; return; }
+        if (shots_mode) {
+            if (!shots_mode_label.empty())
+                for (size_t r = 0; r < scene->records.size(); r++)
+                    if (scene->records[r].label == shots_mode_label) mode_record = (int)r;
+            if (shots_people) { show_blend = show_walkers = true; load_blend(); load_nav(); test_wait = 40; }
+            tlog("mode: " + mode_title(mode_record));
+            test_step = 200;
+            return;
+        }
         if (ms1_test) { test_step = 1700; return; }
         if (ms2_test) { test_step = 1800; return; }
         if (region_test) { test_step = 300; return; }
@@ -9384,6 +9512,14 @@ void App::test_tick() {
     case 200: {
         // 8 views round the point from 12 m up, 8 from 2 m (under eaves and floors), one from above
         if (shot_k >= 17) { test_step = 99; return; }
+        if (shot_k == 0 && engine.busy()) return;    // (the overlays' data first: boundaries, objectives, people)
+        if (shot_k == 0)
+            for (auto& [k, p] : mp_objectives()) {
+                std::string r;
+                for (auto& rr : msg.things[k].radii) r += " " + std::to_string(rr.r) + (rr.main ? "*" : "");
+                tlog("objective " + msg.things[k].label + " at " + std::to_string(p.x) + ", " + std::to_string(p.y) + ", " +
+                     std::to_string(p.z) + ":" + r);
+            }
         int k = shot_k % 8;
         float h = shot_k < 8 ? 12.0f : 2.0f;
         float a = k * 0.785398f;
@@ -10362,7 +10498,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                 app.shots_at = V3((float)_wtof(argv[i + 3]), (float)_wtof(argv[i + 4]), (float)_wtof(argv[i + 5]));
                 app.shots_dist = (float)_wtof(argv[i + 6]);
                 app.shots_mode = true;
-                if (i + 7 < argc && std::wstring(argv[i + 7]) == L"--ground-only") app.ground_only = true;
+                for (int k = i + 7; k < argc; k++) {
+                    std::wstring a = argv[k];
+                    if (a == L"--ground-only") app.ground_only = true;
+                    else if (a == L"--people") app.shots_people = true;
+                    else if (a == L"--mode" && k + 1 < argc) app.shots_mode_label = narrow(argv[++k]);
+                }
                 app.test_step = 0;
             }
         LocalFree(argv);
@@ -10433,6 +10574,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 #include "race.inc"
 #include "guard.inc"
 #include "people.inc"
+#include "mpview.inc"
 #include "missions.inc"
 // the Characters workspace
 #include "charui.inc"

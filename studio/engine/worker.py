@@ -344,6 +344,16 @@ def cmd_import_build(a):
     return mapimport.run_child(a["request"], log=log)
 
 
+def cmd_mp_template(_a):
+    from ac3editor import mpmaps
+    return dict(source=mpmaps.default_source())
+
+
+def cmd_new_mp_map(a):
+    from ac3editor import mpmaps
+    return mpmaps.create(a["name"], a["source"], log=log)
+
+
 def cmd_new_map_names(_a):
     """The names a new Brotherhood map can have: the worlds its map menu lists that have no map."""
     from ac2editor import newmap
@@ -482,8 +492,11 @@ def cmd_people(a):
 
 
 def cmd_missions(a):
-    """A Brotherhood singleplayer map's missions (DataPC.forge's, those with pieces in this map), to be shown."""
+    """A singleplayer map's missions (DataPC.forge's, those with pieces in this map), to be shown."""
     path = os.path.abspath(a["archive"])
+    if backends.for_archive(path).game == "AC1":       # (read only: ac1_missions.py)
+        import ac1_missions
+        return ac1_missions.cached(path, a.get("language") or "English", log=log)
     from ac2editor import missionview
     return missionview.cached(path, a.get("language") or "English", log=log)
 
@@ -510,7 +523,16 @@ def cmd_map_check(a):
         for kind, _m in here.values():
             k = spawns.kind_label(tuple(kind))
             c[k] = c.get(k, 0) + 1
-    return dict(errors=errors, warnings=warnings, counts=counts)
+    # the Artifact Assault territories as the edited divider / outer edge cut them (the app draws these meanwhile)
+    terr = {}
+    dividers = spawnview.split_boundaries(req.get("boundaries"))[1]
+    if dividers and not errors:
+        try:
+            polys, _q, _r = spawnview.territory_polygons(path, dividers, list(plan.pairs_of(path).values()))
+            terr = {u.hex(): [np.asarray(q, float)[:, :2].round(3).tolist() for q in pcs] for u, pcs in polys.items()}
+        except ValueError:
+            pass
+    return dict(errors=errors, warnings=warnings, counts=counts, territories=terr)
 
 
 def cmd_build(a):

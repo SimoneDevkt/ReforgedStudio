@@ -12,7 +12,10 @@ Tried in the game (14 December 2026, handoff §34). A mission is a start ("go th
                 ReferencingSpecification whose EntityAliasSelector names the target's GameplayCoordinator (SourceObject,
                 0xA4004281) and entity (SpawningClientEntity, 0x1B4FB326); on, it counts the dead ("Targets killed:
                 1/2") and marks them on the map
-    scene A     no people: the start's marker; walked into -> the targets, the kill and scene B on
+    scene A     no people: the start's marker; walked into -> the targets, the kill and scene B on. With a Mission of
+                the game's own: the briefing (accepted: Mission InProgress; declined: its Intro step back to Locked ->
+                stage 0 again, marker and zone), and while it runs if the Mission leaves InProgress without won/lost
+                (abandoned, dead) -> everything off, scene C on, itself off (handoff §48)
     scene B     an NPCActor per target (SceneReferencingSource, the same selector) - a scene waits for its actors before
                 it starts, so it can't be the one that brings them in; stage k waits for target k+1's death
                 (DeathConditionClip), then won; a countdown and lost; both on to an empty last stage (a stage that
@@ -193,7 +196,7 @@ def _mission(cp, n, spec, native=None):
     won, lost = count + 1, count + 2
     keep = {C.id_bytes(i): b"\0\0\0\0" for i in (0xDB9DFF7B, 0xDB9DFF82, 0x7F456ECF)}
     tree_a, tree_b = cp.mine(stock.tree(N.HOME, R.SCENE), keep), cp.mine(stock.tree(N.HOME, R.SCENE), keep)
-    a = R._Scene(stock, schema, fresh, tree_a, 4 if native else 3, world)
+    a = R._Scene(stock, schema, fresh, tree_a, 7 if native else 3, world)
     b = R._Scene(stock, schema, fresh, tree_b, count + 6, world)
     done_out = next(o for o in R.objects(tree_b.obj) if schema.name_of(o.type_hash) == "SceneOutput").id
     fail_out = b.new_output() if native else None     # (the mission's Body waits on these: done / failed)
@@ -201,13 +204,13 @@ def _mission(cp, n, spec, native=None):
     if native:                                       # (a scene of its own for the end: the mission's Body is a
         tree_c = cp.mine(stock.tree(N.HOME, R.SCENE), keep)   #  MissionStepScene on scene B, and when its step leaves
         c = R._Scene(stock, schema, fresh, tree_c, 4, world)   #  "in progress" it turns scene B off before B could reset)
-        c.after(5, 0, 1, then=1)
+        c.after(0.5, 0, 1, then=1)                   # (0,5 s: the done output reached the Mission and it settled)
         reset = c.clip((N.HOME, "Scene_Complete_VRT_Nav_Basic", "ResetMissionClip", 0), 1, 2)
         R.obj(reset.fields["ActionResetMission"]).fields["Mission"].id = native["mission"]
-        c.after(0.5, 1, 2, then=2)
+        c.after(0.1, 1, 2, then=2)
         on = c.activate(c.entity(tree_a.obj.id), True, 2, 3)
         R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
-        c.after(0.2, 2, 3, then=3)
+        c.after(0.1, 2, 3, then=3)
         soff = c.activate(c.entity(tree_c.obj.id), False, 3, 4)
         R.obj(soff.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
         c.part.fields["Active"] = b"\0"
@@ -217,12 +220,20 @@ def _mission(cp, n, spec, native=None):
     a.activate(start_actor, True, 0, 1)
     a.enters(start, 0, 1)
     go = 1
-    if native:                                       # (stage 1: the Intro ended - the game's briefing; accepted -> 2)
-        _step_clip(a, native["ender"], native["mission"], native["intro"], 1, 2)
-        o = a._condition(a.clip((N.HOME, *MISSION_STATE), 1, 2), None, True)
+    if native:                                       # (a Mission of the game's own - handoff §48. Stages: 0 idle (the
+        _step_clip(a, native["ender"], native["mission"], native["intro"], 1, 2)     #  marker, the zone); 1 enter: the
+        for st in (3, 5):                             #  Intro ends (its group Completed/Skipped: the briefing is open);
+            _step_state(a, native["step_cond"], native["mission"], native["intro"], st, 1, 2, None)  # -> 2
+        a.after(0.5, 1, 2, then=2)                    # (in case the group's state isn't seen: after 0,5 s at 2 anyway)
+        o = a._condition(a.clip((N.HOME, *MISSION_STATE), 1, 2), 3, True)   # accepted right away -> go (3)
         o.fields["Mission"].id = native["mission"]
         o.fields["0x0E04FA13"] = R.u32(IN_PROGRESS)
-        go = 2
+        o = a._condition(a.clip((N.HOME, *MISSION_STATE), 2, 3), None, True)  # 2, the briefing is open: accepted (InProgress)
+        o.fields["Mission"].id = native["mission"]                            # -> go (3); declined (the Intro group back
+        o.fields["0x0E04FA13"] = R.u32(IN_PROGRESS)                           # to Locked/Invalid) -> 0
+        for st in (0, 1):
+            _step_state(a, native["step_cond"], native["mission"], native["intro"], st, 2, 3, 0)
+        go = 3
     a.activate(start_actor, False, go, go + 1)
     for t in guards:
         a.activate(a.entity(t.obj.id), True, go, go + 1)
@@ -232,6 +243,83 @@ def _mission(cp, n, spec, native=None):
     a.after(0.1, go, go + 1, then=go + 1)
     on = a.activate(a.entity(tree_b.obj.id), True, go + 1, go + 2)
     R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+    if native:                                       # abandoned from the pause menu (CancelMission): the game resets the
+        for st in (0, 1):                             #  Mission and its Intro group back to Locked/Invalid; a Restart
+            _step_state(a, native["step_cond"], native["mission"], native["intro"], st,   # keeps it Completed -> not here
+                        go + 1, go + 2, go + 2)
+        abort = go + 2
+        tree_e = cp.mine(stock.tree(N.HOME, R.SCENE), keep)   # (a scene of its own for the abort cleanup: sees the
+        e = R._Scene(stock, schema, fresh, tree_e, 3, world)  #  targets as actors, kills them and cleans the bodies)
+        for t in guards:
+            a.abort(t, abort, abort + 1)              # (GcLSocialize: abort -> its spawned soldier is taken away)
+        a.abort(kill, abort, abort + 1)
+        on_e = a.activate(a.entity(tree_e.obj.id), True, abort, abort + 1)
+        R.obj(on_e.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        a.activate(a.entity(kill.obj.id), False, abort, abort + 1)    # (no kill output while the cleanup kills)
+        off = a.activate(a.entity(tree_b.obj.id), False, abort, abort + 1)
+        R.obj(off.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        a.after(0.8, abort, abort + 1, then=abort + 1)   # (let the cleanup scene kill and remove the bodies)
+        clean = abort + 1
+        for t in guards:
+            a.activate(a.entity(t.obj.id), False, clean, clean + 1)
+        a.activate(a.entity(kill.obj.id), False, clean, clean + 1)
+        a.activate(a.entity(tree_b.obj.id), False, clean, clean + 1)
+        off_e = a.activate(a.entity(tree_e.obj.id), False, clean, clean + 1)
+        R.obj(off_e.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        on = a.activate(a.entity(tree_c.obj.id), True, clean, clean + 1)         # (the end scene: reset, start again)
+        R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        selfoff = a.activate(a.entity(tree_a.obj.id), False, clean, clean + 1)
+        R.obj(selfoff.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        tree_d = cp.mine(stock.tree(N.HOME, R.SCENE), keep)   # (a scene of its own that watches the Mission: when it is
+        d = R._Scene(stock, schema, fresh, tree_d, 7, world)  #  already InProgress - accepted, Restart, respawn - it
+        o = d._condition(d.clip((N.HOME, *MISSION_STATE), 0, 1), 1, True)  #  hides the start, hides the others, turns
+        o.fields["Mission"].id = native["mission"]            #  targets / kill on and restarts scene B; while InProgress
+        o.fields["0x0E04FA13"] = R.u32(IN_PROGRESS)           #  it keeps the start marker off (Restart), then back to 0)
+        d.activate(d.entity(start.obj.id), False, 1, 2)
+        for t in guards:
+            d.activate(d.entity(t.obj.id), True, 1, 2)
+        d.activate(d.entity(kill.obj.id), True, 1, 2)
+        off = d.activate(d.entity(tree_b.obj.id), False, 1, 2)
+        R.obj(off.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        d.after(0.1, 1, 2, then=2)
+        on = d.activate(d.entity(tree_b.obj.id), True, 2, 3)
+        R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        d.after(0.25, 2, 3, then=3)
+        o = d._condition(d.clip((N.HOME, *MISSION_STATE), 3, 4), 4, True)  # still InProgress -> 4 (start marker off, loop)
+        o.fields["Mission"].id = native["mission"]
+        o.fields["0x0E04FA13"] = R.u32(IN_PROGRESS)
+        for st in (0, 1, 3):                                  # abandoned (Mission back to Available/Locked) -> 5 (abort)
+            o = d._condition(d.clip((N.HOME, *MISSION_STATE), 3, 4), 5, True)
+            o.fields["Mission"].id = native["mission"]
+            o.fields["0x0E04FA13"] = R.u32(st)
+        for st in (6, 7):                                     # won or failed -> 0 (C and the game's failure/retry handle it)
+            o = d._condition(d.clip((N.HOME, *MISSION_STATE), 3, 4), 0, True)
+            o.fields["Mission"].id = native["mission"]
+            o.fields["0x0E04FA13"] = R.u32(st)
+        d.activate(d.entity(start.obj.id), False, 4, 5)
+        d.after(0.05, 4, 5, then=3)
+        for t in guards:                                      # 5: abandon - abort the targets and launch the cleanup
+            d.abort(t, 5, 6)                                  # scene (kills the spawned soldiers and cleans the bodies)
+        d.abort(kill, 5, 6)
+        on_e = d.activate(d.entity(tree_e.obj.id), True, 5, 6)
+        R.obj(on_e.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        d.activate(d.entity(kill.obj.id), False, 5, 6)        # (no kill output while the cleanup kills)
+        off = d.activate(d.entity(tree_b.obj.id), False, 5, 6)
+        R.obj(off.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        d.after(0.8, 5, 6, then=6)
+        for t in guards:                                      # 6: targets, kill, B and cleanup off; C on; A off
+            d.activate(d.entity(t.obj.id), False, 6, 7)
+        d.activate(d.entity(kill.obj.id), False, 6, 7)
+        d.activate(d.entity(tree_b.obj.id), False, 6, 7)
+        off_e = d.activate(d.entity(tree_e.obj.id), False, 6, 7)
+        R.obj(off_e.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        on = d.activate(d.entity(tree_c.obj.id), True, 6, 7)
+        R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        selfoff = d.activate(d.entity(tree_a.obj.id), False, 6, 7)
+        R.obj(selfoff.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
+        d.after(0.25, 6, 7, then=0)
+        d.part.fields["Active"] = b"\1"
+        cp.add(tree_d, f"{PREFIX}_{n}_SceneWatch", defer=True)
 
     npc_model = next(o for o in R.objects(stock.tree(N.HOME, ACTORS).obj) if schema.name_of(o.type_hash) == "NPCActor")
     npcs = []
@@ -246,6 +334,24 @@ def _mission(cp, n, spec, native=None):
         _selector(R.obj(ref.fields[SELECTOR]), t, context)
         b.part.fields["0xD887F5D3"].append(Ptr(R.OWNED, None, x))
         npcs.append(x)
+    if native:                                          # (the abort cleanup scene: one actor per target, KillClip on
+        for t, context in zip(targets, contexts):       #  it resolves the spawned soldier, then the bodies are cleaned)
+            x = clone(npc_model)
+            e._new(x)
+            x.fields["0x09B434E0"] = []
+            x.fields["0xFEE209A6"] = Ptr(R.PARENT, e.part.id, None)
+            x.fields["0xE5D58E97"].id = b"\0\0\0\0"
+            ref = R.obj(R.obj(x.fields["Source"]).fields[SPECS][0])
+            ref.fields[REFERRER].id = tree_e.obj.id
+            _selector(R.obj(ref.fields[SELECTOR]), t, context)
+            e.part.fields["0xD887F5D3"].append(Ptr(R.OWNED, None, x))
+            e.kill(x, 1, 2)
+        e.after(0.05, 0, 1, then=1)
+        e.after(0.1, 1, 2, then=2)
+        e.clean(2, 3)
+        e.after(0.5, 2, 3, then=3)
+        e.part.fields["Active"] = b"\0"
+        cp.add(tree_e, f"{PREFIX}_{n}_SceneAbort", defer=True)
 
     kill_actor = b.entity(kill.obj.id)
     target_actors = [b.entity(t.obj.id) for t in guards]
@@ -269,31 +375,33 @@ def _mission(cp, n, spec, native=None):
             b.activate(t, False, stage, stage + 1)
         off = b.activate(b.entity(tree_a.obj.id), False, stage, stage + 1)      # (the start's scene stopped now: it
         R.obj(off.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]  #  settles, then is launched again)
-        if native:                                    # (the end scene: when the game's step leaves "in progress" at the
-            end_on = b.activate(end_actor, True, stage, stage + 1)              #  done / failed output it turns this
-            R.obj(end_on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]   #  scene off - the end scene lasts)
+        if native and stage == won:                   # (won: the end scene resets the Mission and brings the start back.
+            end_on = b.activate(end_actor, True, stage, stage + 1)              #  lost: the game's failure / retry; after a
+            R.obj(end_on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]   #  reload the stage-0 hook restarts it)
         b.message(text, 4, stage, stage + 1)
         if not native:
-            b.after(5, stage, stage + 1, then=lost + 1)
+            b.after(0.1, stage, stage + 1, then=lost + 1)
     if not native:
-        end1, end2, end3 = lost + 1, lost + 2, lost + 3    # (5 s after the end: own start scene launched again - from
-        b.after(0.5, end1, end2, then=end2)               #  stage 0, its marker back on; this scene then put off, so
+        end1, end2, end3 = lost + 1, lost + 2, lost + 3    # (right after the end: own start scene launched again - from
+        b.after(0.1, end1, end2, then=end2)               #  stage 0, its marker back on; this scene then put off, so
         on = b.activate(b.entity(tree_a.obj.id), True, end2, end3)              #  the next launch starts it cleanly)
         R.obj(on.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
-        b.after(0.2, end2, end3, then=end3)
+        b.after(0.1, end2, end3, then=end3)
         soff = b.activate(b.entity(tree_b.obj.id), False, end3, end3 + 1)
         R.obj(soff.fields["Action"]).fields["0xEAFA0DDF"] = [R.u32(SCENE_PART)]
         restore = [(b, end1, end2)]
     else:
-        restore = [(c, 1, 2)]                              # (the end scene: at its stage 1, 5 s after the end)
+        restore = [(c, 2, 3)]                              # (the end scene: after its reset, when the start is launched)
     a.part.fields["Active"] = b"\1"
     b.part.fields["Active"] = b"\0"
     cp.add(tree_a, f"{PREFIX}_{n}_SceneStart", defer=True)       # (encoded at commit: `exclusive` adds clips to them)
     cp.add(tree_b, f"{PREFIX}_{n}_Scene", defer=True)
+    hide = [(a, go, go + 1)]
+    if native:
+        hide.append((d, 1, 2))                       # (the watch scene hides the others too when the mission is seen running)
     return dict(kill=_coordinator_ids(kill), start=_coordinator_ids(start),
                 body=dict(entity=tree_b.obj.id, scene=b.part.id, done=done_out, fail=fail_out),
-                gate=dict(kind="kill", start=start.obj.id, scene=tree_a.obj.id,
-                          hide=[(a, go, go + 1)], restore=restore))
+                gate=dict(kind="kill", start=start.obj.id, scene=tree_a.obj.id, hide=hide, restore=restore))
 
 
 def _coordinator_ids(tree):
@@ -305,10 +413,11 @@ def _coordinator_ids(tree):
 
 ROME = "DataPC_ACR_Rome.forge"
 ENDER = ("DataBlock_CMM02_Body", "CMM02_DeathChecker")  # (Rome's scene with a ChangeMissionStepStateClip)
+STEP = ("DataBlock_CMM03_Body", "CMM03_Scene_Malfatto")  # (a MissionStepConditionClip: watches a step's state)
 
 
-def _ender(cp):
-    """Rome's ChangeMissionStepStateClip, to copy (the game's mission told a group of its steps is done)."""
+def _rome(cp):
+    """Rome's records, read from the original (the VR room has no ChangeMissionStepStateClip/MissionStepConditionClip)."""
     from . import ac2install
     path = ac2install.original_of(ROME, "ACB")
     if not os.path.exists(path):
@@ -317,7 +426,40 @@ def _ender(cp):
     rome.codec, rome.blocks = cp.codec, {}
     rome.image = N.forge_write.ArchiveImage.read(path)
     rome.files = {N.templates.record_name(sf): sf for sf in rome.image.files}
+    return rome
+
+
+def _ender(cp):
+    """Rome's ChangeMissionStepStateClip, to copy (the game's mission told a group of its steps is done)."""
+    rome = _rome(cp)
     return next(o for o in R.objects(rome.tree(*ENDER).obj) if cp.schema.name_of(o.type_hash) == "ChangeMissionStepStateClip")
+
+
+def _step_cond(cp):
+    """Rome's MissionStepConditionClip, to copy (a scene tells when one of the game's mission's steps is in a state)."""
+    rome = _rome(cp)
+    return next(o for o in R.objects(rome.tree(*STEP).obj)
+                if cp.schema.name_of(o.type_hash) == "MissionStepConditionClip")
+
+
+def _step_state(scene, model, mission, step, state, start, end, then):
+    """A MissionStepConditionClip between two stages: while the scene is in `start`..`end`, when the step (or group)
+    `step` of the Mission `mission` is in `state` (a MissionStepState: 0 Invalid, 1 Locked, 2 InProgress, 3 Completed,
+    4 Failed, 5 Skipped), jump to `then` (None: go on)."""
+    o = clone(model)
+    scene._new(o)
+    o.fields["ControlledActor"] = Ptr(R.PARENT, scene.logic.id, None)
+    o.fields["0xFEE209A6"] = Ptr(R.PARENT, scene.part.id, None)
+    o.fields["0x5BA5C229"], o.fields["EndPoint"] = scene._link(scene.stages[start]), scene._link(scene.stages[end])
+    o.fields["0x7D880CB5"] = b"\0"
+    scene._condition(o, then, True)
+    o.fields["Mission"].id = mission
+    o.fields["MissionStep"].id = step
+    o.fields["0x0E04FA13"] = R.u32(state)
+    scene.stages[start].fields["0x1F35A153"].append(scene._link(o))
+    scene.stages[end].fields["0xDC5CB0B9"].append(scene._link(o))
+    scene.logic.fields["0x09B434E0"].append(Ptr(R.INSIDE, None, o))
+    return o
 
 
 def apply(image, base, spec, taken, log=print, natives_out=None, cp=None, gates=None, commit=True):
@@ -331,12 +473,13 @@ def apply(image, base, spec, taken, log=print, natives_out=None, cp=None, gates=
     if cp is None:
         cp = R.Copier(image, base, taken)
     ender = _ender(cp) if any(m["native"] for m in missions) else None
+    step_cond = _step_cond(cp) if ender else None
     k = 0
     for n, mission in enumerate(missions, 1):
         native = None
         if mission["native"]:
             from . import natives
-            native = dict(natives.plan(base, k, cp.codec), ender=ender)
+            native = dict(natives.plan(base, k, cp.codec), ender=ender, step_cond=step_cond)
         ids = _mission(cp, n, mission, native=native)
         if gates is not None:
             gates.append(ids["gate"])
@@ -381,7 +524,7 @@ def verify(path, spec):
     for n, m in enumerate(missions, 1):
         want = {f"{PREFIX}_{n}", f"{PREFIX}_{n}_Start", f"{PREFIX}_{n}_SceneStart", f"{PREFIX}_{n}_Scene"}
         if m["native"]:
-            want.add(f"{PREFIX}_{n}_SceneEnd")
+            want |= {f"{PREFIX}_{n}_SceneEnd", f"{PREFIX}_{n}_SceneWatch"}
         for k, t in enumerate(m["targets"], 1):
             want |= {f"{PREFIX}Ready_{t['type']}", f"{PREFIX}_{n}_WalkPatrol_{k}" if t["path"] else f"{PREFIX}_{n}_Target_{k:02d}"}
             if G.TYPES[t["type"]][0] not in have:
