@@ -661,7 +661,7 @@ class AC1SPBackend(Backend):
         log(f"AC1: {result['visible']} visible entities, {result['editable']} experimental edit targets")
         meta = self.open_meta(path, ac1_sp.world_name(path), result["cache"], result["skipped"])
         meta["capabilities"].update(build=ac1_sp.experimental(), install=ac1_sp.experimental())
-        meta["capabilities"].update(people=True, navview=True)    # (read only: ac1_people.py, ac2editor/navread.py)
+        meta["capabilities"].update(people=True, navview=True, missions=True)    # (read only: ac1_people.py, navread.py, ac1_missions.py)
         meta["readonly"] = not ac1_sp.experimental()
         return meta
 

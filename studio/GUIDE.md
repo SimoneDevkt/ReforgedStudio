@@ -270,7 +270,10 @@ With the singleplayer folder set:
   the dens...), in the same way.
 * **AC1**: **Show > People** draws its "NPC traps" - the soldiers' posts, patrols and blocks, archers, guard circles,
   harassers, vigilantes, carriers and scholars - where they stand, their kind read from their names (how many come,
-  their paths and the civilian areas aren't read yet); **Show > The map's navmesh** works as above. No missions.
+  their paths and the civilian areas aren't read yet); **Show > Missions...** lists the missions from `DataPC.forge`
+  (`AssassinsCreed` + `MissionMemoryFile` / `Strings_*_MGB`) with their official titles, investigation clues, steps
+  (assassinations, pickpockets, interrogations, eavesdropping, informers, bureaus, viewpoints, save citizens, scenes)
+  and `TriggerZone` sphere/box outlines; **Show > The map's navmesh** works as above.
 * **AC2**: the people, missions and navmesh views above work on its maps too (Florence, Venice, Monteriggioni...).
   People and missions read AC2's object schema from the game's exe (AssassinsCreedIIGame.exe): an exe whose code is
   wrapped has none to read, and those two views then say so.

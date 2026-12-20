@@ -492,8 +492,11 @@ def cmd_people(a):
 
 
 def cmd_missions(a):
-    """A Brotherhood singleplayer map's missions (DataPC.forge's, those with pieces in this map), to be shown."""
+    """A singleplayer map's missions (DataPC.forge's, those with pieces in this map), to be shown."""
     path = os.path.abspath(a["archive"])
+    if backends.for_archive(path).game == "AC1":       # (read only: ac1_missions.py)
+        import ac1_missions
+        return ac1_missions.cached(path, a.get("language") or "English", log=log)
     from ac2editor import missionview
     return missionview.cached(path, a.get("language") or "English", log=log)
 

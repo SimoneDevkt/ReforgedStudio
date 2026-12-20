@@ -17,9 +17,8 @@ A desktop map & character editor for classic Scimitar-engine **Assassin's Creed*
   officials), restricted areas, checkpoint races and kill missions (targets that stand or walk, notoriety while the
   mission runs, a start icon on the minimap and the game's own accept / decline briefing).
 * **Read-only views of the games' own maps and characters** — people (guards, factions, civilians and their areas),
-  missions (titles, places, rewards, zones; in English) and the navmesh's walls and drops, on Brotherhood, Revelations
-  and AC2 maps; people and navmesh on AC1 maps; and Brotherhood's, Revelations', AC2's and AC1's characters in the
-  Characters workspace.
+  missions (titles, places, rewards, zones; in English) and the navmesh's walls and drops, on Brotherhood, Revelations,
+  AC2 and AC1 maps; and Brotherhood's, Revelations', AC2's and AC1's characters in the Characters workspace.
 
 **It ships no game files.** It reads the Assassin's Creed installations you own and writes its builds to your own
 workspace. For AC3 multiplayer, an **acmpreforged** install exposes every persona and ported map it knows; plain
