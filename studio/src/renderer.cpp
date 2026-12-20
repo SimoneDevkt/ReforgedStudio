@@ -9,7 +9,7 @@
 namespace {
 const char* SHADERS = R"HLSL(
 cbuffer Frame : register(b0) { row_major float4x4 viewProj; float4 camPos; float4 sun; };
-cbuffer Mat : register(b1) { float4 base; float4 matp; };   // matp.x: has a texture, matp.y: alpha clip
+cbuffer Mat : register(b1) { float4 base; float4 matp; };   // matp: x=has_tex, y=alpha_clip, z=tex_has_alpha, w=unlit
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
 
@@ -52,6 +52,24 @@ float4 ps_lit(PSIn i) : SV_Target {
     float3 c = shade(a.rgb, i.wp);
     return float4(lerp(c, i.tint.rgb, i.tint.a), 1);
 }
+float4 ps_blend(PSIn i) : SV_Target {
+    float4 a = float4(base.rgb, 1.0);
+    if (matp.x > 0.5) a = tex.Sample(smp, i.uv);
+    float alpha = ((matp.x > 0.5 && matp.z > 0.5) ? a.a : 1.0) * base.a;
+    if (alpha < 0.01 && i.tint.a < 0.01) discard;
+    float3 c = (matp.w > 0.5) ? a.rgb : shade(a.rgb, i.wp);
+    return float4(lerp(c, i.tint.rgb, i.tint.a), saturate(max(alpha, i.tint.a * 0.5)));
+}
+float4 ps_add(PSIn i) : SV_Target {
+    float4 a = float4(base.rgb, 1.0);
+    if (matp.x > 0.5) a = tex.Sample(smp, i.uv);
+    float alpha = (matp.x > 0.5 && matp.z > 0.5) ? a.a : 1.0;
+    float3 glow = a.rgb * alpha * base.a;
+    float fog = 1 - exp(-length(camPos.xyz - i.wp) * 0.0012);
+    glow *= (1.0 - fog * 0.6);
+    glow = lerp(glow, i.tint.rgb * 0.7, i.tint.a);
+    return float4(glow, 1);
+}
 float4 ps_flat(PSIn i) : SV_Target { return float4(i.tint.rgb, 1); }
 float4 ps_free(PSIn i) : SV_Target { return i.tint; }
 )HLSL";
@@ -92,7 +110,9 @@ uint32_t hash_name(const std::string& s) {
 }
 }  // namespace
 
-ID3D11ShaderResourceView* load_dds(ID3D11Device* dev, const std::string& path, size_t* bytes, std::string& error) {
+ID3D11ShaderResourceView* load_dds(ID3D11Device* dev, const std::string& path, size_t* bytes, std::string& error,
+                                   bool* has_alpha) {
+    if (has_alpha) *has_alpha = false;
     int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::wstring w(n, 0);
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), n);
@@ -124,11 +144,12 @@ ID3D11ShaderResourceView* load_dds(ID3D11Device* dev, const std::string& path, s
         dev->CreateShaderResourceView(t, nullptr, &v);
         t->Release();
         if (bytes) *bytes += (size_t)wdt * h * 4;
+        if (has_alpha) *has_alpha = true;
         return v;
     }
     if (fourcc == MAKEFOURCC('D', 'X', 'T', '1')) { fmt = DXGI_FORMAT_BC1_UNORM; block = 8; }
-    else if (fourcc == MAKEFOURCC('D', 'X', 'T', '3')) { fmt = DXGI_FORMAT_BC2_UNORM; block = 16; }
-    else if (fourcc == MAKEFOURCC('D', 'X', 'T', '5')) { fmt = DXGI_FORMAT_BC3_UNORM; block = 16; }
+    else if (fourcc == MAKEFOURCC('D', 'X', 'T', '3')) { fmt = DXGI_FORMAT_BC2_UNORM; block = 16; if (has_alpha) *has_alpha = true; }
+    else if (fourcc == MAKEFOURCC('D', 'X', 'T', '5')) { fmt = DXGI_FORMAT_BC3_UNORM; block = 16; if (has_alpha) *has_alpha = true; }
     else { error = "format not DXT1/3/5"; return nullptr; }
     if (!wdt || !h || (wdt % 4) || (h % 4)) { error = "size not a multiple of 4"; return nullptr; }
     mips = std::max(1u, mips);
@@ -160,15 +181,18 @@ ID3D11ShaderResourceView* load_dds(ID3D11Device* dev, const std::string& path, s
 
 bool Renderer::init(ID3D11Device* d, ID3D11DeviceContext* c, std::string& error) {
     dev = d; ctx = c;
-    ID3DBlob *b_vm, *b_vl, *b_vf, *b_pl, *b_pf, *b_pfr;
+    ID3DBlob *b_vm, *b_vl, *b_vf, *b_pl, *b_pb, *b_pa, *b_pf, *b_pfr;
     if (!compile("vs_mesh", "vs_5_0", &b_vm, error) || !compile("vs_line", "vs_5_0", &b_vl, error) ||
         !compile("vs_free", "vs_5_0", &b_vf, error) || !compile("ps_lit", "ps_5_0", &b_pl, error) ||
+        !compile("ps_blend", "ps_5_0", &b_pb, error) || !compile("ps_add", "ps_5_0", &b_pa, error) ||
         !compile("ps_flat", "ps_5_0", &b_pf, error) || !compile("ps_free", "ps_5_0", &b_pfr, error))
         return false;
     dev->CreateVertexShader(b_vm->GetBufferPointer(), b_vm->GetBufferSize(), nullptr, &vs_mesh);
     dev->CreateVertexShader(b_vl->GetBufferPointer(), b_vl->GetBufferSize(), nullptr, &vs_line);
     dev->CreateVertexShader(b_vf->GetBufferPointer(), b_vf->GetBufferSize(), nullptr, &vs_free);
     dev->CreatePixelShader(b_pl->GetBufferPointer(), b_pl->GetBufferSize(), nullptr, &ps_lit);
+    dev->CreatePixelShader(b_pb->GetBufferPointer(), b_pb->GetBufferSize(), nullptr, &ps_blend);
+    dev->CreatePixelShader(b_pa->GetBufferPointer(), b_pa->GetBufferSize(), nullptr, &ps_add);
     dev->CreatePixelShader(b_pf->GetBufferPointer(), b_pf->GetBufferSize(), nullptr, &ps_flat);
     dev->CreatePixelShader(b_pfr->GetBufferPointer(), b_pfr->GetBufferSize(), nullptr, &ps_free);
     D3D11_INPUT_ELEMENT_DESC inst_el[] = {
@@ -194,7 +218,7 @@ bool Renderer::init(ID3D11Device* d, ID3D11DeviceContext* c, std::string& error)
     dev->CreateInputLayout(mesh_el, 7, b_vm->GetBufferPointer(), b_vm->GetBufferSize(), &il_mesh);
     dev->CreateInputLayout(line_el, 6, b_vl->GetBufferPointer(), b_vl->GetBufferSize(), &il_line);
     dev->CreateInputLayout(free_el, 2, b_vf->GetBufferPointer(), b_vf->GetBufferSize(), &il_free);
-    for (auto* b : {b_vm, b_vl, b_vf, b_pl, b_pf, b_pfr}) b->Release();
+    for (auto* b : {b_vm, b_vl, b_vf, b_pl, b_pb, b_pa, b_pf, b_pfr}) b->Release();
 
     D3D11_BUFFER_DESC cb{};
     cb.Usage = D3D11_USAGE_DYNAMIC; cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -225,6 +249,8 @@ bool Renderer::init(ID3D11Device* d, ID3D11DeviceContext* c, std::string& error)
     bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     dev->CreateBlendState(&bd, &bs_alpha);
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE; bd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    dev->CreateBlendState(&bd, &bs_add);
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_ANISOTROPIC; sd.MaxAnisotropy = 8;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -253,11 +279,14 @@ bool Renderer::upload(const Scene& s, std::string& error, int* progress, int slo
     std::vector<SceneGPU::MeshGPU> meshes(s.meshes.size());
     std::vector<SceneGPU::ShapeGPU> shapes(s.shapes.size());
     std::vector<ID3D11ShaderResourceView*> views(s.textures.size(), nullptr);
+    std::vector<uint8_t> tex_alpha(s.textures.size(), 0);
     size_t bytes = 0;
     int ok = 0, bad = 0;
     for (size_t i = 0; i < s.textures.size(); i++) {
         std::string err;
-        views[i] = load_dds(dev, s.textures[i], &bytes, err);
+        bool ha = false;
+        views[i] = load_dds(dev, s.textures[i], &bytes, err, &ha);
+        tex_alpha[i] = ha ? 1 : 0;
         (views[i] ? ok : bad)++;
         if (progress) *progress = (int)(i * 80 / std::max<size_t>(1, s.textures.size()));
     }
@@ -292,24 +321,115 @@ bool Renderer::upload(const Scene& s, std::string& error, int* progress, int slo
     g.mesh.swap(meshes);
     g.shape.swap(shapes);
     g.tex.swap(views);
+    g.tex_alpha.swap(tex_alpha);
     g.material_tex.resize(s.materials.size());
     g.material_tint.resize(s.materials.size());
-    g.material_clip.resize(s.materials.size());
+    g.material_mode.resize(s.materials.size());
+    g.material_alpha.resize(s.materials.size());
+    g.material_unlit.resize(s.materials.size());
+    g.material_water.resize(s.materials.size());
+    auto has = [](const std::string& n, const char* w) { return n.find(w) != std::string::npos; };
     for (size_t i = 0; i < s.materials.size(); i++) {
         int t = s.materials[i].texture;
-        g.material_tex[i] = (t >= 0 && t < (int)g.tex.size() && g.tex[t]) ? t : -1;
+        int ti = (t >= 0 && t < (int)g.tex.size() && g.tex[t]) ? t : -1;
+        bool ha = ti >= 0 && g.tex_alpha[ti] != 0;
+        g.material_tex[i] = ti;
         g.material_tint[i] = 0.45f + (hash_name(s.materials[i].name) % 100) / 400.0f;
-        // AC3 keeps other things in most colour maps' alpha (blend masks on walls and ground): only materials named
-        // as see-through cut it out
+        g.material_mode[i] = MAT_OPAQUE;
+        g.material_alpha[i] = 1.0f;
+        g.material_unlit[i] = 0;
+        g.material_water[i] = 0;
         std::string n = s.materials[i].name;
         for (auto& ch : n) ch = (char)tolower((unsigned char)ch);
-        static const char* SEE_THROUGH[] = {"decal", "leaf", "leaves", "foliage", "branch", "grass", "ivy", "vine",
-                                            "plant", "fern", "bush", "alpha", "fence", "chain", "net", "hair", "flag",
-                                            "cloth", "rope", "web", "tree", "hay", "straw", "railing", "grid", "grate"};
-        g.material_clip[i] = 0;
-        for (const char* w : SEE_THROUGH)
-            if (n.find(w) != std::string::npos) g.material_clip[i] = 1;
-        if (n.find("_multi") != std::string::npos) g.material_clip[i] = 0;   // two-layer ground (Ground_Mud_Grass_01A_Multi): blend mask
+        // 1. Invisible occluders / debug proxies / haystack lock-on shells
+        if (has(n, "visibilityoccluder") || has(n, "visproxy") || has(n, "debug_null") ||
+            has(n, "waterclip") || has(n, "lock_disable") || has(n, "gfx_lock") ||
+            has(n, "locksystem") || n == "invisible") {
+            g.material_mode[i] = MAT_SKIP;
+            continue;
+        }
+        // 2. Additive volumetric light shafts, godrays and halos (must not match wooden beams or opaque glowing door frames)
+        static const char* ADDITIVE[] = {"lightbeam", "beam_conf", "sunbeam", "godray", "sunray", "lightray",
+                                         "lightshaft", "sunshaft", "lamp_glow", "lens_flare", "fakewall_glow",
+                                         "overlay_glow", "eaglevisionglow", "wall_neon_glow", "animus_trim_glow",
+                                         "animus_circuit_01a", "animus_scroll", "animus_shield", "pre_glow", "abs_glow"};
+        bool is_add = false;
+        for (const char* w : ADDITIVE) if (has(n, w)) { is_add = true; break; }
+        if (is_add) {
+            g.material_mode[i] = MAT_ADDITIVE;
+            g.material_alpha[i] = (ti >= 0 && ha) ? 0.85f : (ti >= 0 ? 0.42f : 0.18f);
+            g.material_unlit[i] = 1;
+            continue;
+        }
+        // 3. Soft alpha-blended glass, shadow decals, soft grime decals, water, fake fog
+        if (has(n, "pre_shadow_") || has(n, "abs_shadow_") ||
+            (has(n, "_shadow") && ha && !has(n, "no_shadow") && !has(n, "castshadow"))) {
+            g.material_mode[i] = (ti >= 0) ? MAT_BLEND : MAT_SKIP;
+            g.material_alpha[i] = 0.85f;
+            g.material_unlit[i] = 1;
+            continue;
+        }
+        if (has(n, "glass") && !has(n, "stainglass") && !has(n, "stainedglass") && !has(n, "glassframe")) {
+            g.material_mode[i] = MAT_BLEND;
+            g.material_alpha[i] = (ti >= 0 && ha) ? 0.50f : 0.28f;
+            continue;
+        }
+        if ((has(n, "water") || (has(n, "puddle") && ha)) && !has(n, "_multi")) {
+            g.material_mode[i] = MAT_BLEND;
+            g.material_alpha[i] = (ti >= 0 && ha) ? 0.72f : 0.52f;
+            if (ti < 0) g.material_water[i] = 1;
+            continue;
+        }
+        if (has(n, "fakefog") || has(n, "groundfog") || has(n, "smokebomb") || has(n, "outskirt_fade")) {
+            g.material_mode[i] = MAT_BLEND;
+            g.material_alpha[i] = (ti >= 0 && ha) ? 0.35f : 0.18f;
+            g.material_unlit[i] = 1;
+            continue;
+        }
+        if (!has(n, "_multi") && ti >= 0 && ha &&
+            (has(n, "decal") || has(n, "dirtalpha") || has(n, "opacity") || has(n, "bloodtrails") ||
+             has(n, "mousse") || has(n, "adb_glyph_") || has(n, "devilstar") || has(n, "omnipresenteye") ||
+             has(n, "pre_puzzle") || has(n, "pre_trinity") || has(n, "yonaguni") ||
+             has(n, "applepyramideye") || has(n, "codebar") || has(n, "aztecpattern") ||
+             has(n, "aztecpyramide") || has(n, "horuseye") || has(n, "pre_egypt") ||
+             has(n, "day8_writing") || has(n, "chinisepagode") || has(n, "fugimount") ||
+             has(n, "macchupicchu") || has(n, "fingerprint") || has(n, "_letters_") || has(n, "parking_oil") ||
+             ((has(n, "_dirt_") || has(n, "craques_dirt")) &&
+              !has(n, "ground") && !has(n, "hay_dirt") && !has(n, "fabric_dirty") &&
+              !has(n, "brick") && !has(n, "stone") && !has(n, "stuc") && !has(n, "tile") &&
+              !has(n, "paving") && !has(n, "wood") && !has(n, "rock") && !has(n, "floor")))) {
+            g.material_mode[i] = MAT_BLEND;
+            g.material_alpha[i] = 0.85f;
+            continue;
+        }
+        // 4. Hard 1-bit alpha cut-outs (leaves, vegetation, fences, hair, flags, trellises, laundry, skylines...)
+        // AC3 keeps other things in most colour maps' alpha (blend masks on walls and ground): only materials named
+        // as see-through cut it out
+        static const char* SEE_THROUGH[] = {"decal", "leaf", "leaves", "leave", "foliage", "branch", "grass", "ivy",
+                                            "vine", "plant", "fern", "bush", "veg_", "_veg", "vegetation", "lierre",
+                                            "liere", "weed", "palmier", "forestfake", "fke_forest", "gen_rt_",
+                                            "rt_gen_", "whiteoak", "alpha", "fence", "treilli", "chain", "net",
+                                            "hair", "cheveux", "barbe", "beard", "feather", "plume", "mane",
+                                            "fourrure", "_fur", "flag", "cloth", "rope", "web", "tree", "hay",
+                                            "straw", "railing", "grid", "grate", "_wc0", "matte", "fan_blade",
+                                            "_vent_01", "_2sd"};
+        if (!has(n, "_multi")) {
+            for (const char* w : SEE_THROUGH)
+                if (has(n, w)) { g.material_mode[i] = MAT_CLIP; break; }
+        }
+    }
+    // Precompute per-mesh pass bitmask so blend & additive passes skip pure-opaque meshes in O(1)
+    g.mesh_passes.assign(s.meshes.size(), 0);
+    for (size_t i = 0; i < s.meshes.size(); i++) {
+        uint8_t mask = 0;
+        for (const Sub& sb : s.meshes[i].subs) {
+            uint8_t md = (sb.material >= 0 && sb.material < (int)g.material_mode.size())
+                         ? g.material_mode[sb.material] : MAT_OPAQUE;
+            if (md == MAT_OPAQUE || md == MAT_CLIP) mask |= 1;
+            else if (md == MAT_BLEND) mask |= 2;
+            else if (md == MAT_ADDITIVE) mask |= 4;
+        }
+        g.mesh_passes[i] = mask;
     }
     g.texture_bytes = bytes;
     g.textures_loaded = ok;
@@ -376,16 +496,30 @@ void Renderer::begin(const M4& view, const M4& proj, V3 cam, int target) {
 void Renderer::set_material(const SceneGPU& gs, int material, bool alpha_clip) {
     D3D11_MAPPED_SUBRESOURCE ms;
     ID3D11ShaderResourceView* v = nullptr;
-    float g = 0.55f;
+    float r = 0.55f, gr = 0.55f, b = 0.53f, al = 1.0f;
+    bool clip = false, ha = false, unlit = false;
     if (material >= 0 && material < (int)gs.material_tex.size()) {
-        if (gs.material_tex[material] >= 0) v = gs.tex[gs.material_tex[material]];
-        g = gs.material_tint[material];
+        int ti = gs.material_tex[material];
+        if (ti >= 0) {
+            v = gs.tex[ti];
+            ha = ti < (int)gs.tex_alpha.size() && gs.tex_alpha[ti] != 0;
+        }
+        float tint = gs.material_tint[material];
+        r = tint; gr = tint; b = tint * 0.96f;
+        if (material < (int)gs.material_water.size() && gs.material_water[material]) {
+            r = 0.16f; gr = 0.34f; b = 0.44f;
+        }
+        if (material < (int)gs.material_alpha.size()) al = gs.material_alpha[material];
+        if (material < (int)gs.material_unlit.size()) unlit = gs.material_unlit[material] != 0;
+        clip = alpha_clip && material < (int)gs.material_mode.size() && gs.material_mode[material] == MAT_CLIP;
     }
     if (SUCCEEDED(ctx->Map(cb_mat, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
         MatCB* m = (MatCB*)ms.pData;
-        m->base[0] = g; m->base[1] = g; m->base[2] = g * 0.96f; m->base[3] = 1;
-        bool clip = alpha_clip && material >= 0 && material < (int)gs.material_clip.size() && gs.material_clip[material];
-        m->matp[0] = v ? 1.0f : 0.0f; m->matp[1] = clip ? 1.0f : 0.0f; m->matp[2] = m->matp[3] = 0;
+        m->base[0] = r; m->base[1] = gr; m->base[2] = b; m->base[3] = al;
+        m->matp[0] = v ? 1.0f : 0.0f;
+        m->matp[1] = clip ? 1.0f : 0.0f;
+        m->matp[2] = ha ? 1.0f : 0.0f;
+        m->matp[3] = unlit ? 1.0f : 0.0f;
         ctx->Unmap(cb_mat, 0);
     }
     ctx->PSSetShaderResources(0, 1, &v);
@@ -439,17 +573,61 @@ void Renderer::draw_scene(const Scene& s, const std::vector<DrawItem>& items, bo
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(il_mesh);
     ctx->VSSetShader(vs_mesh, nullptr, 0);
+    auto mat_mode = [&](int m) -> uint8_t {
+        return (m >= 0 && m < (int)g.material_mode.size()) ? g.material_mode[m] : MAT_OPAQUE;
+    };
+    // Pass 1: opaque + 1-bit alpha cut-out (depth writes on)
     ctx->RSSetState(rs_solid);
     ctx->OMSetDepthStencilState(ds_on, 0);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     ctx->PSSetShader(ps_lit, nullptr, 0);
     for (int i : solid.used) {
+        if (alpha_clip && i < (int)g.mesh_passes.size() && !(g.mesh_passes[i] & 1)) continue;
         ID3D11Buffer* bufs[2] = {mesh_gpu[i].vb, inst};
         ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
         ctx->IASetIndexBuffer(mesh_gpu[i].ib, DXGI_FORMAT_R32_UINT, 0);
         for (const Sub& sb : s.meshes[i].subs) {
+            if (alpha_clip) {
+                uint8_t md = mat_mode(sb.material);
+                if (md != MAT_OPAQUE && md != MAT_CLIP) continue;
+            }
             set_material(g, sb.material, alpha_clip);
             ctx->DrawIndexedInstanced(sb.count * 3, (UINT)solid.of[i].size(), sb.first * 3, 0, (UINT)solid.start[i]);
         }
+    }
+    if (alpha_clip) {
+        // Pass 2: soft alpha-blended surfaces (glass, shadow/grime decals, water, fog; depth test on, writes off)
+        ctx->OMSetDepthStencilState(ds_read, 0);
+        ctx->OMSetBlendState(bs_alpha, nullptr, 0xFFFFFFFF);
+        ctx->PSSetShader(ps_blend, nullptr, 0);
+        for (int i : solid.used) {
+            if (i >= (int)g.mesh_passes.size() || !(g.mesh_passes[i] & 2)) continue;
+            ID3D11Buffer* bufs[2] = {mesh_gpu[i].vb, inst};
+            ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+            ctx->IASetIndexBuffer(mesh_gpu[i].ib, DXGI_FORMAT_R32_UINT, 0);
+            for (const Sub& sb : s.meshes[i].subs) {
+                if (mat_mode(sb.material) != MAT_BLEND) continue;
+                set_material(g, sb.material, alpha_clip);
+                ctx->DrawIndexedInstanced(sb.count * 3, (UINT)solid.of[i].size(), sb.first * 3, 0, (UINT)solid.start[i]);
+            }
+        }
+        // Pass 3: additive volumetric light shafts, godrays and lamp glows (depth test on, writes off)
+        ctx->OMSetBlendState(bs_add, nullptr, 0xFFFFFFFF);
+        ctx->PSSetShader(ps_add, nullptr, 0);
+        for (int i : solid.used) {
+            if (i >= (int)g.mesh_passes.size() || !(g.mesh_passes[i] & 4)) continue;
+            ID3D11Buffer* bufs[2] = {mesh_gpu[i].vb, inst};
+            ctx->IASetVertexBuffers(0, 2, bufs, strides, offs);
+            ctx->IASetIndexBuffer(mesh_gpu[i].ib, DXGI_FORMAT_R32_UINT, 0);
+            for (const Sub& sb : s.meshes[i].subs) {
+                if (mat_mode(sb.material) != MAT_ADDITIVE) continue;
+                set_material(g, sb.material, alpha_clip);
+                ctx->DrawIndexedInstanced(sb.count * 3, (UINT)solid.of[i].size(), sb.first * 3, 0, (UINT)solid.start[i]);
+            }
+        }
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+        ctx->OMSetDepthStencilState(ds_on, 0);
+        ctx->PSSetShader(ps_lit, nullptr, 0);
     }
     if (!markers.empty()) {
         ID3D11Buffer* bufs[2] = {marker_vb, inst};
@@ -525,11 +703,11 @@ void Renderer::end() {
 void Renderer::shutdown() {
     for (int s = 0; s < SLOTS; s++) release_scene(s);
     for (Target& t : targets) { RELEASE(t.srv); RELEASE(t.rtv); RELEASE(t.rt); RELEASE(t.dsv); RELEASE(t.depth); }
-    RELEASE(vs_mesh); RELEASE(vs_line); RELEASE(vs_free); RELEASE(ps_lit); RELEASE(ps_flat); RELEASE(ps_free);
+    RELEASE(vs_mesh); RELEASE(vs_line); RELEASE(vs_free); RELEASE(ps_lit); RELEASE(ps_blend); RELEASE(ps_add); RELEASE(ps_flat); RELEASE(ps_free);
     RELEASE(il_mesh); RELEASE(il_line); RELEASE(il_free); RELEASE(cb_frame); RELEASE(cb_mat);
     RELEASE(inst); RELEASE(free_vb); RELEASE(marker_vb); RELEASE(marker_ib);
     RELEASE(rs_solid); RELEASE(rs_wire); RELEASE(ds_on); RELEASE(ds_read); RELEASE(ds_off);
-    RELEASE(bs_alpha); RELEASE(sampler);
+    RELEASE(bs_alpha); RELEASE(bs_add); RELEASE(sampler);
 }
 
 // a character mesh's vertices rewritten (x y z u v per vertex: the slot's interleaved layout) - skinned on the CPU

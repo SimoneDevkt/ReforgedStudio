@@ -57,8 +57,7 @@ from . import spcodec  # noqa: E402
 sys.modules.setdefault("codec27", spcodec)   # forgelib's spmaps readers decode with ac3codec too (spcodec.py)
 
 CACHE = os.path.join(WORK, "cache")
-CACHE_VERSION = 8                                         # (7: read with ac3codec + the exe schema; 8: skinned
-                                                          #  meshes at their skeleton's rest pose - skinpose.py)
+CACHE_VERSION = 10                                        # (9: FK local pose; 10: multi-Visual entities, e.g. haystacks)
 UID_MARK = b"\x00\x01"  # a uid-bearing body starts 00 01 uid(4) type(4)
 OBJECT_HEADER = 12  # u32 type, u32 body size, u32 name length
 
@@ -272,15 +271,17 @@ def decode_shape(fields):
 
 
 def _entity(S, name, o, group=None, record="", layer=None):
-    comps, visual, shapes, skeleton = [], None, [], None
+    comps, visuals, shapes, skeleton = [], [], [], None
     for p in o.fields.get("Components", []):
         c = _obj(p)
         if c is None:
             continue
         cn = S.name_of(c.type_hash)
         comps.append(cn)
-        if cn == "Visual" and visual is None:
-            visual = _link(c.fields.get("Object"))
+        if cn == "Visual":
+            v = _link(c.fields.get("Object"))
+            if v and v != bytes(4) and v not in visuals:
+                visuals.append(v)
         elif cn == "SkeletonComponent" and skeleton is None:
             skeleton = next((_link(v) for v in c.fields.values() if isinstance(v, Ref) and v.id != bytes(4)), None)
         elif cn == "InertComponent":
@@ -290,7 +291,9 @@ def _entity(S, name, o, group=None, record="", layer=None):
                 if sid:
                     shapes.append(sid)
     m = struct.unpack("<16f", o.fields["GlobalMatrix"])
-    return Entity(name, o.id, m, None, visual, shapes, comps, group, record, layer, skeleton=skeleton)
+    visual = visuals[0] if visuals else None
+    more = visuals[1:] if len(visuals) > 1 else []
+    return Entity(name, o.id, m, None, visual, shapes, comps, group, record, layer, more=more, skeleton=skeleton)
 
 
 def load(archive, use_cache=True, log=print):
@@ -389,25 +392,39 @@ def load(archive, use_cache=True, log=print):
 
     used = set()
     for e in md.entities:
-        mid = lods.get(e.visual, e.visual)
-        if mid in raw_meshes:
-            e.mesh = mid
-            used.add(mid)
-        elif e.visual is not None:
-            skip(f"visual is a {kinds.get(lods.get(e.visual, e.visual), 'object outside this archive')}")
+        # Resolve primary + any extra Visuals (e.g. haystacks whose first Visual is GFX_Lock and second is the real cart)
+        raw_vis = ([e.visual] if e.visual is not None else []) + list(e.more)
+        resolved = []
+        for vis in raw_vis:
+            mid = lods.get(vis, vis)
+            if mid in raw_meshes and mid not in resolved:
+                resolved.append(mid)
+        # Drop lock-on helper shells when the entity also carries a real mesh
+        real = [m for m in resolved if "gfx_lock" not in raw_meshes[m][0].lower()]
+        if real:
+            resolved = real
+        if resolved:
+            e.mesh = resolved[0]
+            e.more = resolved[1:]
+            used.update(resolved)
+        else:
+            e.more = []
+            if e.visual is not None:
+                skip(f"visual is a {kinds.get(lods.get(e.visual, e.visual), 'object outside this archive')}")
     # skinned meshes where the game shows them: at their entity's skeleton's rest pose (a mesh shared by entities
     # with other skeletons keeps the first's)
     posed_by = {}
     for e in md.entities:
-        if e.mesh in skins and e.skeleton in skeletons and e.mesh not in posed_by:
-            v = skinpose.posed(raw_meshes[e.mesh][1], skins[e.mesh], skeletons[e.skeleton])
-            if v is None:
-                skip("skinned mesh with bones its skeleton hasn't")
-                continue
-            posed_by[e.mesh] = e.skeleton
-            raw_meshes[e.mesh] = (raw_meshes[e.mesh][0], v) + tuple(raw_meshes[e.mesh][2:])
-        elif e.mesh in posed_by and e.skeleton != posed_by[e.mesh]:
-            skip("skinned mesh shared by entities with other skeletons")
+        for mid in ([e.mesh] if e.mesh is not None else []) + list(e.more):
+            if mid in skins and e.skeleton in skeletons and mid not in posed_by:
+                v = skinpose.posed(raw_meshes[mid][1], skins[mid], skeletons[e.skeleton])
+                if v is None:
+                    skip("skinned mesh with bones its skeleton hasn't")
+                    continue
+                posed_by[mid] = e.skeleton
+                raw_meshes[mid] = (raw_meshes[mid][0], v) + tuple(raw_meshes[mid][2:])
+            elif mid in posed_by and e.skeleton != posed_by[mid]:
+                skip("skinned mesh shared by entities with other skeletons")
     md.meshes = {k: v for k, v in raw_meshes.items() if k in used}
     md.mesh_extra = {k: v for k, v in md.mesh_extra.items() if k in used}
     for mid, (mname, set_id) in material_set.items():

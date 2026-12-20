@@ -111,26 +111,26 @@ def find_hash(b,name,start=0):
 
 
 def mesh(b):
-    # Measured 24-byte vertices, 16-bit indices, 20-byte primitives.
-    # Talal has many skinned meshes: variable bone preamble and 32-byte vertices.
-    # Do not use the static position/UV formula for these meshes.
-    if len(b)>=23 and b[9:10]==b'\x01':
-        n=u32(b,17)
-        off=27+76*n
-        if off+44<=len(b) and u32(b,off)==H('CompiledMesh') and u32(b,off+12)==32:
-            raise ValueError('unsupported skinned AC1 mesh (32-byte vertices)')
-    # Cloth/vegetation meshes can have a variable simulation preamble.
-    # Accept only a uniquely framed, validated static compiled section.
+    # Measured 24-byte vertices (static) or 32-byte vertices (skinned props/characters:
+    # haystacks, carts, scaffolds, gates, doors, cages...).
+    # Accept only a uniquely framed, validated compiled section.
     offsets=[]
     p=9
     while (p:=find_hash(b,'CompiledMesh',p))>=0:
         if p+44<=len(b):
             section,fmt,stride,vb,ib,wide,_,count,_,_=struct.unpack_from('<10I',b,p+4)
-            if fmt==22 and stride==24 and vb>0 and vb%stride==0 and ib%2==0 and wide==0 and count>0 and p+44+vb+ib+20*count<=p+8+section<=len(b):
-                offsets.append(p)
+            if fmt==22 and stride in (24,32) and vb>0 and vb%stride==0 and ib%2==0 and wide==0 and count>0 and p+44+vb+ib+20*count<=p+8+section<=len(b):
+                offsets.append((p,stride))
         p+=4
     need(len(offsets)==1,'Unknown AC1 mesh framing')
-    p=offsets[0]
+    p,stride=offsets[0]
+    if stride==32:
+        import ac1_chars
+        res=ac1_chars._mesh(b)
+        if isinstance(res,tuple):
+            xyz,ts,uv,pr,mats,_skin=res
+            return xyz,ts,uv,pr,[U32.pack(m) for m in mats]
+        raise ValueError(res)
     stride,vb,ib=(u32(b,p+i) for i in (12,16,20))
     count=u32(b,p+32)
     start_data=p+44

@@ -74,19 +74,50 @@ def mesh_skin(fields, obj_of):
     return dict(bones=bones, index=index, weight=weight)
 
 
+def _quat_mat(q):
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
 def skeleton_pose(fields, obj_of):
-    """A Skeleton's fields -> {bone id: (position (3,), rotation (3, 3))} (its bones' global rest pose)."""
-    out = {}
-    for b in fields.get("Bones") or []:
-        b = obj_of(b)
-        if b is None or not isinstance(b.fields.get("BoneID"), (bytes, bytearray)):
-            continue
+    """A Skeleton's fields -> {bone id: (position (3,), rotation (3, 3))} (its bones' global rest pose).
+
+    Computes global poses by forward kinematics from each bone's LocalPosition (0xE5B929A6) / LocalRotation
+    (0x8AE955A2) and Parent (0xC46EF58D), because prop skeletons like Hay_Bale_skul and Charette_Skeleton leave
+    GlobalPosition/GlobalRotation zeroed (falling back to GlobalPosition/GlobalRotation when local fields are absent).
+    """
+    bones = [obj_of(b) for b in (fields.get("Bones") or [])]
+    bones = [b for b in bones if b is not None and isinstance(b.fields.get("BoneID"), (bytes, bytearray))]
+    by_id = {b.id: b for b in bones if getattr(b, "id", None)}
+    cache = {}
+
+    def resolve(b, seen=()):
+        bid_key = getattr(b, "id", None) or id(b)
+        if bid_key in cache:
+            return cache[bid_key]
+        lp = b.fields.get("0xE5B929A6") or b.fields.get("LocalPosition")
+        lr = b.fields.get("0x8AE955A2") or b.fields.get("LocalRotation")
+        if isinstance(lp, (bytes, bytearray)) and len(lp) >= 12 and isinstance(lr, (bytes, bytearray)) and len(lr) >= 16:
+            p = np.array(struct.unpack("<3f", lp[:12]), float)
+            rot = _quat_mat(struct.unpack("<4f", lr[:16]))
+            par = b.fields.get("0xC46EF58D") or b.fields.get("Parent")
+            par_id = getattr(par, "link", None) or (getattr(obj_of(par), "id", None) if par is not None else None)
+            if par_id and par_id in by_id and par_id != bid_key and par_id not in seen:
+                pp, pq = resolve(by_id[par_id], seen + (bid_key,))
+                p = pq @ p + pp
+                rot = pq @ rot
+            cache[bid_key] = (p, rot)
+            return p, rot
         p = np.array(struct.unpack("<4f", b.fields["GlobalPosition"]), float)[:3]
-        x, y, z, w = struct.unpack("<4f", b.fields["GlobalRotation"])
-        rot = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
-        out[struct.unpack("<I", b.fields["BoneID"])[0]] = (p, rot)
+        rot = _quat_mat(struct.unpack("<4f", b.fields["GlobalRotation"]))
+        cache[bid_key] = (p, rot)
+        return p, rot
+
+    out = {}
+    for b in bones:
+        out[struct.unpack("<I", b.fields["BoneID"])[0]] = resolve(b)
     return out
 
 

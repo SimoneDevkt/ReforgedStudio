@@ -5174,7 +5174,7 @@ void App::ui_menu() {
         ImGui::MenuItem("Gameplay volumes (out of bounds, zones)", nullptr, &show_volumes);
         ImGui::MenuItem("Spawn labels", nullptr, &show_labels);
         ImGui::MenuItem("Removed objects (red)", nullptr, &show_removed);
-        ImGui::MenuItem("Alpha cut-outs (leaves, fences)", nullptr, &alpha_clip);
+        ImGui::MenuItem("Alpha & translucent effects (leaves, glass, light beams)", nullptr, &alpha_clip);
         if (map_has_crowd()) {
             ImGui::Separator();
             if (ImGui::MenuItem("Navmesh (where people can walk)", "N", &show_navp) && show_navp) navp.moved = true;
@@ -6584,7 +6584,7 @@ void App::ui_viewport() {
         ImGui::MenuItem("Gameplay volumes (out of bounds, zones)", nullptr, &show_volumes);
         ImGui::MenuItem("Spawn labels", nullptr, &show_labels);
         ImGui::MenuItem("Removed objects (red)", nullptr, &show_removed);
-        ImGui::MenuItem("Alpha cut-outs (leaves, fences)", nullptr, &alpha_clip);
+        ImGui::MenuItem("Alpha & translucent effects (leaves, glass, light beams)", nullptr, &alpha_clip);
         ImGui::Separator();
         ImGui::SetNextItemWidth(180);
         ImGui::SliderFloat("View distance", &view_dist, 30.0f, VIEW_ALL, view_dist >= VIEW_ALL ? "everything" : "%.0f m",

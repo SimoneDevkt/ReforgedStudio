@@ -35,7 +35,7 @@ from ac3editor.mapdata import CACHE, Entity, MapData, UID_MARK  # noqa: E402
 from ac3editor.scenebuild import NOT_CLIMBABLE  # noqa: E402
 from ac3editor.workspace import WORK  # noqa: E402
 
-AC2_CACHE_VERSION = 7              # (7: skinned meshes at their skeleton's rest pose - skinpose.py)
+AC2_CACHE_VERSION = 9              # (9: AC2 VertexFormat 0 skinned scale 16/32767 vs ACB/ACR 10/32767)
 
 # Scimitar engine class hashes: CRC32 of the class name.
 def _h(name):
@@ -521,7 +521,7 @@ def _dds_bytes(body):
     return hdr + pf + caps + body[data_at:data_at + size]
 
 
-def _parse_mesh(body):
+def _parse_mesh(body, skin_scale=10.0):
     """Decode AC2 Mesh -> (verts f32 (n,3), tris u32 (m,3), uv f32 (n,2), prim i32 (m,), mat_uids) or error str."""
     md = body.find(B_MESH_DATA)
     if md < 0 or md + 11 > len(body):
@@ -561,7 +561,7 @@ def _parse_mesh(body):
     vb = np.frombuffer(body[vb_start:vb_start + n * stride], dtype=np.uint8).reshape(n, stride)
     raw = vb[:, :8].copy().view("<i2").reshape(n, 4)
     if vfmt == 0:
-        s = np.float32(10.0 / 32767.0)
+        s = np.float32(skin_scale / 32767.0)
         verts = raw[:, :3].astype(np.float32) * s
     else:
         scales = np.abs(raw[:, 3].astype(np.float32)) / np.float32(262136.0)
@@ -709,6 +709,7 @@ def edges_of(archive, uids, layout=None):
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
     mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    skin_scale = 16.0 if layout == "ac2" else 10.0
     out = {}
     with Forge(ap) as f:
         for rec in f.records:
@@ -732,6 +733,7 @@ def load(archive, use_cache=True, log=print, layout=None):
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
     mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    skin_scale = 16.0 if layout == "ac2" else 10.0
     st = os.stat(ap)
     key = f"{os.path.basename(ap)}_{st.st_size}_{int(st.st_mtime)}_{layout}_v{AC2_CACHE_VERSION}.pkl"
     cpath = os.path.join(CACHE, key)
@@ -790,7 +792,7 @@ def load(archive, use_cache=True, log=print, layout=None):
                         lods[uid] = _parse_lod_selector(body)
                 elif kind == T_MESH:
                     if uid not in raw_meshes:
-                        res = _parse_mesh(body)
+                        res = _parse_mesh(body, skin_scale=skin_scale)
                         if isinstance(res, str):
                             skip(res)
                         else:
@@ -914,6 +916,7 @@ def climb_data(archive, log=lambda *_a: None, layout=None):
     ap = os.path.abspath(archive)
     layout = layout or detect_layout(ap) or "ac2"
     mat_off = 11 if layout in ("acb_sp", "acr_sp") else 10
+    skin_scale = 16.0 if layout == "ac2" else 10.0
     st = os.stat(ap)
     ckey = (os.path.normcase(ap), st.st_size, int(st.st_mtime), layout)
     if ckey in _CLIMB_CACHE:
